@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --surface-chassis: #18181a;
+  --surface-panel: #202023;
+  --surface-elevated: #2a2a2f;
+  --border-hairline: #34343b;
+  --text-primary: #ececef;
+  --text-secondary: #9c9ca6;
+  --text-muted: #6c6c76;
+  --accent-cobalt: #2d8cff;
+  --status-green: #2cc56e;
+  --status-amber: #e5a024;
+  --status-red: #e5484d;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--surface-chassis);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto,
+    Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Studio custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3a3a43 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: #3a3a43;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: #4f4f5c;
+}
+
+/* Crisp studio focus ring */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 1.5px solid #2d8cff;
+  outline-offset: 1px;
+}
+
+/* Subtle dark range inputs */
+input[type="range"] {
+  accent-color: #2d8cff;
+}
+
+/* Remove number input spinners for clean tabular readouts */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+}
