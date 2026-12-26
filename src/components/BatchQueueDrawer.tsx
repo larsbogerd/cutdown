@@ -1,24 +1,16 @@
-import {
-  AlertCircle,
-  ArrowDown,
-  ArrowUp,
-  CheckCircle2,
-  FolderOpen,
-  Layers,
-  ListPlus,
-  Play,
-  Plus,
-  Square,
-  Terminal,
-  Trash2,
-  X,
-} from "lucide-react";
+import { ArrowDown, ArrowUp, Check, CircleAlert, FolderOpen, Play, Square, X } from "lucide-react";
 import type { CutdownError, ExportResult, QueueItemView } from "../types/ipc";
 import {
+  describeQueueItem,
+  fileNameFromPath,
   formatBytes,
+  formatClipLength,
   formatDurationCompactClock,
-  summarizeSettingsBadge,
+  formatSizeUnderLimit,
+  formatTimeLeft,
 } from "../lib/format";
+import { Button, FileName, IconButton, ProgressBar, SectionTitle } from "./controls";
+import { QueueThumbnail } from "./QueueThumbnail";
 
 export interface BatchQueuePanelProps {
   items: QueueItemView[];
@@ -74,304 +66,269 @@ export function BatchQueuePanel({
   return (
     <aside
       ref={panelRef}
-      className={`w-[300px] shrink-0 h-full bg-[#202023] border-r flex flex-col min-h-0 transition-colors ${
-        isDragOverQueue ? "border-[#2D8CFF]" : "border-[#34343B]"
-      }`}
+      aria-label="Queue"
+      className="w-76 shrink-0 mr-0.5 flex flex-col min-h-0 bg-panel max-xl:absolute max-xl:inset-y-0 max-xl:left-0 max-xl:z-30 max-xl:shadow-2xl"
     >
-      {/* Panel Header */}
-      <div className="shrink-0 h-10 px-3 border-b border-[#34343B] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Layers className="w-3.5 h-3.5 text-[#9C9CA6] shrink-0" />
-          <span className="text-[12.5px] font-semibold text-[#ECECEF] truncate">
-            Batch queue
-          </span>
-          <span className="px-1.5 py-0.2 rounded bg-[#2A2A2F] border border-[#34343B] font-mono tabular-nums text-[10.5px] text-[#9C9CA6]">
-            {items.length}
-          </span>
-        </div>
-
-        <button
-          type="button"
-          onClick={onClose}
-          className="h-6 w-6 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center transition-colors cursor-pointer"
-          title="Hide batch queue"
-          aria-label="Hide batch queue"
+      <div className="shrink-0 px-3 pt-1.5 pb-3 space-y-2">
+        <SectionTitle
+          action={
+            <span className="flex items-center gap-1 -mr-1.5">
+              {finishedCount > 0 && (
+                <Button variant="quiet" onClick={onClearFinished}>
+                  Clear finished
+                </Button>
+              )}
+              <IconButton label="Hide queue" onClick={onClose}>
+                <X className="w-4 h-4" />
+              </IconButton>
+            </span>
+          }
         >
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
+          Queue
+        </SectionTitle>
 
-      {/* Controls & Toolbar */}
-      <div className="shrink-0 p-2.5 border-b border-[#34343B]/80 space-y-2 bg-[#1B1B1E]">
-        <div className="flex items-center gap-1.5">
-          {running ? (
-            <button
-              type="button"
-              onClick={onStopQueue}
-              className="flex-1 h-7 px-2.5 rounded bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#E5484D] text-[11.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Square className="w-3 h-3 fill-current" />
-              <span>Stop queue</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={pendingCount === 0}
-              onClick={onStartQueue}
-              className="flex-1 h-7 px-2.5 rounded bg-[#2D8CFF] hover:bg-[#3A95FF] text-white text-[11.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            >
-              <Play className="w-3 h-3 fill-current" />
-              <span>Run queue</span>
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 text-[11px]">
-          <button
-            type="button"
+        <div className="flex gap-1.5">
+          <Button
+            className="flex-1"
             disabled={!hasActiveClip}
             onClick={onAddCurrentClip}
-            className="flex-1 h-6.5 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title="Add current clip and settings to queue"
+            title="Add the open clip with its current settings"
           >
-            <ListPlus className="w-3 h-3 text-[#9C9CA6] shrink-0" />
-            <span className="truncate">Add current</span>
-          </button>
-          <button
-            type="button"
+            Add this clip
+          </Button>
+          <Button
+            className="flex-1"
             onClick={onAddMultipleFiles}
-            className="h-6.5 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] flex items-center justify-center gap-1 transition-colors cursor-pointer shrink-0"
-            title="Pick video clips to add to queue"
+            title="Add other clips with the current settings"
           >
-            <Plus className="w-3 h-3 text-[#9C9CA6]" />
-            <span>Add clips…</span>
-          </button>
+            Add files
+          </Button>
         </div>
-
-        {finishedCount > 0 && (
-          <button
-            type="button"
-            onClick={onClearFinished}
-            className="w-full h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#9C9CA6] hover:text-[#ECECEF] transition-colors cursor-pointer"
-          >
-            Clear finished ({finishedCount})
-          </button>
-        )}
       </div>
 
-      {/* Scrollable Queue List */}
       <div
-        className={`flex-1 min-h-0 overflow-y-auto transition-colors ${
-          isDragOverQueue ? "bg-[#2D8CFF]/10" : "bg-[#18181A]"
+        className={`flex-1 min-h-0 overflow-y-auto border-t-2 border-stage ${
+          isDragOverQueue ? "bg-control" : ""
         }`}
       >
         {items.length === 0 ? (
-          <div className="h-full px-5 flex flex-col items-center justify-center text-center gap-1.5 text-[11.5px] text-[#6C6C76]">
-            <p className="text-[#9C9CA6] font-medium">
-              {isDragOverQueue ? "Release to queue clips" : "Queue is empty"}
+          <div className="h-full px-6 flex flex-col items-center justify-center text-center gap-1">
+            <p className="font-medium">
+              {isDragOverQueue ? "Drop to add to the queue" : "Nothing queued yet"}
             </p>
-            <p className="leading-snug">
-              Drop clips here, click “Add current”, or press S on the timeline to split into queue.
+            <p className="text-ink-2">
+              Drop clips here, or split the open clip at the playhead with S.
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-[#2B2B31]">
-            {items.map((view, idx) => {
-              const { item } = view;
-              const status = item.status;
-              const isEditing = editingItemId === item.id;
-              const isCompleted =
-                typeof status === "object" && "completed" in status;
-              const isFailed =
-                typeof status === "object" && "failed" in status;
-              const isRunning = status === "running";
-              const isPending = status === "pending";
-
-              return (
-                <div
-                  key={item.id}
-                  onClick={() => onSelectItem(view)}
-                  className={`px-2.5 py-2 space-y-1.5 text-[11.5px] transition-colors cursor-pointer ${
-                    isEditing
-                      ? "bg-[#2D8CFF]/12 border-l-2 border-l-[#2D8CFF]"
-                      : "hover:bg-[#202023]"
-                  }`}
-                >
-                  {/* Top row: filename + duration */}
-                  <div className="flex items-center justify-between gap-2 min-w-0">
-                    <span
-                      className="font-medium text-[#ECECEF] truncate"
-                      title={item.destination || item.source}
-                    >
-                      {view.fileName}
-                    </span>
-                    {view.durationSeconds != null && (
-                      <span className="font-mono tabular-nums text-[10.5px] text-[#6C6C76] shrink-0">
-                        {formatDurationCompactClock(view.durationSeconds)}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Settings badge */}
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="px-1.5 py-0.5 rounded bg-[#202023] border border-[#34343B] text-[10.5px] text-[#9C9CA6] truncate">
-                      {summarizeSettingsBadge(item.settings)}
-                    </span>
-                  </div>
-
-                  {/* Progress / Status + Actions */}
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <div className="min-w-0 flex-1">
-                      {isPending && (
-                        <span className="text-[10.5px] text-[#9C9CA6] font-mono tabular-nums">
-                          Pending
-                          {view.estimatedBytes
-                            ? ` · ~${formatBytes(view.estimatedBytes)}`
-                            : ""}
-                        </span>
-                      )}
-
-                      {isRunning && (
-                        <div className="flex items-center gap-2">
-                          <div className="flex-1 h-1.5 rounded-full bg-[#2A2A2F] overflow-hidden">
-                            <div
-                              className="h-full bg-[#2D8CFF] transition-[width] duration-150"
-                              style={{
-                                width: `${Math.max(4, Math.min(100, view.progress?.percent ?? 0))}%`,
-                              }}
-                            />
-                          </div>
-                          <span className="font-mono tabular-nums text-[10.5px] text-[#ECECEF] shrink-0">
-                            {Math.round(view.progress?.percent ?? 0)}%
-                          </span>
-                        </div>
-                      )}
-
-                      {isCompleted && (
-                        <span className="flex items-center gap-1 text-[10.5px] text-[#2CC56E] font-mono tabular-nums">
-                          <CheckCircle2 className="w-3 h-3 shrink-0" />
-                          {formatBytes(status.completed.sizeBytes)}
-                        </span>
-                      )}
-
-                      {isFailed && (
-                        <span
-                          className="flex items-center gap-1 text-[10.5px] text-[#E5484D] truncate"
-                          title={status.failed.summary}
-                        >
-                          <AlertCircle className="w-3 h-3 shrink-0" />
-                          <span className="truncate">Failed</span>
-                        </span>
-                      )}
-
-                      {status === "cancelled" && (
-                        <span className="text-[10.5px] text-[#6C6C76]">
-                          Cancelled
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Row actions */}
-                    <div
-                      className="flex items-center gap-0.5 shrink-0"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {isCompleted && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onRevealOutput(status.completed.outputPath)
-                            }
-                            className="h-6 px-1.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[10px] flex items-center gap-1 cursor-pointer"
-                            title="Open folder"
-                          >
-                            <FolderOpen className="w-3 h-3 text-[#2CC56E]" />
-                            <span>Folder</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onInspectLog({
-                                result: status.completed,
-                                title: view.fileName,
-                              })
-                            }
-                            className="h-6 w-6 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center cursor-pointer"
-                            title="View log"
-                          >
-                            <Terminal className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-
-                      {isFailed && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onInspectLog({
-                              error: status.failed,
-                              title: view.fileName,
-                            })
-                          }
-                          className="h-6 px-1.5 rounded bg-[#E5484D]/15 hover:bg-[#E5484D]/25 border border-[#E5484D]/40 text-[#ECECEF] text-[10px] flex items-center gap-1 cursor-pointer"
-                          title="View error log"
-                        >
-                          <Terminal className="w-3 h-3 text-[#E5484D]" />
-                          <span>Log</span>
-                        </button>
-                      )}
-
-                      {isPending && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => onReorderItem(item.id, idx - 1)}
-                            className="h-6 w-6 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed"
-                            title="Move up"
-                          >
-                            <ArrowUp className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === items.length - 1}
-                            onClick={() => onReorderItem(item.id, idx + 1)}
-                            className="h-6 w-6 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed"
-                            title="Move down"
-                          >
-                            <ArrowDown className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-
-                      {!isRunning && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveItem(item.id)}
-                          className="h-6 w-6 rounded hover:bg-[#E5484D]/20 text-[#9C9CA6] hover:text-[#E5484D] flex items-center justify-center cursor-pointer"
-                          title="Remove from queue"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <ul>
+            {items.map((view, idx) => (
+              <QueueRow
+                key={view.item.id}
+                view={view}
+                selected={editingItemId === view.item.id}
+                onSelect={() => onSelectItem(view)}
+                onMoveUp={
+                  idx > 0 ? () => onReorderItem(view.item.id, idx - 1) : undefined
+                }
+                onMoveDown={
+                  idx < items.length - 1
+                    ? () => onReorderItem(view.item.id, idx + 1)
+                    : undefined
+                }
+                onRemove={() => onRemoveItem(view.item.id)}
+                onRevealOutput={onRevealOutput}
+                onInspectLog={onInspectLog}
+              />
+            ))}
+          </ul>
         )}
       </div>
 
-      {/* Subtle footer hint */}
-      <div className="shrink-0 px-2.5 py-1.5 border-t border-[#34343B]/70 bg-[#1B1B1E] text-[10.5px] text-[#6C6C76] truncate">
-        {isDragOverQueue
-          ? "Release to queue with current settings"
-          : "Drop clips here · Click item to edit"}
-      </div>
+      {items.length > 0 && (
+        <div className="shrink-0 p-3 border-t-2 border-stage">
+          {running ? (
+            <Button className="w-full h-9!" onClick={onStopQueue}>
+              <Square className="w-3.5 h-3.5 fill-current" />
+              Stop queue
+            </Button>
+          ) : (
+            <Button
+              className="w-full h-9!"
+              disabled={pendingCount === 0}
+              onClick={onStartQueue}
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              {pendingCount === 0
+                ? "Nothing left to export"
+                : `Export ${pendingCount} ${pendingCount === 1 ? "item" : "items"}`}
+            </Button>
+          )}
+        </div>
+      )}
     </aside>
   );
 }
 
-export { BatchQueuePanel as BatchQueueDrawer };
+function QueueRow({
+  view,
+  selected,
+  onSelect,
+  onMoveUp,
+  onMoveDown,
+  onRemove,
+  onRevealOutput,
+  onInspectLog,
+}: {
+  view: QueueItemView;
+  selected: boolean;
+  onSelect: () => void;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  onRemove: () => void;
+  onRevealOutput: BatchQueuePanelProps["onRevealOutput"];
+  onInspectLog: BatchQueuePanelProps["onInspectLog"];
+}) {
+  const { item, durationSeconds, progress } = view;
+  const { settings, status } = item;
+  const name = item.destination
+    ? fileNameFromPath(item.destination)
+    : view.fileName;
+  const completed =
+    typeof status === "object" && "completed" in status ? status.completed : null;
+  const failed =
+    typeof status === "object" && "failed" in status ? status.failed : null;
+  const percent = Math.round(progress?.percent ?? 0);
+  const fitsLimit = "fitToSize" in settings.rateControl;
+  const size = (bytes: number) =>
+    fitsLimit ? formatSizeUnderLimit(bytes) : formatBytes(bytes);
+
+  const isWholeClip = settings.trimIn === 0 && settings.trimOut === null;
+  const end =
+    settings.trimOut ??
+    (durationSeconds !== null ? settings.trimIn + durationSeconds : null);
+  const range = isWholeClip
+    ? "Whole clip"
+    : `${formatDurationCompactClock(settings.trimIn)} to ${
+        end === null ? "the end" : formatDurationCompactClock(end)
+      }`;
+
+  return (
+    <li
+      className={`group relative border-b-2 border-stage ${
+        selected ? "bg-control" : "hover:bg-control/50"
+      }`}
+    >
+      <button
+        type="button"
+        onClick={onSelect}
+        aria-current={selected || undefined}
+        title={`Edit ${name}`}
+        className="w-full px-3 pt-2.5 pb-1 flex gap-2.5 text-left cursor-pointer -outline-offset-2!"
+      >
+        <QueueThumbnail
+          source={item.source}
+          at={settings.trimIn}
+          crop={settings.crop}
+        />
+        <span className="min-w-0 flex-1">
+          <FileName name={name} className="font-medium" />
+          <span className="flex gap-2 text-note text-ink-2">
+            <span>{range}</span>
+            {durationSeconds !== null && (
+              <span>{formatClipLength(durationSeconds)}</span>
+            )}
+          </span>
+          <span className="flex gap-2 text-note text-ink-2 whitespace-nowrap overflow-hidden">
+            {describeQueueItem(view).map((part) => (
+              <span key={part}>{part}</span>
+            ))}
+          </span>
+        </span>
+      </button>
+
+      <div className="min-h-7 px-3 pb-1.5 flex items-center gap-1.5">
+        <div className="min-w-0 flex-1">
+          {status === "pending" && (
+            <span className="text-ink-2">
+              {view.estimatedBytes ? `Waiting, ~${size(view.estimatedBytes)}` : "Waiting"}
+            </span>
+          )}
+          {status === "cancelled" && <span className="text-ink-2">Stopped</span>}
+          {status === "running" && (
+            <div className="space-y-1.5 pb-1">
+              <div className="flex justify-between">
+                <span className="font-medium">Exporting {percent}%</span>
+                {progress?.etaSeconds != null && (
+                  <span className="text-ink-2">
+                    {formatTimeLeft(progress.etaSeconds)}
+                  </span>
+                )}
+              </div>
+              <ProgressBar percent={percent} label={`Exporting ${name}`} />
+            </div>
+          )}
+          {completed && (
+            <span className="flex items-center gap-1.5 whitespace-nowrap">
+              <Check aria-hidden="true" className="w-4 h-4 text-ok shrink-0" />
+              Saved, {size(completed.sizeBytes)}
+            </span>
+          )}
+          {failed && (
+            <span className="flex items-start gap-1.5" title={failed.summary}>
+              <CircleAlert
+                aria-hidden="true"
+                className="w-4 h-4 mt-px text-error shrink-0"
+              />
+              <span className="line-clamp-2">{failed.summary}</span>
+            </span>
+          )}
+        </div>
+
+        {completed && (
+          <IconButton
+            label={`Open the folder of ${name}`}
+            title="Open folder"
+            onClick={() => onRevealOutput(completed.outputPath)}
+          >
+            <FolderOpen className="w-4 h-4" />
+          </IconButton>
+        )}
+        {(completed || failed) && (
+          <Button
+            variant="quiet"
+            onClick={() =>
+              onInspectLog({ result: completed, error: failed, title: name })
+            }
+          >
+            Log
+          </Button>
+        )}
+        {status === "pending" && (
+          <span className="flex opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
+            <IconButton label={`Move ${name} up`} disabled={!onMoveUp} onClick={onMoveUp}>
+              <ArrowUp className="w-4 h-4" />
+            </IconButton>
+            <IconButton
+              label={`Move ${name} down`}
+              disabled={!onMoveDown}
+              onClick={onMoveDown}
+            >
+              <ArrowDown className="w-4 h-4" />
+            </IconButton>
+          </span>
+        )}
+        {status !== "running" && (
+          <IconButton
+            label={`Remove ${name} from the queue`}
+            title="Remove from the queue"
+            variant="danger"
+            onClick={onRemove}
+          >
+            <X className="w-4 h-4" />
+          </IconButton>
+        )}
+      </div>
+    </li>
+  );
+}

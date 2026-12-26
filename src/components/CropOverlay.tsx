@@ -232,10 +232,11 @@ export function CropOverlay({
           top: `${boxTop}px`,
           width: `${boxW}px`,
           height: `${boxH}px`,
-          boxShadow: "0 0 0 9999px rgba(10, 10, 12, 0.64)",
-          border: interactive
-            ? "1.5px solid #2D8CFF"
-            : "1px dashed rgba(45, 140, 255, 0.7)",
+          boxShadow:
+            "inset 0 0 0 1px rgb(0 0 0 / 0.6), 0 0 0 9999px rgb(20 20 20 / 0.7)",
+          // Dark lines on both sides keep the frame visible on yellow footage.
+          outline: "1px solid rgb(0 0 0 / 0.6)",
+          border: `${interactive ? 2 : 1}px solid var(--color-marker)`,
         }}
         onPointerDown={(e) => handlePointerDown(e, "move")}
         onPointerMove={handlePointerMove}
@@ -253,7 +254,7 @@ export function CropOverlay({
         )}
 
         {/* Dimensions tag */}
-        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-[#18181A]/85 border border-[#34343B] text-[10.5px] font-mono tabular-nums text-[#ECECEF] pointer-events-none">
+        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-stage/85 text-note text-ink pointer-events-none">
           {crop.width}×{crop.height}
         </div>
 
@@ -262,7 +263,7 @@ export function CropOverlay({
           handles.map((hdl) => (
             <div
               key={hdl.id}
-              className={`absolute bg-[#ECECEF] border border-[#2D8CFF] rounded-[2px] shadow-sm ${hdl.className}`}
+              className={`absolute bg-marker outline outline-black/60 rounded-[2px] ${hdl.className}`}
               style={{ cursor: hdl.cursor }}
               onPointerDown={(e) => handlePointerDown(e, hdl.id)}
               onPointerMove={handlePointerMove}
