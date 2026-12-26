@@ -456,18 +456,27 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let known = |tag: &Option<String>| {
         !matches!(tag.as_deref(), None | Some("" | "unknown" | "unspecified"))
     };
+    let is_rgb = m.video.color_space.as_deref() == Some("gbr")
+        || m.video.pixel_format.starts_with("gbr")
+        || m.video.pixel_format.starts_with("rgb")
+        || m.video.pixel_format.starts_with("bgr");
     let convert_sdr = tags
         .iter()
         .any(|(_, tag)| known(tag) && tag.as_deref() != Some("bt709"));
-    let sdr_filter = convert_sdr.then(|| {
-        let mut filter = String::from("colorspace=all=bt709:range=tv");
-        for (key, tag) in tags {
-            if !known(tag) {
-                filter.push_str(&format!(":{key}=bt709"));
+    let sdr_filter = if is_rgb {
+        // FFmpeg's `colorspace` filter rejects `gbr` RGB inputs; convert via `scale` instead.
+        Some(String::from("scale=out_color_matrix=bt709:out_range=tv"))
+    } else {
+        convert_sdr.then(|| {
+            let mut filter = String::from("colorspace=all=bt709:range=tv");
+            for (key, tag) in tags {
+                if !known(tag) {
+                    filter.push_str(&format!(":{key}=bt709"));
+                }
             }
-        }
-        filter
-    });
+            filter
+        })
+    };
     let mut plan = ExportPlan {
         estimate,
         needs_scale,
