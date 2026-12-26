@@ -1,0 +1,317 @@
+use crate::{
+    preview::PreviewManager,
+    settings::{AppSettings, FfmpegStatus, Store},
+};
+use cutdown_core::{
+    CancellationToken, CutdownError, ExportEstimate, ExportProgress, FfmpegPaths,
+    HardwareCapabilities, Result,
+    presets::{self, Preset},
+    probe_capabilities,
+    queue::{BatchQueue, QueueItem},
+};
+use serde::Serialize;
+use std::{collections::HashMap, path::Path, sync::Mutex};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::watch;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppBootstrap {
+    ffmpeg_status: FfmpegStatus,
+    capabilities: Option<HardwareCapabilities>,
+    capabilities_probing: bool,
+    settings: AppSettings,
+    built_in_presets: Vec<Preset>,
+    custom_presets: Vec<Preset>,
+}
+
+// Each invocation keeps one matched pair of binaries and probe results, even
+// when the user changes installations while the invocation is in flight.
+#[derive(Clone)]
+pub struct Installation {
+    pub paths: FfmpegPaths,
+    caps: watch::Receiver<Option<HardwareCapabilities>>,
+}
+
+impl Installation {
+    pub async fn capabilities(&self) -> Result<HardwareCapabilities> {
+        let mut rx = self.caps.clone();
+        let value = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| CutdownError::new("Could not check FFmpeg capabilities."))?;
+        Ok(value.as_ref().unwrap().clone())
+    }
+}
+
+struct Configuration {
+    settings: AppSettings,
+    paths: Result<FfmpegPaths>,
+    caps: watch::Sender<Option<HardwareCapabilities>>,
+}
+
+impl Configuration {
+    fn new(store: &Store, settings: AppSettings) -> Self {
+        Self {
+            paths: store.discover(&settings),
+            settings,
+            caps: watch::Sender::new(None),
+        }
+    }
+
+    fn bootstrap(&self, store: &Store) -> Result<AppBootstrap> {
+        let capabilities = self.caps.borrow().clone();
+        Ok(AppBootstrap {
+            ffmpeg_status: (&self.paths).into(),
+            capabilities_probing: self.paths.is_ok() && capabilities.is_none(),
+            capabilities,
+            settings: self.settings.clone(),
+            built_in_presets: presets::built_in_presets(),
+            custom_presets: presets::load_presets(&store.presets)?,
+        })
+    }
+
+    fn probe(&self, app: &AppHandle, store: &Store) {
+        let Ok(paths) = self.paths.clone() else {
+            return;
+        };
+        let tx = self.caps.clone();
+        let cache = store.capabilities.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let caps = probe_capabilities(&paths, Some(&cache));
+            tx.send_replace(Some(caps.clone()));
+            let state = app.state::<AppState>();
+            let config = state.config.lock().unwrap();
+            if config.caps.same_channel(&tx) {
+                let _ = app.emit("capabilities-ready", caps);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueStateEvent {
+    items: Vec<QueueItemView>,
+    running: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueItemView {
+    item: QueueItem,
+    file_name: String,
+    duration_seconds: Option<f64>,
+    resolution_label: Option<String>,
+    estimated_bytes: Option<u64>,
+    progress: Option<ExportProgress>,
+}
+
+#[derive(Default)]
+pub struct Jobs {
+    pub single: Option<(String, CancellationToken)>,
+    pub runner: Option<CancellationToken>,
+    pub queue: BatchQueue,
+    pub estimates: HashMap<u64, ExportEstimate>,
+    pub progress: Option<(u64, ExportProgress)>,
+}
+
+impl Jobs {
+    pub fn ensure_idle(&self) -> Result<()> {
+        if self.single.is_some() || self.runner.is_some() {
+            return Err(CutdownError::new(
+                "An export is already running. Wait for it to finish or cancel it first.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> QueueStateEvent {
+        let items = self
+            .queue
+            .items()
+            .iter()
+            .map(|item| {
+                let estimate = self.estimates.get(&item.id);
+                QueueItemView {
+                    item: item.clone(),
+                    file_name: item
+                        .source
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    duration_seconds: estimate.map(|e| e.duration_seconds),
+                    resolution_label: estimate
+                        .map(|e| format!("{} × {}", e.dimensions.width, e.dimensions.height)),
+                    estimated_bytes: estimate.map(|e| e.estimated_bytes),
+                    progress: self
+                        .progress
+                        .as_ref()
+                        .filter(|(id, _)| *id == item.id)
+                        .map(|(_, p)| p.clone()),
+                }
+            })
+            .collect();
+        QueueStateEvent {
+            items,
+            running: self.runner.as_ref().is_some_and(|t| !t.is_cancelled()),
+        }
+    }
+
+    pub fn publish(&self, app: &AppHandle) -> QueueStateEvent {
+        let event = self.snapshot();
+        let _ = app.emit("queue-updated", &event);
+        event
+    }
+}
+
+pub struct AppState {
+    store: Store,
+    config: Mutex<Configuration>,
+    pub preview: PreviewManager,
+    pub jobs: Mutex<Jobs>,
+    pub idle: tokio::sync::Notify,
+}
+
+impl AppState {
+    pub fn new(app: &AppHandle) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        let store = Store::new(app)?;
+        let config = Configuration::new(&store, store.load()?);
+        Ok(Self {
+            store,
+            config: Mutex::new(config),
+            preview: tauri::async_runtime::block_on(PreviewManager::new())?,
+            jobs: Mutex::default(),
+            idle: Default::default(),
+        })
+    }
+
+    pub fn probe(&self, app: &AppHandle) {
+        self.config.lock().unwrap().probe(app, &self.store);
+    }
+
+    pub fn installation(&self) -> Result<Installation> {
+        let config = self.config.lock().unwrap();
+        Ok(Installation {
+            paths: config.paths.clone()?,
+            caps: config.caps.subscribe(),
+        })
+    }
+
+    pub fn bootstrap(&self) -> Result<AppBootstrap> {
+        self.config.lock().unwrap().bootstrap(&self.store)
+    }
+
+    pub fn configure(&self, app: &AppHandle, settings: AppSettings) -> Result<AppBootstrap> {
+        let mut config = self.config.lock().unwrap();
+        self.store.save(&settings)?;
+        if config.settings.custom_ffmpeg_path != settings.custom_ffmpeg_path
+            || config.settings.custom_ffprobe_path != settings.custom_ffprobe_path
+            || config.paths.is_err()
+        {
+            *config = Configuration::new(&self.store, settings);
+            config.probe(app, &self.store);
+        } else {
+            config.settings = settings;
+        }
+        config.bootstrap(&self.store)
+    }
+
+    pub fn remember_folder(&self, output: &Path) {
+        let mut config = self.config.lock().unwrap();
+        if config.settings.remember_last_output_folder
+            && let Some(parent) = output.parent()
+        {
+            config.settings.last_output_folder = Some(parent.to_string_lossy().into_owned());
+            if let Err(e) = self.store.save(&config.settings) {
+                eprintln!("Could not remember the last output folder. {e}");
+            }
+        }
+    }
+
+    pub fn output_folder(&self) -> Option<String> {
+        let config = self.config.lock().unwrap();
+        config
+            .settings
+            .last_output_folder
+            .clone()
+            .filter(|_| config.settings.remember_last_output_folder)
+    }
+
+    pub fn change_presets(&self, change: impl FnOnce(&Path) -> Result<()>) -> Result<Vec<Preset>> {
+        let _guard = self.config.lock().unwrap();
+        change(&self.store.presets)?;
+        presets::load_presets(&self.store.presets)
+    }
+
+    pub fn shutdown(&self) {
+        self.preview.shutdown();
+        {
+            let jobs = self.jobs.lock().unwrap();
+            if let Some((_, token)) = &jobs.single {
+                token.cancel();
+            } else if let Some(token) = &jobs.runner {
+                token.cancel();
+            }
+        }
+        // Give the core runner time to reap FFmpeg and drop its private part directory.
+        tauri::async_runtime::block_on(async {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                self.preview.wait_for_cleanup().await;
+                loop {
+                    let notified = self.idle.notified();
+                    if self.jobs.lock().unwrap().ensure_idle().is_ok() {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn queue_snapshot_preserves_failure_details_and_the_next_job() {
+        let mut jobs = Jobs::default();
+        let ids = jobs
+            .queue
+            .bulk_add(["bad.mkv".into(), "next.mov".into()], &Default::default());
+        jobs.runner = Some(CancellationToken::new());
+        assert!(jobs.ensure_idle().is_err());
+        assert_eq!(jobs.queue.start_next().unwrap().id, ids[0]);
+        let error =
+            CutdownError::new("Invalid input").with_log("ffprobe".into(), "bad data".into());
+        jobs.queue.finish(ids[0], Err(error)).unwrap();
+        assert_eq!(jobs.queue.start_next().unwrap().id, ids[1]);
+        let event = serde_json::to_value(jobs.snapshot()).unwrap();
+        assert_eq!(event["running"], true);
+        assert_eq!(
+            event["items"][0]["item"]["status"],
+            json!({
+                "failed": {"kind": "other", "summary": "Invalid input", "ffmpegCommand": "ffprobe", "ffmpegStderr": "bad data"}
+            })
+        );
+        assert_eq!(
+            event["items"][1],
+            json!({
+                "item": {
+                    "id": ids[1], "source": "next.mov", "destination": null,
+                    "settings": cutdown_core::ExportSettings::default(), "status": "running"
+                },
+                "fileName": "next.mov", "durationSeconds": null, "resolutionLabel": null,
+                "estimatedBytes": null, "progress": null
+            })
+        );
+        jobs.runner.as_ref().unwrap().cancel();
+        assert!(!jobs.snapshot().running);
+        assert!(jobs.ensure_idle().is_err());
+    }
+}

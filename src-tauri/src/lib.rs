@@ -1,0 +1,46 @@
+mod commands;
+mod preview;
+mod settings;
+mod state;
+
+use state::AppState;
+use tauri::{Manager, RunEvent};
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            app.manage(AppState::new(app.handle())?);
+            app.state::<AppState>().probe(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_app_bootstrap,
+            commands::probe_clip,
+            commands::prepare_preview,
+            commands::estimate_export_cmd,
+            commands::suggest_output_path,
+            commands::start_export,
+            commands::cancel_export,
+            commands::save_custom_preset,
+            commands::delete_custom_preset,
+            commands::update_app_settings,
+            commands::reveal_in_folder,
+            commands::queue_list,
+            commands::queue_add,
+            commands::queue_bulk_add,
+            commands::queue_update,
+            commands::queue_remove,
+            commands::queue_reorder,
+            commands::queue_clear_finished,
+            commands::queue_start,
+            commands::queue_stop,
+        ])
+        .build(tauri::generate_context!())
+        .expect("could not initialize Cutdown")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<AppState>().shutdown();
+            }
+        });
+}
