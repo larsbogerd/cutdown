@@ -28,6 +28,7 @@ import {
   createBatchTemplate,
   createDefaultSettings,
   cropToDisplayDimensions,
+  deriveBaseResolutionFromCropped,
   fileNameFromPath,
   folderFromPath,
   getClipDuration,
@@ -37,7 +38,6 @@ import {
   joinPath,
   rationalToNumber,
   snapEvenFloor,
-  snapEvenRound,
   snapToFrameStart,
   stripKnownVideoExtension,
 } from "./lib/format";
@@ -421,9 +421,11 @@ export default function App() {
         setEditingQueueItemId(queueItemId);
 
         if (overrideSettings) {
-          baseResolutionRef.current = overrideSettings.crop
-            ? "matchSource"
-            : overrideSettings.resolution;
+          baseResolutionRef.current = deriveBaseResolutionFromCropped(
+            overrideSettings.resolution,
+            overrideSettings.crop,
+            probed
+          );
         }
 
         const nextSettings: ExportSettings = overrideSettings
@@ -764,36 +766,12 @@ export default function App() {
       setActivePresetName(null);
 
       const updateBaseForResolution = () => {
-        if (!media || !settings.crop) {
-          baseResolutionRef.current = {
-            custom: { width: evenW, height: evenH },
-          };
-          return;
-        }
-        const fullDisplay = cropToDisplayDimensions(null, media, preview);
-        const croppedDisplay = cropToDisplayDimensions(
+        baseResolutionRef.current = deriveBaseResolutionFromCropped(
+          { custom: { width: evenW, height: evenH } },
           settings.crop,
           media,
           preview
         );
-        if (croppedDisplay.width > 0 && croppedDisplay.height > 0) {
-          const scale = Math.min(
-            evenW / croppedDisplay.width,
-            evenH / croppedDisplay.height
-          );
-          if (Number.isFinite(scale) && scale > 0) {
-            baseResolutionRef.current = {
-              custom: {
-                width: Math.max(16, snapEvenRound(fullDisplay.width * scale)),
-                height: Math.max(16, snapEvenRound(fullDisplay.height * scale)),
-              },
-            };
-            return;
-          }
-        }
-        baseResolutionRef.current = {
-          custom: { width: evenW, height: evenH },
-        };
       };
 
       if (!checkCropMismatch || !media) {
@@ -1371,7 +1349,12 @@ export default function App() {
     setSettings((prev) => {
       const next = applyViabilitySuggestion(prev, media, suggestion);
       if (next.resolution !== prev.resolution) {
-        baseResolutionRef.current = next.resolution;
+        baseResolutionRef.current = deriveBaseResolutionFromCropped(
+          next.resolution,
+          prev.crop,
+          media,
+          preview
+        );
       }
       return next;
     });
@@ -1589,6 +1572,9 @@ export default function App() {
   const handleCropAspectChange = (preset: CropAspectPreset) => {
     setCustomCropAspectRatio(null);
     setCropAspect(preset);
+    if (preset === "free") {
+      setAspectRatioLocked(false);
+    }
   };
 
   const handleCropChange = (
@@ -1614,6 +1600,9 @@ export default function App() {
 
     if (options?.nextAspectPreset !== undefined) {
       setCropAspect(options.nextAspectPreset);
+      if (options.nextAspectPreset === "free" && normalizedCrop !== null) {
+        setAspectRatioLocked(false);
+      }
     }
 
     const clearingMatched =
@@ -1626,15 +1615,16 @@ export default function App() {
     const curSettings = settingsRef.current;
     const prevW = curSettings.crop?.width ?? maxW;
     const prevH = curSettings.crop?.height ?? maxH;
+    const sizeChanged =
+      normalizedCrop !== null &&
+      (prevW !== normalizedCrop.width || prevH !== normalizedCrop.height);
     const willChangeResolution =
       normalizedCrop === null
         ? curSettings.resolution !== baseResolutionRef.current
         : !isMatchedOutput &&
-          (baseResolutionRef.current === "matchSource"
-            ? curSettings.resolution !== "matchSource"
-            : prevW !== normalizedCrop.width ||
-              prevH !== normalizedCrop.height ||
-              Boolean(options?.clearMatchedAspect));
+          (sizeChanged || Boolean(options?.clearMatchedAspect)) &&
+          (baseResolutionRef.current !== "matchSource" ||
+            curSettings.resolution !== "matchSource");
 
     if (willChangeResolution) {
       setActivePresetName(null);
@@ -1649,44 +1639,43 @@ export default function App() {
         return { ...prev, crop: normalizedCrop };
       }
 
-      if (baseResolutionRef.current === "matchSource") {
-        return { ...prev, crop: normalizedCrop, resolution: "matchSource" };
-      }
-
       const pW = prev.crop?.width ?? maxW;
       const pH = prev.crop?.height ?? maxH;
       const nextW = normalizedCrop.width;
       const nextH = normalizedCrop.height;
 
-      // Update custom output resolution when crop dimensions change or exiting matched-output mode
-      if (pW !== nextW || pH !== nextH || options?.clearMatchedAspect) {
-        const nextResolution = computeCroppedOutputResolution(
-          normalizedCrop,
-          baseResolutionRef.current,
-          media,
-          preview
-        );
-        return {
-          ...prev,
-          crop: normalizedCrop,
-          resolution: nextResolution,
-        };
+      // Pure pan (same crop W×H) never alters the output resolution.
+      if (pW === nextW && pH === nextH && !options?.clearMatchedAspect) {
+        return { ...prev, crop: normalizedCrop };
       }
-      return { ...prev, crop: normalizedCrop };
+
+      if (baseResolutionRef.current === "matchSource") {
+        return { ...prev, crop: normalizedCrop, resolution: "matchSource" };
+      }
+
+      const nextResolution = computeCroppedOutputResolution(
+        normalizedCrop,
+        baseResolutionRef.current,
+        media,
+        preview
+      );
+      return {
+        ...prev,
+        crop: normalizedCrop,
+        resolution: nextResolution,
+      };
     });
   };
 
+  // Only constrain Free crop drags when the user has a custom output resolution
+  // with Aspect Ratio Lock enabled (so Match Source Free crop is always unconstrained).
   const lockedCropAspectRatio = useMemo(() => {
-    if (!aspectRatioLocked) return null;
-    if (settings.resolution !== "matchSource") {
-      const { width, height } = settings.resolution.custom;
-      return height > 0 ? width / height : null;
+    if (!aspectRatioLocked || settings.resolution === "matchSource") {
+      return null;
     }
-    if (media && media.video.displayHeight > 0) {
-      return media.video.displayWidth / media.video.displayHeight;
-    }
-    return null;
-  }, [aspectRatioLocked, settings.resolution, media]);
+    const { width, height } = settings.resolution.custom;
+    return height > 0 ? width / height : null;
+  }, [aspectRatioLocked, settings.resolution]);
 
   const matchedOutputLabel =
     customCropAspectRatio !== null && settings.resolution !== "matchSource"

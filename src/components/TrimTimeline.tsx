@@ -186,8 +186,11 @@ export function TrimTimeline({
   }, [scheduleZoomedStripUpdate]);
 
   // Premiere-style wheel zoom (Option/Alt + Scroll or Cmd/Ctrl + Scroll)
+  // Keep unrounded zoom in a ref so 1px trackpad deltas accumulate smoothly from 1×.
   const zoomRef = useRef(zoom);
-  zoomRef.current = zoom;
+  if (Math.abs(zoomRef.current - zoom) > 0.015) {
+    zoomRef.current = zoom;
+  }
   const onZoomChangeRef = useRef(onZoomChange);
   onZoomChangeRef.current = onZoomChange;
 
@@ -213,15 +216,15 @@ export function TrimTimeline({
             : e.deltaY;
       const clampedDelta = Math.max(-160, Math.min(160, deltaPx));
       const factor = Math.exp(-clampedDelta * 0.0045);
-      const rawNext = zoomRef.current * factor;
-      const clamped = Math.max(1, Math.min(20, Number(rawNext.toFixed(2))));
-      const nextZoom =
-        clamped < 1.02 && clampedDelta > 0 ? 1 : clamped;
+      const exactNext = Math.max(1, Math.min(20, zoomRef.current * factor));
+      const snappedExact = exactNext < 1.005 && clampedDelta > 0 ? 1 : exactNext;
+      zoomRef.current = snappedExact;
 
-      if (nextZoom !== zoomRef.current) {
-        pendingAnchorRef.current = { anchorTime, pointerOffsetPx };
-        onZoomChangeRef.current(nextZoom);
-      }
+      const published = Number(snappedExact.toFixed(2));
+      const nextZoom = published < 1.01 && clampedDelta > 0 ? 1 : published;
+
+      pendingAnchorRef.current = { anchorTime, pointerOffsetPx };
+      onZoomChangeRef.current(nextZoom);
     };
 
     scrollEl.addEventListener("wheel", handleWheel, { passive: false });

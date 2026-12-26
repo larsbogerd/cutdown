@@ -27,6 +27,8 @@ interface DragState {
   startClientX: number;
   startClientY: number;
   startCrop: CropRect;
+  /** Frozen aspect ratio in crop pixel space at pointer-down to prevent rounding drift. */
+  startRatio: number | null;
 }
 
 const MIN_CROP_PX = 16;
@@ -85,6 +87,7 @@ export function CropOverlay({
       startClientX: e.clientX,
       startClientY: e.clientY,
       startCrop: { ...crop },
+      startRatio: ratio,
     };
     setDragging(true);
   };
@@ -97,6 +100,7 @@ export function CropOverlay({
     const dySrc = (e.clientY - state.startClientY) / scaleY;
     const s = state.startCrop;
     const h = state.handle;
+    const activeRatio = state.startRatio;
 
     if (h === "move") {
       const nextX = snapEvenRound(Math.max(0, Math.min(maxW - s.width, s.x + dxSrc)));
@@ -125,17 +129,17 @@ export function CropOverlay({
     if (moveTop) top = Math.max(0, Math.min(bottom - MIN_CROP_PX, s.y + dySrc));
     if (moveBottom) bottom = Math.min(maxH, Math.max(top + MIN_CROP_PX, s.y + s.height + dySrc));
 
-    if (ratio !== null) {
+    if (activeRatio !== null) {
       let w = right - left;
       let ht = bottom - top;
 
       if ((moveLeft || moveRight) && !(moveTop || moveBottom)) {
         // Horizontal edge drag — adjust height symmetrically around center
-        ht = w / ratio;
+        ht = w / activeRatio;
         const cy = s.y + s.height / 2;
         if (ht > maxH) {
           ht = maxH;
-          w = ht * ratio;
+          w = ht * activeRatio;
         }
         top = Math.max(0, Math.min(maxH - ht, cy - ht / 2));
         bottom = top + ht;
@@ -143,11 +147,11 @@ export function CropOverlay({
         else right = left + w;
       } else if ((moveTop || moveBottom) && !(moveLeft || moveRight)) {
         // Vertical edge drag — adjust width symmetrically around center
-        w = ht * ratio;
+        w = ht * activeRatio;
         const cx = s.x + s.width / 2;
         if (w > maxW) {
           w = maxW;
-          ht = w / ratio;
+          ht = w / activeRatio;
         }
         left = Math.max(0, Math.min(maxW - w, cx - w / 2));
         right = left + w;
@@ -155,10 +159,10 @@ export function CropOverlay({
         else bottom = top + ht;
       } else {
         // Corner drag — fit within dragged box
-        if (w / ht > ratio) {
-          w = ht * ratio;
+        if (w / ht > activeRatio) {
+          w = ht * activeRatio;
         } else {
-          ht = w / ratio;
+          ht = w / activeRatio;
         }
         if (moveLeft) left = right - w;
         else right = left + w;
@@ -175,14 +179,14 @@ export function CropOverlay({
 
     if (x + width > maxW) {
       width = snapEvenFloor(maxW - x);
-      if (ratio !== null) {
-        height = Math.max(MIN_CROP_PX, snapEvenFloor(width / ratio));
+      if (activeRatio !== null) {
+        height = Math.max(MIN_CROP_PX, snapEvenFloor(width / activeRatio));
       }
     }
     if (y + height > maxH) {
       height = snapEvenFloor(maxH - y);
-      if (ratio !== null) {
-        width = Math.max(MIN_CROP_PX, snapEvenFloor(height * ratio));
+      if (activeRatio !== null) {
+        width = Math.max(MIN_CROP_PX, snapEvenFloor(height * activeRatio));
       }
     }
 

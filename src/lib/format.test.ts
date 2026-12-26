@@ -9,6 +9,7 @@ import {
   createBatchTemplate,
   createDefaultSettings,
   cropToDisplayDimensions,
+  deriveBaseResolutionFromCropped,
   folderFromPath,
   formatBitrate,
   formatBytes,
@@ -613,6 +614,30 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
     const template = createBatchTemplate(croppedSettings, clip4k, base1080p);
     expect(template.crop).toBeNull();
     expect(template.resolution).toEqual(base1080p);
+
+    // Inverting a cropped queue item (608x1080 on 4K 9:16 crop) recovers exact 1920x1080 base
+    expect(
+      deriveBaseResolutionFromCropped(
+        { custom: { width: 608, height: 1080 } },
+        crop9x16,
+        clip4k
+      )
+    ).toEqual({ custom: { width: 1920, height: 1080 } });
+
+    // Inverting a dropResolution suggestion (360x638 on 4K 9:16 crop) recovers a 16:9 full-frame base
+    const droppedBase = deriveBaseResolutionFromCropped(
+      { custom: { width: 360, height: 638 } },
+      crop9x16,
+      clip4k
+    );
+    expect(droppedBase).not.toBe("matchSource");
+    if (droppedBase !== "matchSource") {
+      expect(droppedBase.custom.width / droppedBase.custom.height).toBeCloseTo(
+        16 / 9,
+        2
+      );
+      expect(droppedBase.custom.height).toBeGreaterThanOrEqual(638);
+    }
   });
 
   it("handles anamorphic SAR display space vs crop pixel space accurately (Review P2 #3)", () => {
