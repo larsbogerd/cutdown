@@ -222,6 +222,7 @@ export interface AppSettings {
   rememberLastOutputFolder: boolean;
   lastOutputFolder: string | null;
   skipSplitConfirmation: boolean;
+  checkUpdatesOnLaunch: boolean;
 }
 
 export type MenuAction =
@@ -232,7 +233,8 @@ export type MenuAction =
   | "open-settings"
   | "toggle-queue"
   | "toggle-crop"
-  | "toggle-log";
+  | "toggle-log"
+  | "check-updates";
 
 export interface AppBootstrap {
   ffmpegStatus: FfmpegStatus;

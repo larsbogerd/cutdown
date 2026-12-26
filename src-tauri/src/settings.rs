@@ -16,6 +16,9 @@ pub struct AppSettings {
     pub last_output_folder: Option<String>,
     #[serde(default)]
     pub skip_split_confirmation: bool,
+    /// Opt-in. Cutdown makes no network request on launch while this is off.
+    #[serde(default)]
+    pub check_updates_on_launch: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -192,13 +195,15 @@ mod tests {
             "customFfmpegPath": pair.ffmpeg, "customFfprobePath": pair.ffprobe,
             "rememberLastOutputFolder": true, "lastOutputFolder": "folder #1"
         });
-        // Settings saved before v0.2 lack this field.
+        // Settings saved before v0.2 lack the later fields.
         fs::create_dir_all(store.settings.parent().unwrap()).unwrap();
         fs::write(&store.settings, json.to_string()).unwrap();
         let old = store.load().unwrap();
         assert!(old.remember_last_output_folder && !old.skip_split_confirmation);
+        assert!(!old.check_updates_on_launch);
         assert!(store.warning().is_none());
         json["skipSplitConfirmation"] = true.into();
+        json["checkUpdatesOnLaunch"] = true.into();
         store
             .save(&serde_json::from_value(json.clone()).unwrap())
             .unwrap();
