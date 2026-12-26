@@ -315,3 +315,8 @@ export interface QueueStateEvent {
   items: QueueItemView[];
   running: boolean;
 }
+
+export interface QueueDuplicateResult {
+  state: QueueStateEvent;
+  duplicatedItemId: number;
+}

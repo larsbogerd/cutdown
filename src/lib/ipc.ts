@@ -18,6 +18,7 @@ import type {
   Preset,
   PreviewReadyEvent,
   PreviewSession,
+  QueueDuplicateResult,
   QueueItemView,
   QueueStateEvent,
 } from "../types/ipc";
@@ -316,6 +317,17 @@ export async function queueUpdate(
     destination,
   });
   return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueDuplicate(
+  id: number
+): Promise<QueueDuplicateResult | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<QueueDuplicateResult>("queue_duplicate", { id });
+  return {
+    state: normalizeQueueState(raw.state),
+    duplicatedItemId: raw.duplicatedItemId,
+  };
 }
 
 export async function queueRemove(id: number): Promise<QueueStateEvent | null> {

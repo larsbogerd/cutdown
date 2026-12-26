@@ -148,6 +148,46 @@ fn reserved_destinations(jobs: &Jobs) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// A free name for the copy of a job, based on the name of the original. Unlike
+/// `reserved_destinations`, this also skips the names of finished jobs.
+fn duplicate_destination(jobs: &Jobs, id: u64, folder: Option<&Path>) -> Result<PathBuf> {
+    let items = jobs.queue.items();
+    let original = items
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| CutdownError::new("This job has been removed."))?;
+    let saved = |item: &QueueItem| match &item.status {
+        QueueItemStatus::Completed(result) => Some(result.output_path.clone()),
+        _ => None,
+    };
+    let mut reserved: HashSet<PathBuf> = items
+        .iter()
+        .flat_map(|item| [item.destination.clone(), saved(item)])
+        .flatten()
+        .collect();
+    // A job without a destination picks its default name when it starts.
+    for item in items.iter().filter(|item| {
+        item.destination.is_none()
+            && matches!(
+                item.status,
+                QueueItemStatus::Pending | QueueItemStatus::Running
+            )
+    }) {
+        if let Ok(path) = output_path(&item.source, folder, item.settings.container, &reserved) {
+            reserved.insert(path);
+        }
+    }
+    match original.destination.clone().or_else(|| saved(original)) {
+        Some(path) => available_path(&path, &reserved),
+        None => output_path(
+            &original.source,
+            folder,
+            original.settings.container,
+            &reserved,
+        ),
+    }
+}
+
 #[tauri::command]
 pub fn suggest_output_path(
     state: State<'_, AppState>,
@@ -381,6 +421,11 @@ fn add_item(
     Ok(id)
 }
 
+fn duplicate_item(jobs: &mut Jobs, id: u64, folder: Option<&Path>) -> Result<u64> {
+    let destination = duplicate_destination(jobs, id, folder)?;
+    jobs.queue.duplicate(id, destination)
+}
+
 fn pending(jobs: &Jobs, id: u64) -> Option<&QueueItem> {
     jobs.queue
         .items()
@@ -465,6 +510,27 @@ pub fn queue_update(
             .update(id, settings, destination.map(PathBuf::from))?;
         jobs.estimates.remove(&id);
         Ok(vec![id])
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicatedItem {
+    state: QueueStateEvent,
+    duplicated_item_id: u64,
+}
+
+#[tauri::command]
+pub fn queue_duplicate(app: AppHandle, id: u64) -> Result<DuplicatedItem> {
+    let folder = app.state::<AppState>().output_folder();
+    let mut duplicated_item_id = 0;
+    let state = estimate_pending(&app, |jobs| {
+        duplicated_item_id = duplicate_item(jobs, id, folder.as_deref().map(Path::new))?;
+        Ok(vec![duplicated_item_id])
+    })?;
+    Ok(DuplicatedItem {
+        state,
+        duplicated_item_id,
     })
 }
 
@@ -664,6 +730,68 @@ mod tests {
         assert_eq!(suggest(&jobs), dir.path().join("game_cutdown_3.mp4"));
         jobs.queue.cancel(running.id).unwrap();
         assert_eq!(suggest(&jobs), first);
+    }
+
+    #[test]
+    fn duplicate_destinations_skip_queued_names_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("game.mkv");
+        let name = |n: &str| dir.path().join(n);
+        std::fs::write(name("game_cutdown_2.mp4"), b"old").unwrap();
+        let mut jobs = Jobs::default();
+        let original = add_item(
+            &mut jobs,
+            source.clone(),
+            Default::default(),
+            Some(name("game_cutdown.mp4")),
+        )
+        .unwrap();
+        let copy = |jobs: &mut Jobs, id| {
+            let new_id = duplicate_item(jobs, id, None).unwrap();
+            jobs.queue
+                .items()
+                .iter()
+                .find(|item| item.id == new_id)
+                .and_then(|item| item.destination.clone())
+                .unwrap()
+        };
+        assert_eq!(copy(&mut jobs, original), name("game_cutdown_3.mp4"));
+        assert_eq!(copy(&mut jobs, original), name("game_cutdown_4.mp4"));
+
+        // A finished job keeps its name, even after its file is gone.
+        jobs.queue.start_next().unwrap();
+        jobs.queue.cancel(original).unwrap();
+        assert_eq!(copy(&mut jobs, original), name("game_cutdown_5.mp4"));
+        assert!(duplicate_item(&mut jobs, 99, None).is_err());
+    }
+
+    #[test]
+    fn duplicating_a_running_job_leaves_the_export_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("game.mkv");
+        let mut jobs = Jobs::default();
+        // Without a destination, the running export uses the default name.
+        let original = add_item(&mut jobs, source.clone(), Default::default(), None).unwrap();
+        jobs.runner = Some(CancellationToken::new());
+        let running = jobs.queue.start_next().unwrap();
+
+        let copy = duplicate_item(&mut jobs, original, None).unwrap();
+
+        let items = jobs.queue.items();
+        assert_eq!(items[0].id, running.id);
+        assert!(matches!(items[0].status, QueueItemStatus::Running));
+        assert_eq!(items[0].destination, None);
+        assert_eq!(items[0].settings, running.settings);
+        assert_eq!(items[1].id, copy);
+        assert!(matches!(items[1].status, QueueItemStatus::Pending));
+        assert_eq!(
+            items[1].destination,
+            Some(dir.path().join("game_cutdown_2.mp4"))
+        );
+        assert!(!jobs.runner.as_ref().unwrap().is_cancelled());
+        assert!(jobs.queue.next_pending().is_none());
+        jobs.queue.cancel(running.id).unwrap();
+        assert_eq!(jobs.queue.next_pending().unwrap().id, copy);
     }
 
     #[test]

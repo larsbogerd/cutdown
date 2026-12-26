@@ -1,4 +1,14 @@
-import { ArrowDown, ArrowUp, Check, CircleAlert, FolderOpen, Play, Square, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CircleAlert,
+  Copy,
+  FolderOpen,
+  Play,
+  Square,
+  X,
+} from "lucide-react";
 import type { CutdownError, ExportResult, QueueItemView } from "../types/ipc";
 import {
   describeQueueItem,
@@ -27,6 +37,7 @@ export interface BatchQueuePanelProps {
   onClearFinished: () => void;
   onSelectItem: (view: QueueItemView) => void;
   onReorderItem: (id: number, toIndex: number) => void;
+  onDuplicateItem: (id: number) => void;
   onRemoveItem: (id: number) => void;
   onRevealOutput: (path: string) => void;
   onInspectLog: (info: {
@@ -51,6 +62,7 @@ export function BatchQueuePanel({
   onClearFinished,
   onSelectItem,
   onReorderItem,
+  onDuplicateItem,
   onRemoveItem,
   onRevealOutput,
   onInspectLog,
@@ -136,6 +148,7 @@ export function BatchQueuePanel({
                     ? () => onReorderItem(view.item.id, idx + 1)
                     : undefined
                 }
+                onDuplicate={() => onDuplicateItem(view.item.id)}
                 onRemove={() => onRemoveItem(view.item.id)}
                 onRevealOutput={onRevealOutput}
                 onInspectLog={onInspectLog}
@@ -176,6 +189,7 @@ function QueueRow({
   onSelect,
   onMoveUp,
   onMoveDown,
+  onDuplicate,
   onRemove,
   onRevealOutput,
   onInspectLog,
@@ -185,6 +199,7 @@ function QueueRow({
   onSelect: () => void;
   onMoveUp?: () => void;
   onMoveDown?: () => void;
+  onDuplicate: () => void;
   onRemove: () => void;
   onRevealOutput: BatchQueuePanelProps["onRevealOutput"];
   onInspectLog: BatchQueuePanelProps["onInspectLog"];
@@ -318,6 +333,13 @@ function QueueRow({
             </IconButton>
           </span>
         )}
+        <IconButton
+          label={`Duplicate ${name}`}
+          title="Duplicate"
+          onClick={onDuplicate}
+        >
+          <Copy className="w-4 h-4" />
+        </IconButton>
         {status !== "running" && (
           <IconButton
             label={`Remove ${name} from the queue`}
