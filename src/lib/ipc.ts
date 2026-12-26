@@ -93,7 +93,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
     skipSplitConfirmation: false,
-    checkUpdatesOnLaunch: false,
+    checkUpdatesOnLaunch: true,
   },
   builtInPresets: [
     {
