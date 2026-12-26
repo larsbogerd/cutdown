@@ -26,6 +26,19 @@ pub fn get_app_bootstrap(state: State<'_, AppState>) -> Result<AppBootstrap> {
     state.bootstrap()
 }
 
+/// Whether this build can verify updates. The updater plugin only reads the public key after
+/// a full download, so the frontend asks here before it makes any network request.
+#[tauri::command]
+pub fn updater_configured(app: AppHandle) -> bool {
+    has_updater_pubkey(app.config().plugins.0.get("updater"))
+}
+
+fn has_updater_pubkey(updater: Option<&serde_json::Value>) -> bool {
+    updater
+        .and_then(|config| config.get("pubkey")?.as_str())
+        .is_some_and(|key| !key.trim().is_empty())
+}
+
 #[tauri::command]
 pub fn reprobe_capabilities(app: AppHandle, state: State<'_, AppState>) -> Result<AppBootstrap> {
     state.reprobe(&app)
@@ -619,5 +632,28 @@ mod tests {
         assert_eq!(suggest(&jobs), dir.path().join("game_cutdown_3.mp4"));
         jobs.queue.cancel(running.id).unwrap();
         assert_eq!(suggest(&jobs), first);
+    }
+
+    #[test]
+    fn updater_config_loads_and_empty_pubkey_disables_updates() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let updater = &config["plugins"]["updater"];
+        // The plugin aborts app startup when it cannot deserialize this section.
+        let parsed: tauri_plugin_updater::Config = serde_json::from_value(updater.clone()).unwrap();
+        assert_eq!(parsed.endpoints.len(), 1);
+        assert_eq!(
+            has_updater_pubkey(Some(updater)),
+            !parsed.pubkey.trim().is_empty()
+        );
+
+        assert!(!has_updater_pubkey(None));
+        assert!(!has_updater_pubkey(Some(&serde_json::json!({}))));
+        assert!(!has_updater_pubkey(Some(
+            &serde_json::json!({ "pubkey": " " })
+        )));
+        assert!(has_updater_pubkey(Some(
+            &serde_json::json!({ "pubkey": "key" })
+        )));
     }
 }

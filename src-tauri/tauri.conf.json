@@ -26,6 +26,14 @@
       "csp": "default-src 'self'; img-src 'self' http://127.0.0.1:* data: blob:; media-src 'self' http://127.0.0.1:* blob:; connect-src 'self' http://127.0.0.1:* ws://localhost:1420 ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:;"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/larsbogerd/cutdown/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

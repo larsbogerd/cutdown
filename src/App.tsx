@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Download } from "lucide-react";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -71,6 +71,7 @@ import {
   suggestOutputPath,
   updateAppSettings,
 } from "./lib/ipc";
+import { checkForUpdates, getUpdaterState, useUpdaterState } from "./lib/updater";
 import { TopBar } from "./components/TopBar";
 import { VideoMonitor } from "./components/VideoMonitor";
 import { TrimTimeline } from "./components/TrimTimeline";
@@ -99,6 +100,10 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+// Installing replaces the bundled FFmpeg, and on Windows it also closes the app.
+const UPDATE_BLOCKS_EXPORT =
+  "An update is being installed. Start the export when it has finished.";
+
 export default function App() {
   // Bootstrap & app-wide state
   const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
@@ -112,6 +117,7 @@ export default function App() {
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
     skipSplitConfirmation: false,
+    checkUpdatesOnLaunch: false,
   });
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
   const [customPresets, setCustomPresets] = useState<Preset[]>([]);
@@ -175,6 +181,10 @@ export default function App() {
 
   // Modals, drawers & drag-and-drop
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 0 opens Settings at the top. Any other value scrolls to the Updates section.
+  const [updatesFocusRequest, setUpdatesFocusRequest] = useState(0);
+  const [launchUpdateFound, setLaunchUpdateFound] = useState(false);
+  const updater = useUpdaterState();
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [pendingSplitTime, setPendingSplitTime] = useState(0);
   const [logOpen, setLogOpen] = useState(false);
@@ -315,6 +325,13 @@ export default function App() {
         if (boot.builtInPresets.length > 0) {
           setActivePresetName(boot.builtInPresets[0].name);
           setSettings(boot.builtInPresets[0].settings);
+        }
+        if (boot.settings.checkUpdatesOnLaunch) {
+          void checkForUpdates({ silent: true }).then((result) => {
+            if (!disposed && result.status === "available") {
+              setLaunchUpdateFound(true);
+            }
+          });
         }
       } catch (err) {
         if (disposed) return;
@@ -870,6 +887,10 @@ export default function App() {
   const handleStartExport = useCallback(async () => {
     const fullFileName = buildOutputFileName(outputFileStem, settings.container);
     if (!media || exporting || !fullFileName) return;
+    if (getUpdaterState().status === "downloading") {
+      setAppError(UPDATE_BLOCKS_EXPORT);
+      return;
+    }
     if (
       settings.codec !== "proRes" &&
       "fitToSize" in settings.rateControl &&
@@ -1341,6 +1362,29 @@ export default function App() {
     }
   };
 
+  const handleStartQueue = async () => {
+    if (getUpdaterState().status === "downloading") {
+      setAppError(UPDATE_BLOCKS_EXPORT);
+      return;
+    }
+    try {
+      await queueStart();
+    } catch (err) {
+      setAppError(normalizeCutdownError(err).summary);
+    }
+  };
+
+  const openSettings = () => {
+    setUpdatesFocusRequest(0);
+    setSettingsOpen(true);
+  };
+
+  const openUpdates = () => {
+    setLaunchUpdateFound(false);
+    setUpdatesFocusRequest((n) => n + 1);
+    setSettingsOpen(true);
+  };
+
   // Wire native desktop menu bar actions to latest React handlers
   menuActionHandlerRef.current = (action: MenuAction) => {
     switch (action) {
@@ -1361,7 +1405,11 @@ export default function App() {
         void handleStartExport();
         break;
       case "open-settings":
-        setSettingsOpen(true);
+        openSettings();
+        break;
+      case "check-updates":
+        openUpdates();
+        void checkForUpdates();
         break;
       case "toggle-queue":
         setQueueExpanded((v) => !v);
@@ -1457,8 +1505,36 @@ export default function App() {
         onCloseClip={handleCloseClip}
         onOpenClip={() => void handleOpenClip()}
         onOpenLog={() => setLogOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={openSettings}
       />
+
+      {launchUpdateFound && updater.status === "available" && (
+        <div
+          role="status"
+          className="shrink-0 px-3 py-1.5 bg-[#2D8CFF]/12 border-b border-[#2D8CFF]/35 flex items-center justify-between gap-2 text-[12px] text-[#ECECEF]"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Download className="w-3.5 h-3.5 text-[#2D8CFF] shrink-0" />
+            <span className="truncate">Cutdown v{updater.version} is available.</span>
+          </div>
+          <div className="shrink-0 flex items-center gap-3 text-[11px]">
+            <button
+              type="button"
+              onClick={openUpdates}
+              className="text-[#2D8CFF] hover:text-[#6BAEFF] cursor-pointer"
+            >
+              View in Settings
+            </button>
+            <button
+              type="button"
+              onClick={() => setLaunchUpdateFound(false)}
+              className="text-[#9C9CA6] hover:text-[#ECECEF] cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {configWarning && (
         <div className="shrink-0 px-3 py-1.5 bg-[#E5A024]/12 border-b border-[#E5A024]/35 flex items-center justify-between gap-2 text-[12px] text-[#ECECEF]">
@@ -1516,11 +1592,7 @@ export default function App() {
                 isDragOverQueue={dragOverTarget === "queue"}
                 panelRef={queuePanelRef}
                 onClose={() => setQueueExpanded(false)}
-                onStartQueue={() =>
-                  void queueStart().catch((err) =>
-                    setAppError(normalizeCutdownError(err).summary)
-                  )
-                }
+                onStartQueue={() => void handleStartQueue()}
                 onStopQueue={() =>
                   void queueStop().catch((err) =>
                     setAppError(normalizeCutdownError(err).summary)
@@ -1711,6 +1783,8 @@ export default function App() {
         ffmpegStatus={ffmpegStatus}
         capabilities={capabilities}
         capabilitiesProbing={capabilitiesProbing}
+        exportRunning={exporting || queueRunning}
+        updatesFocusRequest={updatesFocusRequest}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveAppSettings}
         onReprobeCapabilities={handleReprobeCapabilities}

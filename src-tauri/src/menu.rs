@@ -4,7 +4,7 @@ use tauri::{
 };
 
 /// Item IDs forwarded to the frontend. Keep in sync with `MenuAction` in `src/types/ipc.ts`.
-const ACTIONS: [&str; 8] = [
+const ACTIONS: [&str; 9] = [
     "open-clip",
     "close-clip",
     "add-to-queue",
@@ -13,6 +13,7 @@ const ACTIONS: [&str; 8] = [
     "toggle-queue",
     "toggle-crop",
     "toggle-log",
+    "check-updates",
 ];
 
 pub fn forward(app: &AppHandle, id: &str) {
@@ -32,9 +33,11 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         }
         .build(app)
     };
-    // macOS keeps Settings in the app menu. Other platforms list it under File.
+    // macOS keeps Settings and updates in the app menu. Other platforms list them under
+    // File and Help.
     let mac = cfg!(target_os = "macos");
     let settings = item("open-settings", "Settings…", Some("CmdOrCtrl+,"))?;
+    let updates = item("check-updates", "Check for Updates…", None)?;
 
     let mut file = SubmenuBuilder::new(app, "File")
         .item(&item("open-clip", "Open Clip…", Some("CmdOrCtrl+O"))?)
@@ -89,6 +92,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         };
         let cutdown = SubmenuBuilder::new(app, "Cutdown")
             .about_with_text("About Cutdown", Some(about))
+            .item(&updates)
             .separator()
             .item(&settings)
             .separator()
@@ -102,6 +106,10 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             .build()?;
         menu = menu.item(&cutdown);
     }
-    app.set_menu(menu.items(&[&file, &edit, &view, &window]).build()?)?;
+    menu = menu.items(&[&file, &edit, &view, &window]);
+    if !mac {
+        menu = menu.item(&SubmenuBuilder::new(app, "Help").item(&updates).build()?);
+    }
+    app.set_menu(menu.build()?)?;
     Ok(())
 }

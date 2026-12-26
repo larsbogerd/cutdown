@@ -10,6 +10,8 @@ use tauri::{Manager, RunEvent};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             menu::install(app.handle())?;
             app.manage(AppState::new(app.handle())?);
@@ -30,6 +32,7 @@ pub fn run() {
             commands::save_custom_preset,
             commands::delete_custom_preset,
             commands::update_app_settings,
+            commands::updater_configured,
             commands::reveal_in_folder,
             commands::queue_list,
             commands::queue_add,

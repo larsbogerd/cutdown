@@ -22,6 +22,7 @@ import {
   isHardwareEncoder,
 } from "../lib/format";
 import { normalizeCutdownError, pickBinaryFile } from "../lib/ipc";
+import { UpdatesSection } from "./UpdatesSection";
 
 interface SettingsModalProps {
   open: boolean;
@@ -29,6 +30,8 @@ interface SettingsModalProps {
   ffmpegStatus: FfmpegStatus | null;
   capabilities: HardwareCapabilities | null;
   capabilitiesProbing: boolean;
+  exportRunning: boolean;
+  updatesFocusRequest: number;
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<void>;
   onReprobeCapabilities: () => Promise<void>;
@@ -41,6 +44,8 @@ export function SettingsModal({
   ffmpegStatus,
   capabilities,
   capabilitiesProbing,
+  exportRunning,
+  updatesFocusRequest,
   onClose,
   onSave,
   onReprobeCapabilities,
@@ -56,6 +61,9 @@ export function SettingsModal({
   const [askBeforeSplit, setAskBeforeSplit] = useState(
     !settings.skipSplitConfirmation
   );
+  const [checkUpdates, setCheckUpdates] = useState(
+    settings.checkUpdatesOnLaunch
+  );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [reprobing, setReprobing] = useState(false);
@@ -68,6 +76,7 @@ export function SettingsModal({
       setFfprobePath(settings.customFfprobePath ?? "");
       setRememberFolder(settings.rememberLastOutputFolder);
       setAskBeforeSplit(!settings.skipSplitConfirmation);
+      setCheckUpdates(settings.checkUpdatesOnLaunch);
       setSaveError(null);
       setCacheMessage(null);
     }
@@ -93,6 +102,7 @@ export function SettingsModal({
         rememberLastOutputFolder: rememberFolder,
         lastOutputFolder: rememberFolder ? settings.lastOutputFolder : null,
         skipSplitConfirmation: !askBeforeSplit,
+        checkUpdatesOnLaunch: checkUpdates,
       });
       onClose();
     } catch (err) {
@@ -406,6 +416,13 @@ export function SettingsModal({
               </div>
             )}
           </div>
+
+          <UpdatesSection
+            checkOnLaunch={checkUpdates}
+            onCheckOnLaunchChange={setCheckUpdates}
+            busy={exportRunning}
+            focusRequest={updatesFocusRequest}
+          />
         </form>
 
         {/* Footer */}
