@@ -42,11 +42,14 @@ export type CropAspectPreset =
   | "ratio4x3"
   | "ratio4x5";
 
+export type AudioTrackMode = "first" | "all" | "explicit";
+
 export type AudioSelection =
   | "mute"
   | {
       tracks: {
         audioIndices: number[];
+        trackMode?: AudioTrackMode;
         mixDown: boolean;
         sampleRate: MatchOr<number>;
         channels: MatchOr<number>;
@@ -139,6 +142,8 @@ export interface VideoStream {
   codedWidth: number;
   codedHeight: number;
   rotation: number;
+  cropWidth: number;
+  cropHeight: number;
   displayWidth: number;
   displayHeight: number;
   rFrameRate: Rational;
@@ -223,6 +228,7 @@ export interface AppBootstrap {
   settings: AppSettings;
   builtInPresets: Preset[];
   customPresets: Preset[];
+  configWarning?: string | null;
 }
 
 export type PreviewStrategy = "direct" | "remux" | "proxy";
@@ -241,6 +247,8 @@ export interface PreviewSession {
   frameBaseUrl: string;
   filmstripUrl: string;
   audioTracks: PreviewAudioTrackUrl[];
+  cropWidth: number;
+  cropHeight: number;
   sourceWidth: number;
   sourceHeight: number;
   previewWidth: number;

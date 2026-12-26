@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle } from "lucide-react";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -18,15 +19,21 @@ import type {
 } from "./types/ipc";
 import {
   applyViabilitySuggestion,
+  createBatchTemplate,
   createDefaultSettings,
   fileNameFromPath,
   folderFromPath,
+  getClipDuration,
+  getCropBounds,
   joinPath,
   rationalToNumber,
   replaceFileExtension,
+  snapToFrameStart,
+  stripKnownVideoExtension,
 } from "./lib/format";
 import {
   cancelExport,
+  clearPreviewCache,
   deleteCustomPreset,
   estimateExport,
   getAppBootstrap,
@@ -50,6 +57,7 @@ import {
   queueStart,
   queueStop,
   queueUpdate,
+  reprobeCapabilities,
   revealInFolder,
   saveCustomPreset,
   startExport,
@@ -64,10 +72,22 @@ import { BatchQueueDrawer } from "./components/BatchQueueDrawer";
 import { SettingsModal } from "./components/SettingsModal";
 import { LogDrawer, type LogContext } from "./components/LogDrawer";
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "range",
+  "button",
+  "submit",
+  "reset",
+]);
+
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
+  if (target instanceof HTMLInputElement) {
+    return !NON_TEXT_INPUT_TYPES.has(target.type.toLowerCase());
+  }
   const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
   return target.isContentEditable;
 }
 
@@ -87,12 +107,14 @@ export default function App() {
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
   const [customPresets, setCustomPresets] = useState<Preset[]>([]);
   const [activePresetName, setActivePresetName] = useState<string | null>(null);
+  const [configWarning, setConfigWarning] = useState<string | null>(null);
 
   // Active clip & preview state
   const [media, setMedia] = useState<MediaInfo | null>(null);
   const [preview, setPreview] = useState<PreviewSession | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [clipLoadError, setClipLoadError] = useState<string | null>(null);
+  const [appError, setAppError] = useState<string | null>(null);
 
   // Transport & crop state
   const [currentTime, setCurrentTime] = useState(0);
@@ -111,6 +133,7 @@ export default function App() {
     createDefaultSettings
   );
   const [estimate, setEstimate] = useState<ExportEstimate | null>(null);
+  const [estimateError, setEstimateError] = useState<string | null>(null);
   const [estimating, setEstimating] = useState(false);
   const [outputFolder, setOutputFolder] = useState("");
   const [outputFileName, setOutputFileName] = useState("");
@@ -147,10 +170,13 @@ export default function App() {
   const queueDrawerRef = useRef<HTMLElement | null>(null);
   const previewSessionRef = useRef<string | null>(null);
   const estimateSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const proxyFallbackAttemptedRef = useRef(false);
+  const capsUpdatedByEventRef = useRef(false);
 
-  const duration = media?.durationSeconds ?? preview?.durationSeconds ?? 0;
+  const clipDuration = getClipDuration(media, preview);
   const trimIn = settings.trimIn;
-  const trimOut = settings.trimOut ?? duration;
+  const trimOut = settings.trimOut ?? clipDuration;
 
   const frameDuration = useMemo(() => {
     const fps = media ? rationalToNumber(media.video.rFrameRate) : 60;
@@ -159,32 +185,112 @@ export default function App() {
 
   const seekTo = useCallback(
     (time: number) => {
-      const clamped = Math.max(0, Math.min(duration > 0 ? duration : time, time));
+      const clamped = Math.max(
+        0,
+        Math.min(clipDuration > 0 ? clipDuration : time, time)
+      );
       setCurrentTime(clamped);
       setSeekVersion((v) => v + 1);
     },
-    [duration]
+    [clipDuration]
   );
 
-  // Load bootstrap + queue on mount
+  // Subscribe to backend events BEFORE calling getAppBootstrap so capabilities-ready
+  // can never be missed or overwritten by an older bootstrap snapshot (M16, L10).
   useEffect(() => {
-    let active = true;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const register = async (promise: Promise<() => void>) => {
+      const unlisten = await promise;
+      if (disposed) {
+        unlisten();
+      } else {
+        unlisteners.push(unlisten);
+      }
+    };
+
     void (async () => {
+      await register(
+        onCapabilitiesReady((caps) => {
+          capsUpdatedByEventRef.current = true;
+          setCapabilities(caps);
+          setCapabilitiesProbing(false);
+        })
+      );
+      if (disposed) return;
+
+      await Promise.all([
+        register(
+          onPreviewReady((ev) => {
+            if (
+              previewSessionRef.current &&
+              ev.sessionId !== previewSessionRef.current
+            ) {
+              return;
+            }
+            if (ev.error) {
+              setPreviewError(ev.error);
+            }
+            setPreview((prev) => {
+              if (!prev || prev.sessionId !== ev.sessionId) return prev;
+              return {
+                ...prev,
+                ready: ev.ready,
+                videoUrl: ev.videoUrl || prev.videoUrl,
+                previewWidth: ev.previewWidth || prev.previewWidth,
+                previewHeight: ev.previewHeight || prev.previewHeight,
+                statusMessage: ev.ready ? null : prev.statusMessage,
+              };
+            });
+          })
+        ),
+        register(
+          onExportProgress((ev) => {
+            if (ev.queueItemId !== null) {
+              setQueueItems((prev) =>
+                prev.map((v) =>
+                  v.item.id === ev.queueItemId
+                    ? { ...v, progress: ev.progress }
+                    : v
+                )
+              );
+              return;
+            }
+            if (!activeJobIdRef.current || ev.jobId === activeJobIdRef.current) {
+              setExportProgress(ev.progress);
+            }
+          })
+        ),
+        register(
+          onQueueUpdated((ev) => {
+            setQueueItems(ev.items);
+            setQueueRunning(ev.running);
+          })
+        ),
+      ]);
+      if (disposed) return;
+
       try {
         const boot = await getAppBootstrap();
-        if (!active) return;
+        if (disposed) return;
         setFfmpegStatus(boot.ffmpegStatus);
-        setCapabilities(boot.capabilities);
-        setCapabilitiesProbing(boot.capabilitiesProbing);
+        if (!capsUpdatedByEventRef.current) {
+          setCapabilities(boot.capabilities);
+          setCapabilitiesProbing(boot.capabilitiesProbing);
+        } else if (boot.capabilities) {
+          setCapabilities((prev) => prev ?? boot.capabilities);
+        }
         setAppSettings(boot.settings);
         setBuiltInPresets(boot.builtInPresets);
         setCustomPresets(boot.customPresets);
+        setConfigWarning(boot.configWarning ?? null);
         if (boot.builtInPresets.length > 0) {
           setActivePresetName(boot.builtInPresets[0].name);
           setSettings(boot.builtInPresets[0].settings);
         }
       } catch (err) {
-        if (!active) return;
+        if (disposed) return;
         const norm = normalizeCutdownError(err);
         setFfmpegStatus({
           available: false,
@@ -196,7 +302,7 @@ export default function App() {
 
       try {
         const q = await queueList();
-        if (!active) return;
+        if (disposed) return;
         setQueueItems(q.items);
         setQueueRunning(q.running);
       } catch {
@@ -205,70 +311,22 @@ export default function App() {
     })();
 
     return () => {
-      active = false;
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
     };
   }, []);
 
-  // Subscribe to backend events
+  // Clear editingQueueItemId if the item is removed or cleared from the queue (M5)
   useEffect(() => {
-    let unlistenCaps: (() => void) | null = null;
-    let unlistenPreview: (() => void) | null = null;
-    let unlistenProgress: (() => void) | null = null;
-    let unlistenQueue: (() => void) | null = null;
-
-    void (async () => {
-      unlistenCaps = await onCapabilitiesReady((caps) => {
-        setCapabilities(caps);
-        setCapabilitiesProbing(false);
-      });
-
-      unlistenPreview = await onPreviewReady((ev) => {
-        if (previewSessionRef.current && ev.sessionId !== previewSessionRef.current) {
-          return;
-        }
-        if (ev.error) {
-          setPreviewError(ev.error);
-        }
-        setPreview((prev) => {
-          if (!prev || prev.sessionId !== ev.sessionId) return prev;
-          return {
-            ...prev,
-            ready: ev.ready,
-            videoUrl: ev.videoUrl || prev.videoUrl,
-            previewWidth: ev.previewWidth || prev.previewWidth,
-            previewHeight: ev.previewHeight || prev.previewHeight,
-            statusMessage: ev.ready ? null : prev.statusMessage,
-          };
-        });
-      });
-
-      unlistenProgress = await onExportProgress((ev) => {
-        if (ev.queueItemId !== null) {
-          setQueueItems((prev) =>
-            prev.map((v) =>
-              v.item.id === ev.queueItemId ? { ...v, progress: ev.progress } : v
-            )
-          );
-          return;
-        }
-        if (!activeJobIdRef.current || ev.jobId === activeJobIdRef.current) {
-          setExportProgress(ev.progress);
-        }
-      });
-
-      unlistenQueue = await onQueueUpdated((ev) => {
-        setQueueItems(ev.items);
-        setQueueRunning(ev.running);
-      });
-    })();
-
-    return () => {
-      unlistenCaps?.();
-      unlistenPreview?.();
-      unlistenProgress?.();
-      unlistenQueue?.();
-    };
-  }, []);
+    if (
+      editingQueueItemId !== null &&
+      !queueItems.some((v) => v.item.id === editingQueueItemId)
+    ) {
+      setEditingQueueItemId(null);
+    }
+  }, [queueItems, editingQueueItemId]);
 
   // Load a clip into the workbench
   const loadClip = useCallback(
@@ -278,6 +336,10 @@ export default function App() {
       queueItemId: number | null = null,
       overrideDestination?: string | null
     ) => {
+      const seq = ++loadSeqRef.current;
+      previewSessionRef.current = null;
+      proxyFallbackAttemptedRef.current = false;
+
       setClipLoadError(null);
       setPlaying(false);
       setShuttleRate(0);
@@ -287,40 +349,39 @@ export default function App() {
       setLastExportResult(null);
       setLastExportError(null);
       setEstimate(null);
+      setEstimateError(null);
       setPreview(null);
       setPreviewError(null);
-      setEditingQueueItemId(queueItemId);
 
       try {
         const probed = await probeClip(path);
+        if (seq !== loadSeqRef.current) return;
+
         setMedia(probed);
+        setEditingQueueItemId(queueItemId);
 
         const nextSettings: ExportSettings = overrideSettings
           ? {
               ...overrideSettings,
-              trimOut: overrideSettings.trimOut ?? probed.durationSeconds,
             }
           : {
               ...settings,
               trimIn: 0,
-              trimOut: probed.durationSeconds,
+              trimOut: null,
               crop: null,
               audio:
                 settings.audio === "mute"
                   ? "mute"
-                  : probed.audioTracks.length > 0
-                    ? {
-                        tracks: {
-                          ...settings.audio.tracks,
-                          audioIndices: [probed.audioTracks[0].audioIndex],
-                        },
-                      }
-                    : {
-                        tracks: {
-                          ...settings.audio.tracks,
-                          audioIndices: [],
-                        },
+                  : {
+                      tracks: {
+                        ...settings.audio.tracks,
+                        trackMode:
+                          settings.audio.tracks.trackMode === "all"
+                            ? "all"
+                            : "first",
+                        audioIndices: [],
                       },
+                    },
             };
 
         setSettings(nextSettings);
@@ -342,11 +403,13 @@ export default function App() {
               preferredFolder,
               nextSettings.container
             );
+            if (seq !== loadSeqRef.current) return;
             setOutputFolder(folderFromPath(suggested));
             setOutputFileName(fileNameFromPath(suggested));
           } catch {
+            if (seq !== loadSeqRef.current) return;
             setOutputFolder(preferredFolder || folderFromPath(path));
-            const base = fileNameFromPath(path).replace(/\.[^.]+$/, "");
+            const base = stripKnownVideoExtension(fileNameFromPath(path));
             setOutputFileName(`${base}_cutdown.${nextSettings.container}`);
           }
         }
@@ -354,18 +417,56 @@ export default function App() {
         // Start preview preparation
         try {
           const session = await preparePreview(path);
+          if (seq !== loadSeqRef.current) return;
           previewSessionRef.current = session.sessionId;
           setPreview(session);
         } catch (err) {
+          if (seq !== loadSeqRef.current) return;
           setPreviewError(normalizeCutdownError(err).summary);
         }
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         const norm = normalizeCutdownError(err);
         setClipLoadError(norm.summary);
       }
     },
     [appSettings, settings]
   );
+
+  // Automatic proxy fallback when WebView fails to decode a non-proxy stream (H11)
+  const handleRequestProxyFallback = useCallback(async () => {
+    if (!media || proxyFallbackAttemptedRef.current) return;
+    proxyFallbackAttemptedRef.current = true;
+    const seq = loadSeqRef.current;
+    setPreviewError(null);
+    try {
+      const session = await preparePreview(media.path, true);
+      if (seq !== loadSeqRef.current) return;
+      previewSessionRef.current = session.sessionId;
+      setPreview(session);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setPreviewError(normalizeCutdownError(err).summary);
+    }
+  }, [media]);
+
+  // Retry preview generation when initial preparePreview failed (M18)
+  const handleRetryPreview = useCallback(async () => {
+    if (!media) return;
+    const seq = loadSeqRef.current;
+    proxyFallbackAttemptedRef.current = false;
+    setPreview(null);
+    setPreviewError(null);
+    try {
+      const session = await preparePreview(media.path, false);
+      if (seq !== loadSeqRef.current) return;
+      previewSessionRef.current = session.sessionId;
+      setPreview(session);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setPreviewError(normalizeCutdownError(err).summary);
+    }
+  }, [media]);
 
   // Keep output filename extension synced when container changes
   const prevContainerRef = useRef(settings.container);
@@ -382,6 +483,7 @@ export default function App() {
   useEffect(() => {
     if (!media || !ffmpegStatus?.available) {
       setEstimate(null);
+      setEstimateError(null);
       setEstimating(false);
       return;
     }
@@ -393,11 +495,14 @@ export default function App() {
         .then((est) => {
           if (estimateSeqRef.current === seq) {
             setEstimate(est);
+            setEstimateError(null);
             setEstimating(false);
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (estimateSeqRef.current === seq) {
+            setEstimate(null);
+            setEstimateError(normalizeCutdownError(err).summary);
             setEstimating(false);
           }
         });
@@ -408,7 +513,7 @@ export default function App() {
 
   // Reverse shuttle timer (when shuttleRate < 0)
   useEffect(() => {
-    if (!playing || shuttleRate >= 0 || !media) return;
+    if (!playing || shuttleRate >= 0 || !media || !preview?.ready) return;
     let lastTs = performance.now();
     let rafId = 0;
 
@@ -430,40 +535,39 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, shuttleRate, media]);
+  }, [playing, shuttleRate, media, preview?.ready]);
 
   // Native OS drag-and-drop routing
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const mediaRef = useRef(media);
+  mediaRef.current = media;
   const queueExpandedRef = useRef(queueExpanded);
   queueExpandedRef.current = queueExpanded;
   const loadClipRef = useRef(loadClip);
   loadClipRef.current = loadClip;
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
+
+    const isWindows =
+      typeof navigator !== "undefined" &&
+      navigator.userAgent.includes("Windows");
 
     const isPointInQueue = (pos?: { x: number; y: number }): boolean => {
       if (!queueExpandedRef.current || !pos || !queueDrawerRef.current) {
         return false;
       }
       const rect = queueDrawerRef.current.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const inLogical =
-        pos.x >= rect.left &&
-        pos.x <= rect.right &&
-        pos.y >= rect.top &&
-        pos.y <= rect.bottom;
-      const inPhysical =
-        pos.x / dpr >= rect.left &&
-        pos.x / dpr <= rect.right &&
-        pos.y / dpr >= rect.top &&
-        pos.y / dpr <= rect.bottom;
-      return inLogical || inPhysical;
+      const dpr = isWindows ? window.devicePixelRatio || 1 : 1;
+      const x = pos.x / dpr;
+      const y = pos.y / dpr;
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     };
 
     void (async () => {
-      unlisten = await onNativeFileDrop((ev) => {
+      const fn = await onNativeFileDrop((ev) => {
         if (ev.type === "enter" || ev.type === "over") {
           setDragOverTarget(isPointInQueue(ev.position) ? "queue" : "monitor");
           return;
@@ -479,41 +583,47 @@ export default function App() {
           if (paths.length === 0) return;
 
           if (overQueue) {
-            const batchTemplate: ExportSettings = {
-              ...settingsRef.current,
-              trimIn: 0,
-              trimOut: null,
-              crop: null,
-            };
-            void queueBulkAdd(paths, batchTemplate).then((res) => {
-              if (res) {
-                setQueueItems(res.items);
-                setQueueRunning(res.running);
-              }
-            });
+            const batchTemplate = createBatchTemplate(
+              settingsRef.current,
+              mediaRef.current
+            );
+            void queueBulkAdd(paths, batchTemplate)
+              .then((res) => {
+                if (res) {
+                  setQueueItems(res.items);
+                  setQueueRunning(res.running);
+                }
+              })
+              .catch((err) => setAppError(normalizeCutdownError(err).summary));
           } else if (paths.length > 1) {
-            const batchTemplate: ExportSettings = {
-              ...settingsRef.current,
-              trimIn: 0,
-              trimOut: null,
-              crop: null,
-            };
+            const batchTemplate = createBatchTemplate(
+              settingsRef.current,
+              mediaRef.current
+            );
             setQueueExpanded(true);
-            void queueBulkAdd(paths, batchTemplate).then((res) => {
-              if (res) {
-                setQueueItems(res.items);
-                setQueueRunning(res.running);
-              }
-            });
+            void queueBulkAdd(paths, batchTemplate)
+              .then((res) => {
+                if (res) {
+                  setQueueItems(res.items);
+                  setQueueRunning(res.running);
+                }
+              })
+              .catch((err) => setAppError(normalizeCutdownError(err).summary));
             void loadClipRef.current(paths[0]);
           } else {
             void loadClipRef.current(paths[0]);
           }
         }
       });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     })();
 
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -532,39 +642,70 @@ export default function App() {
   }, []);
 
   const handleTrimChange = useCallback(
-    (nextIn: number, nextOut: number) => {
+    (nextIn: number, nextOut: number | null) => {
+      const normalizedOut =
+        nextOut === null || (clipDuration > 0 && nextOut >= clipDuration - 1e-4)
+          ? null
+          : nextOut;
       setSettings((prev) => ({
         ...prev,
         trimIn: nextIn,
-        trimOut: nextOut,
+        trimOut: normalizedOut,
       }));
     },
-    []
+    [clipDuration]
   );
 
   const handleSetIn = useCallback(() => {
     if (!media) return;
+    const fps = frameDuration > 0 ? 1 / frameDuration : 60;
     const minGap = Math.max(frameDuration, 0.04);
-    const curOut = settings.trimOut ?? media.durationSeconds;
-    const clampedIn = Math.max(0, Math.min(curOut - minGap, currentTime));
-    handleTrimChange(clampedIn, curOut);
-  }, [media, frameDuration, settings.trimOut, currentTime, handleTrimChange]);
+    const curOut = settings.trimOut ?? clipDuration;
+    const snapped = snapToFrameStart(currentTime, fps);
+    const maxIn = snapToFrameStart(Math.max(0, curOut - minGap), fps);
+    const clampedIn = Math.max(0, Math.min(maxIn, snapped));
+    handleTrimChange(clampedIn, settings.trimOut);
+  }, [
+    media,
+    frameDuration,
+    settings.trimOut,
+    clipDuration,
+    currentTime,
+    handleTrimChange,
+  ]);
 
   const handleSetOut = useCallback(() => {
     if (!media) return;
+    const fps = frameDuration > 0 ? 1 / frameDuration : 60;
     const minGap = Math.max(frameDuration, 0.04);
-    const clampedOut = Math.min(
-      media.durationSeconds,
-      Math.max(settings.trimIn + minGap, currentTime)
+    const snapped = snapToFrameStart(currentTime, fps);
+    const minOut = Math.min(
+      clipDuration,
+      Math.ceil((settings.trimIn + minGap) * fps - 1e-4) / fps
     );
-    handleTrimChange(settings.trimIn, clampedOut);
-  }, [media, frameDuration, settings.trimIn, currentTime, handleTrimChange]);
+    const clampedOut = Math.min(clipDuration, Math.max(minOut, snapped));
+    handleTrimChange(
+      settings.trimIn,
+      clampedOut >= clipDuration - 1e-4 ? null : clampedOut
+    );
+  }, [
+    media,
+    frameDuration,
+    clipDuration,
+    settings.trimIn,
+    currentTime,
+    handleTrimChange,
+  ]);
 
   const handleTogglePlay = useCallback(() => {
     if (!media || !preview?.ready) return;
     setShuttleRate(0);
     setPlaying((wasPlaying) => {
-      if (!wasPlaying && trimOut > trimIn && (currentTime < trimIn || currentTime >= trimOut - 0.02)) {
+      if (
+        !wasPlaying &&
+        trimOut > trimIn &&
+        (currentTime < trimIn || currentTime >= trimOut - 0.02)
+      ) {
         seekTo(trimIn);
       }
       return !wasPlaying;
@@ -578,11 +719,11 @@ export default function App() {
       setShuttleRate(0);
       const fps = frameDuration > 0 ? 1 / frameDuration : 60;
       const currentFrame = Math.floor(currentTime * fps + 1e-4);
-      const maxFrame = Math.max(0, Math.floor(duration * fps) - 1);
+      const maxFrame = Math.max(0, Math.floor(clipDuration * fps) - 1);
       const nextFrame = Math.max(0, Math.min(maxFrame, currentFrame + deltaFrames));
       seekTo(nextFrame / fps);
     },
-    [media, currentTime, duration, frameDuration, seekTo]
+    [media, currentTime, clipDuration, frameDuration, seekTo]
   );
 
   const handleJumpSeconds = useCallback(
@@ -668,6 +809,9 @@ export default function App() {
     appSettings,
   ]);
 
+  const handleStartExportRef = useRef(handleStartExport);
+  handleStartExportRef.current = handleStartExport;
+
   const handleCancelExport = useCallback(async () => {
     await cancelExport(activeJobIdRef.current ?? undefined);
   }, []);
@@ -690,13 +834,21 @@ export default function App() {
 
       if (mod && e.key.toLowerCase() === "o") {
         e.preventDefault();
+        if (settingsOpen) return;
         void handleOpenClip();
         return;
       }
 
       if (mod && e.key.toLowerCase() === "e") {
         e.preventDefault();
-        void handleStartExport();
+        if (settingsOpen) return;
+        const active = document.activeElement;
+        if (active instanceof HTMLElement) {
+          active.blur();
+        }
+        window.setTimeout(() => {
+          void handleStartExportRef.current();
+        }, 0);
         return;
       }
 
@@ -758,10 +910,12 @@ export default function App() {
         case "j":
         case "J":
           e.preventDefault();
-          setShuttleRate((prev) =>
-            prev >= 0 ? -1 : prev === -1 ? -2 : prev === -2 ? -4 : -4
-          );
-          setPlaying(true);
+          if (preview?.ready) {
+            setShuttleRate((prev) =>
+              prev >= 0 ? -1 : prev === -1 ? -2 : prev === -2 ? -4 : -4
+            );
+            setPlaying(true);
+          }
           break;
       }
     };
@@ -774,7 +928,6 @@ export default function App() {
     settingsOpen,
     logOpen,
     handleOpenClip,
-    handleStartExport,
     handleTogglePlay,
     handleSetIn,
     handleSetOut,
@@ -789,32 +942,14 @@ export default function App() {
       trimIn: prev.trimIn,
       trimOut: prev.trimOut,
       crop: prev.crop,
-      audio:
-        preset.settings.audio === "mute"
-          ? "mute"
-          : media && media.audioTracks.length > 0
-            ? {
-                tracks: {
-                  ...preset.settings.audio.tracks,
-                  audioIndices:
-                    prev.audio !== "mute" && prev.audio.tracks.audioIndices.length > 0
-                      ? prev.audio.tracks.audioIndices
-                      : [media.audioTracks[0].audioIndex],
-                },
-              }
-            : preset.settings.audio,
+      audio: preset.settings.audio,
     }));
   };
 
   const handleSavePreset = async (name: string) => {
     const cleanPreset: Preset = {
       name,
-      settings: {
-        ...settings,
-        trimIn: 0,
-        trimOut: null,
-        crop: null,
-      },
+      settings: createBatchTemplate(settings, media),
     };
     try {
       const updated = await saveCustomPreset(cleanPreset);
@@ -828,7 +963,7 @@ export default function App() {
       }
       setActivePresetName(name);
     } catch (err) {
-      setClipLoadError(normalizeCutdownError(err).summary);
+      setAppError(normalizeCutdownError(err).summary);
     }
   };
 
@@ -844,7 +979,7 @@ export default function App() {
         setActivePresetName(null);
       }
     } catch (err) {
-      setClipLoadError(normalizeCutdownError(err).summary);
+      setAppError(normalizeCutdownError(err).summary);
     }
   };
 
@@ -875,16 +1010,41 @@ export default function App() {
       setFfmpegStatus(res.ffmpegStatus);
       setCapabilities(res.capabilities);
       setCapabilitiesProbing(res.capabilitiesProbing);
+      setConfigWarning(res.configWarning ?? null);
     } else {
       try {
         const refreshed = await getAppBootstrap();
         setFfmpegStatus(refreshed.ffmpegStatus);
         setCapabilities(refreshed.capabilities);
         setCapabilitiesProbing(refreshed.capabilitiesProbing);
+        setConfigWarning(refreshed.configWarning ?? null);
       } catch {
         // ignore
       }
     }
+  };
+
+  const handleReprobeCapabilities = async () => {
+    setCapabilitiesProbing(true);
+    try {
+      const res = await reprobeCapabilities();
+      if (res && typeof res === "object" && "ffmpegStatus" in res) {
+        setFfmpegStatus(res.ffmpegStatus);
+        setCapabilities(res.capabilities);
+        setCapabilitiesProbing(res.capabilitiesProbing);
+      } else if (res && typeof res === "object" && "encoders" in res) {
+        capsUpdatedByEventRef.current = true;
+        setCapabilities(res);
+        setCapabilitiesProbing(false);
+      }
+    } catch (err) {
+      setCapabilitiesProbing(false);
+      throw err;
+    }
+  };
+
+  const handleClearPreviewCache = async () => {
+    return clearPreviewCache();
   };
 
   const handleAddCurrentToQueue = async () => {
@@ -900,7 +1060,7 @@ export default function App() {
       }
       setQueueExpanded(true);
     } catch (err) {
-      setClipLoadError(normalizeCutdownError(err).summary);
+      setAppError(normalizeCutdownError(err).summary);
     }
   };
 
@@ -917,19 +1077,14 @@ export default function App() {
       }
       setEditingQueueItemId(null);
     } catch (err) {
-      setClipLoadError(normalizeCutdownError(err).summary);
+      setAppError(normalizeCutdownError(err).summary);
     }
   };
 
   const handleAddMultipleFilesToQueue = async () => {
     const files = await pickMultipleVideoFiles();
     if (files.length === 0) return;
-    const template: ExportSettings = {
-      ...settings,
-      trimIn: 0,
-      trimOut: null,
-      crop: null,
-    };
+    const template = createBatchTemplate(settings, media);
     try {
       const res = await queueBulkAdd(files, template);
       if (res) {
@@ -938,7 +1093,7 @@ export default function App() {
       }
       setQueueExpanded(true);
     } catch (err) {
-      setClipLoadError(normalizeCutdownError(err).summary);
+      setAppError(normalizeCutdownError(err).summary);
     }
   };
 
@@ -947,13 +1102,14 @@ export default function App() {
   };
 
   const handleCropChange = (nextCrop: CropRect | null) => {
+    const { width: cropW, height: cropH } = getCropBounds(media, preview);
     if (
       nextCrop &&
       media &&
       nextCrop.x === 0 &&
       nextCrop.y === 0 &&
-      nextCrop.width >= (media.video.displayWidth & ~1) &&
-      nextCrop.height >= (media.video.displayHeight & ~1)
+      nextCrop.width >= (cropW & ~1) &&
+      nextCrop.height >= (cropH & ~1)
     ) {
       setSettings((prev) => ({ ...prev, crop: null }));
       return;
@@ -978,12 +1134,41 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
+      {configWarning && (
+        <div className="shrink-0 px-3 py-1.5 bg-[#E5A024]/12 border-b border-[#E5A024]/35 flex items-center justify-between gap-2 text-[12px] text-[#ECECEF]">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 text-[#E5A024] shrink-0" />
+            <span className="truncate">{configWarning}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setConfigWarning(null)}
+            className="shrink-0 text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {clipLoadError && (
         <div className="shrink-0 px-3 py-1.5 bg-[#E5484D]/12 border-b border-[#E5484D]/35 flex items-center justify-between text-[12px] text-[#ECECEF]">
           <span>Could not open clip: {clipLoadError}</span>
           <button
             type="button"
             onClick={() => setClipLoadError(null)}
+            className="text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {appError && (
+        <div className="shrink-0 px-3 py-1.5 bg-[#E5484D]/12 border-b border-[#E5484D]/35 flex items-center justify-between text-[12px] text-[#ECECEF]">
+          <span>{appError}</span>
+          <button
+            type="button"
+            onClick={() => setAppError(null)}
             className="text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] cursor-pointer"
           >
             Dismiss
@@ -1024,10 +1209,12 @@ export default function App() {
             onCropChange={handleCropChange}
             onCropAspectChange={setCropAspect}
             onClearSoloAudio={() => setSoloAudioTrackIndex(null)}
+            onRequestProxyFallback={() => void handleRequestProxyFallback()}
+            onRetryPreview={() => void handleRetryPreview()}
           />
 
           <TrimTimeline
-            duration={duration}
+            duration={clipDuration}
             frameDuration={frameDuration}
             currentTime={currentTime}
             trimIn={trimIn}
@@ -1042,7 +1229,7 @@ export default function App() {
             onTrimChange={handleTrimChange}
             onResetTrim={() => {
               if (!media) return;
-              handleTrimChange(0, media.durationSeconds);
+              handleTrimChange(0, null);
             }}
           />
         </div>
@@ -1052,6 +1239,7 @@ export default function App() {
           media={media}
           settings={settings}
           estimate={estimate}
+          estimateError={estimateError}
           estimating={estimating}
           capabilitiesProbing={capabilitiesProbing}
           ffmpegAvailable={ffmpegStatus?.available ?? true}
@@ -1097,23 +1285,31 @@ export default function App() {
         onToggleExpand={() => setQueueExpanded((v) => !v)}
         onStartQueue={() =>
           void queueStart().catch((err) =>
-            setClipLoadError(normalizeCutdownError(err).summary)
+            setAppError(normalizeCutdownError(err).summary)
           )
         }
         onStopQueue={() =>
           void queueStop().catch((err) =>
-            setClipLoadError(normalizeCutdownError(err).summary)
+            setAppError(normalizeCutdownError(err).summary)
           )
         }
         onAddCurrentClip={() => void handleAddCurrentToQueue()}
         onAddMultipleFiles={() => void handleAddMultipleFilesToQueue()}
         onClearFinished={() =>
-          void queueClearFinished().then((res) => {
-            if (res) {
-              setQueueItems(res.items);
-              setQueueRunning(res.running);
-            }
-          })
+          void queueClearFinished()
+            .then((res) => {
+              if (res) {
+                setQueueItems(res.items);
+                setQueueRunning(res.running);
+                if (
+                  editingQueueItemId !== null &&
+                  !res.items.some((v) => v.item.id === editingQueueItemId)
+                ) {
+                  setEditingQueueItemId(null);
+                }
+              }
+            })
+            .catch((err) => setAppError(normalizeCutdownError(err).summary))
         }
         onSelectItem={(view) => {
           void loadClip(
@@ -1124,21 +1320,25 @@ export default function App() {
           );
         }}
         onReorderItem={(id, to) =>
-          void queueReorder(id, to).then((res) => {
-            if (res) {
-              setQueueItems(res.items);
-              setQueueRunning(res.running);
-            }
-          })
+          void queueReorder(id, to)
+            .then((res) => {
+              if (res) {
+                setQueueItems(res.items);
+                setQueueRunning(res.running);
+              }
+            })
+            .catch((err) => setAppError(normalizeCutdownError(err).summary))
         }
         onRemoveItem={(id) => {
           if (editingQueueItemId === id) setEditingQueueItemId(null);
-          void queueRemove(id).then((res) => {
-            if (res) {
-              setQueueItems(res.items);
-              setQueueRunning(res.running);
-            }
-          });
+          void queueRemove(id)
+            .then((res) => {
+              if (res) {
+                setQueueItems(res.items);
+                setQueueRunning(res.running);
+              }
+            })
+            .catch((err) => setAppError(normalizeCutdownError(err).summary));
         }}
         onRevealOutput={(p) => void revealInFolder(p)}
         onInspectLog={(info) => {
@@ -1156,6 +1356,8 @@ export default function App() {
         capabilitiesProbing={capabilitiesProbing}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveAppSettings}
+        onReprobeCapabilities={handleReprobeCapabilities}
+        onClearPreviewCache={handleClearPreviewCache}
       />
 
       <LogDrawer
