@@ -1,0 +1,36 @@
+# Rust / Cargo
+/target
+src-tauri/target
+crates/*/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.local
+
+# Tauri / Bundled sidecars (fetched/built by scripts or CI, not committed)
+src-tauri/binaries/
+src-tauri/gen/schemas/
+
+# Prototype / Test media fixtures & temporary outputs
+test-fixtures/
+.tmp/
+*.part
+*.mkv
+*.mp4
+*.mov
+*.webm
+*.y4m
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+.env
+.env.*
