@@ -43,7 +43,7 @@ fn settings(seconds: f64, mb: u64, codec: VideoCodec) -> ExportSettings {
         trim_out: Some(seconds),
         codec,
         rate_control: RateControl::FitToSize {
-            target_mb: mb,
+            target_mb: mb as f64,
             max_quality: false,
         },
         ..Default::default()
@@ -92,6 +92,7 @@ fn exact_audio_thresholds_and_mute() {
     let mut s = settings(10.0, 10, VideoCodec::H264);
     s.audio = AudioSelection::Tracks {
         audio_indices: vec![0, 1],
+        track_mode: AudioTrackMode::Explicit,
         mix_down: false,
         sample_rate: MatchOr::MatchSource,
         channels: MatchOr::MatchSource,
@@ -143,7 +144,7 @@ fn backoff_and_fresh_cpu_budget() {
     p.use_software(&caps()).unwrap();
     assert_eq!(p.passes, 2);
     assert_eq!(p.estimate.video_bps, Some(9_815_807 * 8 * 99 / 1000));
-    assert!(args(&p,1).ends_with("-passlogfile job -pix_fmt yuv420p -vf setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -an -f null -"));
+    assert!(args(&p,1).ends_with("-passlogfile job -pix_fmt yuv420p -vf setsar=1,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -an -f null -"));
     assert!(args(&p, 2).contains("-pass 2 -passlogfile job"));
 }
 #[test]
@@ -233,4 +234,142 @@ fn quality_controls_and_bitrate_are_separate() {
     assert!(args(&p, 1).contains("-b:v 5678000"));
     assert!(args(&p, 1).contains("-f matroska"));
     assert!(!args(&p, 1).contains("faststart"));
+}
+
+#[test]
+fn first_all_and_legacy_explicit_audio_resolve_per_clip() {
+    let template = ExportSettings::default();
+    let mut m = media();
+    let track = m.audio_tracks[0].clone();
+    for count in [0, 1, 3] {
+        m.audio_tracks.resize(count, track.clone());
+        let plan = plan_export(&m, &template, &caps()).unwrap();
+        assert_eq!(plan.audio.len(), count.min(1));
+        if count > 0 {
+            assert_eq!(plan.audio[0].indices, [0]);
+        }
+    }
+    let mut s = template;
+    s.audio=serde_json::from_str(r#"{"tracks":{"audioIndices":[2],"mixDown":false,"sampleRate":"matchSource","channels":"matchSource","bitrateKbps":null}}"#).unwrap();
+    assert_eq!(plan_export(&m, &s, &caps()).unwrap().audio[0].indices, [2]);
+    if let AudioSelection::Tracks { track_mode, .. } = &mut s.audio {
+        assert_eq!(*track_mode, AudioTrackMode::Explicit);
+        *track_mode = AudioTrackMode::All;
+    }
+    assert_eq!(plan_export(&m, &s, &caps()).unwrap().audio.len(), 3);
+}
+
+#[test]
+fn aac_normalizes_rate_channels_and_keeps_stronger_mix_bitrate() {
+    let mut m = media();
+    m.audio_tracks[0].channels = 8;
+    m.audio_tracks[0].bitrate = Some(192000);
+    let mut s = settings(10.0, 10, VideoCodec::H264);
+    for (input, expected) in [(96000, 48000), (45000, 44100), (32000, 32000)] {
+        m.audio_tracks[0].sample_rate = input;
+        let p = plan_export(&m, &s, &caps()).unwrap();
+        assert_eq!((p.audio[0].rate, p.audio[0].channels), (expected, 2));
+    }
+    if let AudioSelection::Tracks { track_mode, .. } = &mut s.audio {
+        *track_mode = AudioTrackMode::All;
+    }
+    let p = plan_export(&m, &s, &caps()).unwrap();
+    assert_eq!(p.audio[0].indices, [0, 1]);
+    assert_eq!(p.estimate.audio_bps, [128000]);
+}
+
+#[test]
+fn decimal_limits_and_trim_validation() {
+    let mut m = media();
+    m.video.duration_seconds = Some(1.0);
+    let mut s = settings(1.0, 1, VideoCodec::H264);
+    for target_mb in [
+        0.0,
+        -0.5,
+        0.099999,
+        f64::INFINITY,
+        f64::NAN,
+        0.1,
+        1.23456789,
+    ] {
+        s.rate_control = RateControl::FitToSize {
+            target_mb,
+            max_quality: false,
+        };
+        let estimate = estimate_export(&m, &s, &caps());
+        if target_mb == 0.1 || target_mb == 1.23456789 {
+            assert_eq!(
+                estimate.unwrap().target_bytes,
+                Some(if target_mb == 0.1 { 100000 } else { 1234567 })
+            );
+        } else {
+            assert!(estimate.is_err());
+        }
+    }
+    for end in [f64::NAN, f64::INFINITY, m.duration_seconds + 0.000002] {
+        s.trim_out = Some(end);
+        assert!(plan_export(&m, &s, &caps()).is_err());
+    }
+}
+
+#[test]
+fn rotated_anamorphic_crop_uses_source_coordinates() {
+    let m=parse_probe_json(Path::new("clip"),br#"{"streams":[{"codec_type":"video","width":720,"height":480,"sample_aspect_ratio":"4:3","duration":"2","r_frame_rate":"24/1","side_data_list":[{"rotation":90}]}]}"#).unwrap();
+    assert_eq!((m.video.crop_width, m.video.crop_height), (480, 720));
+    assert_eq!((m.video.display_width, m.video.display_height), (480, 960));
+    let s = ExportSettings {
+        crop: Some(CropRect {
+            x: 0,
+            y: 0,
+            width: 480,
+            height: 360,
+        }),
+        ..Default::default()
+    };
+    let p = plan_export(&m, &s, &caps()).unwrap();
+    assert_eq!(
+        p.estimate.dimensions,
+        Dimensions {
+            width: 480,
+            height: 480
+        }
+    );
+    assert!(args(&p, 1).contains("crop=480:360:0:0,scale=480:480:flags=lanczos,setsar=1"));
+}
+
+#[test]
+fn partial_sdr_metadata_only_defaults_unknown_tags() {
+    let mut m = media();
+    m.video.color_primaries = Some("unknown".into());
+    m.video.color_transfer = Some("smpte170m".into());
+    let p = plan_export(&m, &Default::default(), &caps()).unwrap();
+    assert!(args(&p, 1).contains("colorspace=all=bt709:range=tv:ispace=bt709:iprimaries=bt709,"));
+}
+
+#[test]
+fn suggestions_preserve_portrait_orientation_and_ntsc_cadence() {
+    let mut m = media();
+    m.video.crop_width = 1080;
+    m.video.crop_height = 1920;
+    m.video.display_width = 1080;
+    m.video.display_height = 1920;
+    m.video.r_frame_rate = Rational {
+        num: 60000,
+        den: 1001,
+    };
+    let e = estimate_export(&m, &settings(45.0, 10, VideoCodec::H264), &caps()).unwrap();
+    assert!(
+        e.suggestions
+            .contains(&ViabilitySuggestion::DropResolution(Dimensions {
+                width: 720,
+                height: 1280
+            }))
+    );
+    assert!(
+        e.suggestions
+            .contains(&ViabilitySuggestion::DropFps(Rational {
+                num: 30000,
+                den: 1001
+            }))
+    );
 }

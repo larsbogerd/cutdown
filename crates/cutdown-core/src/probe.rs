@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     str::FromStr,
 };
 
@@ -23,6 +22,8 @@ pub struct VideoStream {
     pub coded_width: u32,
     pub coded_height: u32,
     pub rotation: i32,
+    pub crop_width: u32,
+    pub crop_height: u32,
     pub display_width: u32,
     pub display_height: u32,
     pub r_frame_rate: Rational,
@@ -75,7 +76,7 @@ pub struct MediaInfo {
 
 pub fn probe_media(paths: &FfmpegPaths, path: &Path) -> Result<MediaInfo> {
     let path = std::path::absolute(path)?;
-    let mut cmd = Command::new(&paths.ffprobe);
+    let mut cmd = crate::ffmpeg::new_std_command(&paths.ffprobe);
     cmd.args([
         "-v",
         "error",
@@ -107,7 +108,7 @@ fn field<T: FromStr>(v: &Value, key: &str) -> Option<T> {
     }
 }
 fn rate(v: &Value) -> Rational {
-    let Some((n, d)) = v.as_str().and_then(|s| s.split_once('/')) else {
+    let Some((n, d)) = v.as_str().and_then(|s| s.split_once(['/', ':'])) else {
         return Rational::default();
     };
     Rational {
@@ -176,11 +177,21 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
     if w == 0 || h == 0 {
         return Err(CutdownError::new("The video dimensions are missing."));
     }
-    let (display_width, display_height) = if rotation.rem_euclid(180) == 90 {
-        (h, w)
+    let sar = rate(&v["sample_aspect_ratio"]).as_f64();
+    let square_width = if sar > 0.0 {
+        (f64::from(w) * sar).round().max(1.0) as u32
     } else {
-        (w, h)
+        w
     };
+    let rotate = |width| {
+        if rotation.rem_euclid(180) == 90 {
+            (h, width)
+        } else {
+            (width, h)
+        }
+    };
+    let (crop_width, crop_height) = rotate(w);
+    let (display_width, display_height) = rotate(square_width);
     let r = rate(&v["r_frame_rate"]);
     let avg = rate(&v["avg_frame_rate"]);
     let color_transfer: Option<String> = field(v, "color_transfer");
@@ -197,6 +208,8 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
         coded_width: field(v, "coded_width").filter(|&x| x > 0).unwrap_or(w),
         coded_height: field(v, "coded_height").filter(|&x| x > 0).unwrap_or(h),
         rotation,
+        crop_width,
+        crop_height,
         display_width,
         display_height,
         r_frame_rate: r,

@@ -88,7 +88,7 @@ impl ExportPlan {
             return Ok(a);
         }
         self.audio_args(&mut a);
-        if self.container == ContainerFormat::Mp4 {
+        if matches!(self.container, ContainerFormat::Mp4 | ContainerFormat::Mov) {
             add(&mut a, &["-movflags", "+faststart"]);
         }
         let mux = if self.container == ContainerFormat::Mkv {
@@ -154,6 +154,7 @@ impl ExportPlan {
         if self.needs_scale {
             filters.push(format!("scale={}:{}:flags=lanczos", d.width, d.height));
         }
+        filters.push("setsar=1".into());
         let (space, primaries, trc) = if self.preserve_hdr {
             (
                 "bt2020nc",
@@ -167,8 +168,8 @@ impl ExportPlan {
         } else {
             if self.hdr.is_some() {
                 filters.push(self.tone_map.filter().expect("verified by planner"));
-            } else if self.convert_sdr {
-                filters.push("colorspace=all=bt709:range=tv".into());
+            } else if let Some(filter) = &self.sdr_filter {
+                filters.push(filter.clone());
             } else if self.full_range {
                 filters.push("scale=in_range=pc:out_range=tv".into());
             }
@@ -252,7 +253,7 @@ impl ExportPlan {
                 );
                 // The latency-compensated limiter can flush a partial AAC block past -t.
                 let graph = format!(
-                    "{graph};[a]atrim=end={}[trimmed]",
+                    "{graph};[a]aresample=async=1:first_pts=0,apad,atrim=duration={}[trimmed]",
                     self.audio_end(output.rate)
                 );
                 add(a, &["-filter_complex", &graph, "-map", "[trimmed]"]);
@@ -270,7 +271,10 @@ impl ExportPlan {
                     a,
                     &[
                         &format!("-filter:a:{i}"),
-                        &format!("atrim=end={}", self.audio_end(o.rate)),
+                        &format!(
+                            "aresample=async=1:first_pts=0,apad,atrim=duration={}",
+                            self.audio_end(o.rate)
+                        ),
                     ],
                 );
             }

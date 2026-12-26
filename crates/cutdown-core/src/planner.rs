@@ -24,7 +24,7 @@ pub struct ExportPlan {
     input: PathBuf,
     video_index: usize,
     needs_scale: bool,
-    convert_sdr: bool,
+    sdr_filter: Option<String>,
     full_range: bool,
     start_us: u64,
     duration_us: u64,
@@ -124,8 +124,8 @@ impl ExportPlan {
 }
 
 fn geometry(media: &MediaInfo, s: &ExportSettings) -> Result<(Option<CropRect>, Dimensions)> {
-    let w = media.video.display_width & !1;
-    let h = media.video.display_height & !1;
+    let w = media.video.crop_width & !1;
+    let h = media.video.crop_height & !1;
     if w < 2 || h < 2 {
         return Err(CutdownError::new("The source video is too small to crop."));
     }
@@ -139,23 +139,41 @@ fn geometry(media: &MediaInfo, s: &ExportSettings) -> Result<(Option<CropRect>, 
             height: (r.height & !1).clamp(2, h - y),
         }
     });
-    let dim = s.resolution.resolve(crop.map_or(
-        Dimensions {
-            width: w,
-            height: h,
-        },
-        |r| Dimensions {
-            width: r.width,
-            height: r.height,
-        },
-    ));
-    let dim = Dimensions {
-        width: dim.width & !1,
-        height: dim.height & !1,
+    let (cw, ch) = crop.map_or((w, h), |r| (r.width, r.height));
+    let video = &media.video;
+    let width = f64::from(cw) * f64::from(video.display_width) / f64::from(video.crop_width);
+    let height = f64::from(ch) * f64::from(video.display_height) / f64::from(video.crop_height);
+    let (scale, bounds) = match s.resolution {
+        Resolution::MatchSource => (
+            1.0,
+            Dimensions {
+                width: 65536,
+                height: 65536,
+            },
+        ),
+        Resolution::Custom(bounds) => {
+            if !(2..=65536).contains(&bounds.width) || !(2..=65536).contains(&bounds.height) {
+                return Err(CutdownError::new("Choose a valid output resolution."));
+            }
+            (
+                (f64::from(bounds.width) / width).min(f64::from(bounds.height) / height),
+                bounds,
+            )
+        }
     };
-    if !(2..=65536).contains(&dim.width) || !(2..=65536).contains(&dim.height) {
+    if width <= 0.0
+        || height <= 0.0
+        || width * scale > 65536.000001
+        || height * scale > 65536.000001
+    {
         return Err(CutdownError::new("Choose a valid output resolution."));
     }
+    let even =
+        |value: f64, bound: u32| ((value * scale / 2.0).round() as u32 * 2).clamp(2, bound & !1);
+    let dim = Dimensions {
+        width: even(width, bounds.width),
+        height: even(height, bounds.height),
+    };
     Ok((crop, dim))
 }
 fn audio_outputs(
@@ -166,6 +184,7 @@ fn audio_outputs(
 ) -> Result<Vec<AudioOutput>> {
     let AudioSelection::Tracks {
         audio_indices,
+        track_mode,
         mix_down,
         sample_rate,
         channels,
@@ -174,7 +193,18 @@ fn audio_outputs(
     else {
         return Ok(vec![]);
     };
-    if audio_indices.is_empty() || m.audio_tracks.is_empty() {
+    let audio_indices = match track_mode {
+        AudioTrackMode::First => {
+            if m.audio_tracks.is_empty() {
+                vec![]
+            } else {
+                vec![0]
+            }
+        }
+        AudioTrackMode::All => (0..m.audio_tracks.len()).collect(),
+        AudioTrackMode::Explicit => audio_indices.clone(),
+    };
+    if audio_indices.is_empty() {
         return Ok(vec![]);
     }
     let mut seen = HashSet::new();
@@ -188,7 +218,7 @@ fn audio_outputs(
     }
     let mix = *mix_down && audio_indices.len() > 1;
     let groups = if mix {
-        vec![audio_indices.clone()]
+        vec![audio_indices]
     } else {
         audio_indices.iter().map(|&i| vec![i]).collect()
     };
@@ -207,7 +237,7 @@ fn audio_outputs(
             if let Some(known) = indices
                 .iter()
                 .filter_map(|&i| m.audio_tracks[i].bitrate)
-                .min()
+                .max()
             {
                 bps = bps.min(known);
             }
@@ -217,6 +247,13 @@ fn audio_outputs(
                 "Choose a positive audio rate, channel count and bitrate.",
             ));
         }
+        let rate = [
+            8000_u32, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+        ]
+        .into_iter()
+        .min_by_key(|r| r.abs_diff(rate))
+        .unwrap();
+        let channels = if channels > 6 { 2 } else { channels };
         outputs.push(AudioOutput {
             indices,
             rate,
@@ -317,16 +354,17 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     if fps.as_f64() <= 0.0 || fps.as_f64() > 1000.0 {
         return Err(CutdownError::new("Choose a valid frame rate."));
     }
-    let end = s.trim_out.unwrap_or_else(|| {
-        m.video
-            .duration_seconds
-            .unwrap_or(m.duration_seconds)
-            .min(m.duration_seconds)
-    });
-    if !end.is_finite()
+    let clip_end = m
+        .video
+        .duration_seconds
+        .unwrap_or(m.duration_seconds)
+        .min(m.duration_seconds);
+    let end = s.trim_out.unwrap_or(clip_end).min(clip_end);
+    if s.trim_out
+        .is_some_and(|out| !out.is_finite() || out > m.duration_seconds + 0.000001)
+        || !end.is_finite()
         || !s.trim_in.is_finite()
         || s.trim_in < 0.0
-        || end > m.duration_seconds + 0.000001
         || end <= s.trim_in
         || end > i64::MAX as f64 / 1e6
     {
@@ -365,11 +403,17 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         }
     }
     let target = match mode {
-        RateControl::FitToSize { target_mb, .. } => Some(
-            target_mb
-                .checked_mul(1_000_000)
-                .ok_or_else(CutdownError::infeasible)?,
-        ),
+        RateControl::FitToSize { target_mb, .. } => {
+            let bytes = (target_mb * 1_000_000.0).floor();
+            if !target_mb.is_finite()
+                || target_mb <= 0.0
+                || bytes >= u64::MAX as f64
+                || bytes < 100_000.0
+            {
+                return Err(CutdownError::infeasible());
+            }
+            Some(bytes as u64)
+        }
         RateControl::TargetBitrate { video_kbps: 0 } => {
             return Err(CutdownError::new("Choose a positive video bitrate."));
         }
@@ -401,27 +445,33 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         suggestions: vec![],
         notes,
     };
-    let needs_scale = crop.map_or((m.video.display_width, m.video.display_height), |r| {
+    let needs_scale = crop.map_or((m.video.crop_width, m.video.crop_height), |r| {
         (r.width, r.height)
     }) != (dimensions.width, dimensions.height);
-    let convert_sdr = [
-        &m.video.color_space,
-        &m.video.color_primaries,
-        &m.video.color_transfer,
-    ]
-    .iter()
-    .all(|v| v.is_some())
-        && [
-            &m.video.color_space,
-            &m.video.color_primaries,
-            &m.video.color_transfer,
-        ]
+    let tags = [
+        ("ispace", &m.video.color_space),
+        ("iprimaries", &m.video.color_primaries),
+        ("itrc", &m.video.color_transfer),
+    ];
+    let known = |tag: &Option<String>| {
+        !matches!(tag.as_deref(), None | Some("" | "unknown" | "unspecified"))
+    };
+    let convert_sdr = tags
         .iter()
-        .any(|v| !matches!(v.as_deref(), Some("bt709" | "unknown")));
+        .any(|(_, tag)| known(tag) && tag.as_deref() != Some("bt709"));
+    let sdr_filter = convert_sdr.then(|| {
+        let mut filter = String::from("colorspace=all=bt709:range=tv");
+        for (key, tag) in tags {
+            if !known(tag) {
+                filter.push_str(&format!(":{key}=bt709"));
+            }
+        }
+        filter
+    });
     let mut plan = ExportPlan {
         estimate,
         needs_scale,
-        convert_sdr,
+        sdr_filter,
         full_range: m.video.color_range.as_deref() == Some("pc"),
         container,
         crop,
@@ -530,18 +580,26 @@ fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
         return;
     }
     let d = e.dimensions;
-    if d.height > 360 {
-        let h = if d.height > 720 { 720 } else { 360 };
-        let w = ((d.width * h / d.height) & !1).max(2);
+    let short = d.width.min(d.height);
+    if short > 360 {
+        let limit = if short > 720 { 720 } else { 360 };
+        let scale = |n: u32| ((n * limit / short) & !1).max(2);
         e.suggestions
             .push(ViabilitySuggestion::DropResolution(Dimensions {
-                width: w,
-                height: h,
+                width: scale(d.width),
+                height: scale(d.height),
             }));
     }
     if e.fps.as_f64() > 30.0 {
-        e.suggestions
-            .push(ViabilitySuggestion::DropFps(Rational { num: 30, den: 1 }));
+        // Above 30 fps doubling the denominator always fits in u32.
+        let (mut a, mut b) = (e.fps.num, e.fps.den * 2);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        e.suggestions.push(ViabilitySuggestion::DropFps(Rational {
+            num: e.fps.num / a,
+            den: e.fps.den * 2 / a,
+        }));
     }
     for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
         if plan.codec == VideoCodec::H264

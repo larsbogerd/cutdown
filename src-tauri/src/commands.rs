@@ -11,7 +11,7 @@ use cutdown_core::{
     presets::{self, Preset},
     probe_media,
     queue::{QueueItem, QueueItemStatus},
-    run_export,
+    runner::run_export_with_rejection,
 };
 use serde::Serialize;
 use std::{
@@ -24,6 +24,16 @@ use uuid::Uuid;
 #[tauri::command]
 pub fn get_app_bootstrap(state: State<'_, AppState>) -> Result<AppBootstrap> {
     state.bootstrap()
+}
+
+#[tauri::command]
+pub fn reprobe_capabilities(app: AppHandle, state: State<'_, AppState>) -> Result<AppBootstrap> {
+    state.reprobe(&app)
+}
+
+#[tauri::command]
+pub fn clear_preview_cache(state: State<'_, AppState>) -> u64 {
+    state.preview.clear_cache()
 }
 
 async fn inspect(installation: &Installation, path: PathBuf) -> Result<MediaInfo> {
@@ -43,11 +53,13 @@ pub async fn prepare_preview(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
+    force_proxy: Option<bool>,
 ) -> Result<PreviewSession> {
     let token = state.preview.begin();
     let installation = state.installation()?;
     let media = inspect(&installation, path.into()).await?;
-    let caps = if media.video.is_hdr || crate::preview::needs_proxy(&media) {
+    let force_proxy = force_proxy.unwrap_or(false);
+    let caps = if force_proxy || media.video.is_hdr || crate::preview::needs_proxy(&media) {
         installation.capabilities().await?
     } else {
         Default::default()
@@ -59,6 +71,7 @@ pub async fn prepare_preview(
             installation.paths.ffmpeg,
             media,
             caps,
+            force_proxy,
             move |event| {
                 let _ = app.emit("preview-ready", event);
             },
@@ -155,7 +168,7 @@ impl Job {
                 )?
             }
         };
-        let result = run_export(
+        let result = run_export_with_rejection(
             &installation.paths,
             &plan,
             &destination,
@@ -174,6 +187,7 @@ impl Job {
                     },
                 );
             },
+            |encoder| state.invalidate_encoder(&installation, encoder),
         )
         .await?;
         if self.destination.is_some() {
@@ -291,13 +305,14 @@ pub fn queue_add(
     settings: ExportSettings,
     destination: Option<String>,
 ) -> Result<QueueStateEvent> {
-    modify(&app, |jobs| {
+    estimate_pending(&app, |jobs| {
         add_item(
             jobs,
             source.into(),
             settings,
             destination.map(PathBuf::from),
         )
+        .map(|id| vec![id])
     })
 }
 
@@ -306,7 +321,7 @@ fn add_item(
     source: PathBuf,
     settings: ExportSettings,
     mut destination: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<u64> {
     // Two clicks on Add can reuse the same suggestion before the UI refreshes.
     if let Some(path) = &mut destination {
         let reserved = reserved_destinations(jobs);
@@ -318,7 +333,66 @@ fn add_item(
     if destination.is_some() {
         jobs.queue.update(id, settings, destination)?;
     }
-    Ok(())
+    Ok(id)
+}
+
+fn pending(jobs: &Jobs, id: u64) -> Option<&QueueItem> {
+    jobs.queue
+        .items()
+        .iter()
+        .find(|item| item.id == id && matches!(item.status, QueueItemStatus::Pending))
+}
+
+fn apply_estimate(
+    jobs: &mut Jobs,
+    id: u64,
+    settings: &ExportSettings,
+    estimate: ExportEstimate,
+) -> bool {
+    if pending(jobs, id).is_none_or(|row| &row.settings != settings) {
+        return false;
+    }
+    jobs.estimates.insert(id, estimate);
+    true
+}
+
+fn estimate_pending(
+    app: &AppHandle,
+    change: impl FnOnce(&mut Jobs) -> Result<Vec<u64>>,
+) -> Result<QueueStateEvent> {
+    let state = app.state::<AppState>();
+    let (ids, event) = {
+        let mut jobs = state.jobs.lock().unwrap();
+        (change(&mut jobs)?, jobs.publish(app))
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        for id in ids {
+            // Serialize background ffprobe calls even across repeated single adds.
+            let _guard = state.estimate_lock.lock().await;
+            let Some(item) = pending(&state.jobs.lock().unwrap(), id).cloned() else {
+                continue;
+            };
+            let Ok(installation) = state.installation() else {
+                break;
+            };
+            let Ok(media) = inspect(&installation, item.source).await else {
+                continue;
+            };
+            let Ok(caps) = installation.capabilities().await else {
+                continue;
+            };
+            let Ok(estimate) = estimate_export(&media, &item.settings, &caps) else {
+                continue;
+            };
+            let mut jobs = state.jobs.lock().unwrap();
+            if apply_estimate(&mut jobs, id, &item.settings, estimate) {
+                jobs.publish(&app);
+            }
+        }
+    });
+    Ok(event)
 }
 
 #[tauri::command]
@@ -327,10 +401,10 @@ pub fn queue_bulk_add(
     sources: Vec<String>,
     settings: ExportSettings,
 ) -> Result<QueueStateEvent> {
-    modify(&app, |jobs| {
-        jobs.queue
-            .bulk_add(sources.into_iter().map(PathBuf::from), &settings);
-        Ok(())
+    estimate_pending(&app, |jobs| {
+        Ok(jobs
+            .queue
+            .bulk_add(sources.into_iter().map(PathBuf::from), &settings))
     })
 }
 
@@ -341,11 +415,11 @@ pub fn queue_update(
     settings: ExportSettings,
     destination: Option<String>,
 ) -> Result<QueueStateEvent> {
-    modify(&app, |jobs| {
+    estimate_pending(&app, |jobs| {
         jobs.queue
             .update(id, settings, destination.map(PathBuf::from))?;
         jobs.estimates.remove(&id);
-        Ok(())
+        Ok(vec![id])
     })
 }
 
@@ -431,9 +505,16 @@ async fn run_queue(app: AppHandle, token: CancellationToken) {
         let mut jobs = state.jobs.lock().unwrap();
         jobs.progress = None;
         // BatchQueue disallows editing or removing a claimed item.
-        jobs.queue
-            .finish(id, outcome)
-            .expect("queue runner owns the claimed item");
+        if token.is_cancelled()
+            && outcome
+                .as_ref()
+                .is_err_and(|e| e.kind == cutdown_core::ErrorKind::Cancelled)
+        {
+            jobs.queue.requeue(id)
+        } else {
+            jobs.queue.finish(id, outcome)
+        }
+        .expect("queue runner owns the claimed item");
         jobs.publish(&app);
     }
 }
@@ -463,6 +544,42 @@ pub fn queue_stop(app: AppHandle) -> Result<QueueStateEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_estimates_skip_stale_running_and_removed_items() {
+        let mut jobs = Jobs::default();
+        let settings = ExportSettings::default();
+        let source = Path::new("clip.mkv");
+        let id = add_item(&mut jobs, source.to_owned(), settings.clone(), None).unwrap();
+        let media=cutdown_core::probe::parse_probe_json(source,br#"{"streams":[{"codec_type":"video","width":320,"height":180,"duration":"2","r_frame_rate":"24/1"}]}"#).unwrap();
+        let mut caps = cutdown_core::HardwareCapabilities::default();
+        caps.encoders.insert("libx264".into(), Default::default());
+        let estimate = estimate_export(&media, &settings, &caps).unwrap();
+        let apply = |jobs: &mut Jobs| apply_estimate(jobs, id, &settings, estimate.clone());
+        assert!(apply(&mut jobs));
+        let snapshot = serde_json::to_value(jobs.snapshot()).unwrap();
+        let row = &snapshot["items"][0];
+        assert_eq!(row["durationSeconds"], 2.0);
+        assert_eq!(row["resolutionLabel"], "320 × 180");
+        assert_eq!(row["estimatedBytes"], estimate.estimated_bytes);
+        jobs.queue
+            .update(
+                id,
+                ExportSettings {
+                    trim_in: 0.5,
+                    ..settings.clone()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(!apply(&mut jobs));
+        jobs.queue.update(id, settings.clone(), None).unwrap();
+        jobs.queue.start_next().unwrap();
+        assert!(!apply(&mut jobs));
+        jobs.queue.cancel(id).unwrap();
+        jobs.queue.remove(id).unwrap();
+        assert!(!apply(&mut jobs));
+    }
 
     #[test]
     fn only_active_queue_items_reserve_explicit_destinations() {

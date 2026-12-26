@@ -106,12 +106,18 @@ impl BatchQueue {
         item.status = QueueItemStatus::Running;
         Some(item.clone())
     }
-    pub fn finish(&mut self, id: u64, outcome: Result<ExportResult>) -> Result<()> {
-        let item = self
-            .items
+    fn running(&mut self, id: u64) -> Result<&mut QueueItem> {
+        self.items
             .iter_mut()
             .find(|i| i.id == id && matches!(i.status, QueueItemStatus::Running))
-            .ok_or_else(|| CutdownError::new("This export is not running."))?;
+            .ok_or_else(|| CutdownError::new("This export is not running."))
+    }
+    pub fn requeue(&mut self, id: u64) -> Result<()> {
+        self.running(id)?.status = QueueItemStatus::Pending;
+        Ok(())
+    }
+    pub fn finish(&mut self, id: u64, outcome: Result<ExportResult>) -> Result<()> {
+        let item = self.running(id)?;
         item.status = match outcome {
             Ok(result) => QueueItemStatus::Completed(result),
             Err(error) if error.kind == ErrorKind::Cancelled => QueueItemStatus::Cancelled,
@@ -141,6 +147,14 @@ mod tests {
         q.cancel(ids[1]).unwrap();
         assert!(q.next_pending().is_none());
         assert!(q.cancel(ids[1]).is_err());
+    }
+    #[test]
+    fn stopped_job_is_resumable() {
+        let mut q = BatchQueue::default();
+        let ids = q.bulk_add(["a".into(), "b".into()], &Default::default());
+        let item = q.start_next().unwrap();
+        q.requeue(item.id).unwrap();
+        assert_eq!(q.start_next().unwrap().id, ids[0]);
     }
     #[test]
     fn independent_snapshots() {

@@ -40,7 +40,7 @@ pub fn built_in_presets() -> Vec<Preset> {
             },
         ),
         (
-            "Editing — ProRes 422",
+            "ProRes 422",
             ExportSettings {
                 codec: ProRes,
                 container: ContainerFormat::Mov,
@@ -99,6 +99,8 @@ mod tests {
         assert_eq!(presets.len(), 5);
         assert_eq!(presets[0].settings, ExportSettings::default());
         assert_eq!(presets[4].settings.container, ContainerFormat::Mov);
+        assert_eq!(presets[4].name, "ProRes 422");
+        assert!(presets.iter().all(|p|matches!(&p.settings.audio,AudioSelection::Tracks{track_mode:AudioTrackMode::First,audio_indices,..} if audio_indices.is_empty())));
     }
     #[test]
     fn json_roundtrip_edit_delete() {
@@ -108,7 +110,7 @@ mod tests {
             name: "My 10 MB".into(),
             settings: ExportSettings {
                 rate_control: RateControl::FitToSize {
-                    target_mb: 10,
+                    target_mb: 10.0,
                     max_quality: true,
                 },
                 ..Default::default()
