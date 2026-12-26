@@ -140,7 +140,7 @@ impl ExportPlan {
                         &["-x265-params", &format!("pass={pass}:stats=job.stats")],
                     );
                 } else {
-                    add(a, &["-pass", &pass.to_string(), "-passlogfile", "job"]);
+                    add(a, &["-pass:v", &pass.to_string(), "-passlogfile:v", "job"]);
                 }
             }
         } else if let RateControl::Quality(stop) = self.rate_control {

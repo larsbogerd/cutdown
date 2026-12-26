@@ -250,7 +250,7 @@ async fn fit_both_paths_and_accurate_trim() {
         assert!(fs::metadata(&r.output_path).unwrap().len() < 10_000_000);
         if max_quality {
             assert_eq!(r.encoder, "libx264");
-            assert!(r.ffmpeg_command.contains("-pass 2 -passlogfile job"));
+            assert!(r.ffmpeg_command.contains("-pass:v 2 -passlogfile:v job"));
         } else if caps().supports("h264_videotoolbox") {
             assert_eq!(r.encoder, "h264_videotoolbox");
         }

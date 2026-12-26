@@ -144,8 +144,8 @@ fn backoff_and_fresh_cpu_budget() {
     p.use_software(&caps()).unwrap();
     assert_eq!(p.passes, 2);
     assert_eq!(p.estimate.video_bps, Some(9_815_807 * 8 * 99 / 1000));
-    assert!(args(&p,1).ends_with("-passlogfile job -pix_fmt yuv420p -vf setsar=1,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -an -f null -"));
-    assert!(args(&p, 2).contains("-pass 2 -passlogfile job"));
+    assert!(args(&p,1).ends_with("-passlogfile:v job -pix_fmt yuv420p -vf setsar=1,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,format=yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -an -f null -"));
+    assert!(args(&p, 2).contains("-pass:v 2 -passlogfile:v job"));
 }
 #[test]
 fn hevc_no_cbr_switches_to_cpu() {
