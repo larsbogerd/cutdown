@@ -23,6 +23,6 @@ Builds without a signing key work normally, but their in-app updater is disabled
    bun scripts/generate-latest-json.mjs --version 0.2.0 --dir artifacts --notes-file notes.md --out latest.json
    ```
 
-5. Publish a GitHub release for the tag with the installers, `Cutdown.app.tar.gz` and `latest.json`.
+5. Publish a GitHub release for the tag with the installers, the Windows portable zip, `Cutdown.app.tar.gz` and `latest.json`.
 
 The updater reads `releases/latest/download/latest.json`, so the repository must be public and the release must not be a draft or a pre-release.
