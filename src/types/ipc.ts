@@ -1,0 +1,294 @@
+export type MatchOr<T> = "matchSource" | { custom: T };
+
+export interface Dimensions {
+  width: number;
+  height: number;
+}
+
+export type Resolution = MatchOr<Dimensions>;
+
+export interface Rational {
+  num: number;
+  den: number;
+}
+
+export type Fps = MatchOr<Rational>;
+
+export type VideoCodec = "h264" | "hevc" | "av1" | "proRes";
+export type ContainerFormat = "mp4" | "mkv" | "mov";
+export type ProResProfile = "proxy" | "lt" | "standard" | "hq";
+export type QualityStop = "low" | "balanced" | "high" | "nearLossless";
+
+export type RateControl =
+  | { quality: QualityStop }
+  | { fitToSize: { targetMb: number; maxQuality: boolean } }
+  | { targetBitrate: { videoKbps: number } };
+
+export type HdrHandling = "matchSource" | "toneMapSdr" | "preserveHdr";
+
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type CropAspectPreset =
+  | "free"
+  | "original"
+  | "ratio16x9"
+  | "ratio9x16"
+  | "ratio1x1"
+  | "ratio4x3"
+  | "ratio4x5";
+
+export type AudioSelection =
+  | "mute"
+  | {
+      tracks: {
+        audioIndices: number[];
+        mixDown: boolean;
+        sampleRate: MatchOr<number>;
+        channels: MatchOr<number>;
+        bitrateKbps: number | null;
+      };
+    };
+
+export interface ExportSettings {
+  trimIn: number;
+  trimOut: number | null;
+  crop: CropRect | null;
+  resolution: Resolution;
+  fps: Fps;
+  codec: VideoCodec;
+  container: ContainerFormat;
+  proResProfile: ProResProfile;
+  rateControl: RateControl;
+  hdrHandling: HdrHandling;
+  audio: AudioSelection;
+  hardwareAcceleration: boolean;
+}
+
+export type ViabilityLevel = "green" | "amber" | "red";
+
+export type ViabilitySuggestion =
+  | { dropResolution: Dimensions }
+  | { dropFps: Rational }
+  | { switchCodec: VideoCodec }
+  | { trimUnderSeconds: number }
+  | { raiseLimitMb: number };
+
+export interface ExportEstimate {
+  dimensions: Dimensions;
+  fps: Rational;
+  durationSeconds: number;
+  encoder: string;
+  videoBps: number | null;
+  audioBps: number[];
+  overheadBytes: number;
+  estimatedBytes: number;
+  targetBytes: number | null;
+  bitsPerPixel: number | null;
+  viability: ViabilityLevel;
+  maxRecommendedSeconds: number | null;
+  suggestions: ViabilitySuggestion[];
+  notes: string[];
+}
+
+export interface ExportProgress {
+  percent: number;
+  elapsedSeconds: number;
+  etaSeconds: number | null;
+  speed: number | null;
+  pass: number;
+  passes: number;
+  attempt: number;
+}
+
+export interface ExportResult {
+  outputPath: string;
+  sizeBytes: number;
+  encoder: string;
+  attempts: number;
+  elapsedSeconds: number;
+  ffmpegCommand: string;
+  ffmpegStderr: string;
+}
+
+export type ErrorKind =
+  | "other"
+  | "cancelled"
+  | "infeasible"
+  | "diskFull"
+  | "corruptInput"
+  | "hardwareRejected";
+
+export interface CutdownError {
+  kind: ErrorKind;
+  summary: string;
+  ffmpegCommand: string | null;
+  ffmpegStderr: string | null;
+}
+
+export type HdrFormat = "pq" | "hlg";
+
+export interface VideoStream {
+  streamIndex: number;
+  codec: string;
+  profile: string | null;
+  codedWidth: number;
+  codedHeight: number;
+  rotation: number;
+  displayWidth: number;
+  displayHeight: number;
+  rFrameRate: Rational;
+  avgFrameRate: Rational;
+  isVfr: boolean;
+  pixelFormat: string;
+  bitDepth: number | null;
+  colorSpace: string | null;
+  colorPrimaries: string | null;
+  colorTransfer: string | null;
+  colorRange: string | null;
+  isHdr: boolean;
+  hdrFormat: HdrFormat | null;
+  durationSeconds: number | null;
+}
+
+export interface AudioTrack {
+  streamIndex: number;
+  audioIndex: number;
+  codec: string;
+  channels: number;
+  channelLayout: string | null;
+  sampleRate: number;
+  bitrate: number | null;
+  language: string | null;
+  title: string | null;
+  displayLabel: string;
+}
+
+export interface MediaInfo {
+  path: string;
+  durationSeconds: number;
+  sizeBytes: number;
+  format: string;
+  bitrate: number | null;
+  video: VideoStream;
+  audioTracks: AudioTrack[];
+}
+
+export type ToneMapStrategy =
+  | "perceptualScale"
+  | "libplacebo"
+  | "zscaleTonemap"
+  | "unavailable";
+
+export interface EncoderSupport {
+  quality: boolean;
+  main10: boolean;
+  cbr: boolean;
+  device: string | null;
+}
+
+export interface HardwareCapabilities {
+  encoders: Record<string, EncoderSupport>;
+  toneMap: ToneMapStrategy;
+  version: string;
+}
+
+export interface Preset {
+  name: string;
+  settings: ExportSettings;
+}
+
+export interface FfmpegStatus {
+  available: boolean;
+  ffmpegPath: string | null;
+  ffprobePath: string | null;
+  error: string | null;
+}
+
+export interface AppSettings {
+  customFfmpegPath: string | null;
+  customFfprobePath: string | null;
+  rememberLastOutputFolder: boolean;
+  lastOutputFolder: string | null;
+}
+
+export interface AppBootstrap {
+  ffmpegStatus: FfmpegStatus;
+  capabilities: HardwareCapabilities | null;
+  capabilitiesProbing: boolean;
+  settings: AppSettings;
+  builtInPresets: Preset[];
+  customPresets: Preset[];
+}
+
+export type PreviewStrategy = "direct" | "remux" | "proxy";
+
+export interface PreviewAudioTrackUrl {
+  audioIndex: number;
+  url: string;
+}
+
+export interface PreviewSession {
+  sessionId: string;
+  sourcePath: string;
+  strategy: PreviewStrategy;
+  ready: boolean;
+  videoUrl: string;
+  frameBaseUrl: string;
+  filmstripUrl: string;
+  audioTracks: PreviewAudioTrackUrl[];
+  sourceWidth: number;
+  sourceHeight: number;
+  previewWidth: number;
+  previewHeight: number;
+  durationSeconds: number;
+  statusMessage: string | null;
+}
+
+export interface PreviewReadyEvent {
+  sessionId: string;
+  ready: boolean;
+  videoUrl: string;
+  previewWidth: number;
+  previewHeight: number;
+  error: string | null;
+}
+
+export type QueueItemStatus =
+  | "pending"
+  | "running"
+  | { completed: ExportResult }
+  | { failed: CutdownError }
+  | "cancelled";
+
+export interface QueueItem {
+  id: number;
+  source: string;
+  destination: string | null;
+  settings: ExportSettings;
+  status: QueueItemStatus;
+}
+
+export interface QueueItemView {
+  item: QueueItem;
+  fileName: string;
+  durationSeconds: number | null;
+  resolutionLabel: string | null;
+  estimatedBytes: number | null;
+  progress: ExportProgress | null;
+}
+
+export interface ExportProgressEvent {
+  jobId: string;
+  queueItemId: number | null;
+  progress: ExportProgress;
+}
+
+export interface QueueStateEvent {
+  items: QueueItemView[];
+  running: boolean;
+}

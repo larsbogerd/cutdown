@@ -1,0 +1,444 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
+import type {
+  AppBootstrap,
+  AppSettings,
+  ContainerFormat,
+  CutdownError,
+  ExportEstimate,
+  ExportProgressEvent,
+  ExportResult,
+  ExportSettings,
+  HardwareCapabilities,
+  MediaInfo,
+  Preset,
+  PreviewReadyEvent,
+  PreviewSession,
+  QueueItemView,
+  QueueStateEvent,
+} from "../types/ipc";
+import { createDefaultSettings } from "./format";
+
+export function isTauriEnvironment(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+export function normalizeCutdownError(err: unknown): CutdownError {
+  if (err && typeof err === "object") {
+    const maybe = err as Partial<CutdownError>;
+    if (typeof maybe.summary === "string" && typeof maybe.kind === "string") {
+      return {
+        kind: maybe.kind,
+        summary: maybe.summary,
+        ffmpegCommand: maybe.ffmpegCommand ?? null,
+        ffmpegStderr: maybe.ffmpegStderr ?? null,
+      };
+    }
+    if (err instanceof Error) {
+      return {
+        kind: "other",
+        summary: err.message,
+        ffmpegCommand: null,
+        ffmpegStderr: null,
+      };
+    }
+  }
+  if (typeof err === "string") {
+    try {
+      const parsed = JSON.parse(err) as Partial<CutdownError>;
+      if (parsed && typeof parsed.summary === "string") {
+        return {
+          kind: parsed.kind ?? "other",
+          summary: parsed.summary,
+          ffmpegCommand: parsed.ffmpegCommand ?? null,
+          ffmpegStderr: parsed.ffmpegStderr ?? null,
+        };
+      }
+    } catch {
+      // plain string error
+    }
+    return {
+      kind: "other",
+      summary: err,
+      ffmpegCommand: null,
+      ffmpegStderr: null,
+    };
+  }
+  return {
+    kind: "other",
+    summary: "An unexpected error occurred.",
+    ffmpegCommand: null,
+    ffmpegStderr: null,
+  };
+}
+
+const FALLBACK_BOOTSTRAP: AppBootstrap = {
+  ffmpegStatus: {
+    available: false,
+    ffmpegPath: null,
+    ffprobePath: null,
+    error: "Running in browser preview mode (Tauri desktop runtime unavailable).",
+  },
+  capabilities: null,
+  capabilitiesProbing: false,
+  settings: {
+    customFfmpegPath: null,
+    customFfprobePath: null,
+    rememberLastOutputFolder: false,
+    lastOutputFolder: null,
+  },
+  builtInPresets: [
+    {
+      name: "Match Source — H.264 High",
+      settings: createDefaultSettings(),
+    },
+    {
+      name: "Match Source — Compact HEVC",
+      settings: {
+        ...createDefaultSettings(),
+        codec: "hevc",
+        rateControl: { quality: "balanced" },
+      },
+    },
+    {
+      name: "Web 1080p H.264",
+      settings: {
+        ...createDefaultSettings(),
+        resolution: { custom: { width: 1920, height: 1080 } },
+        fps: { custom: { num: 60, den: 1 } },
+        rateControl: { quality: "high" },
+      },
+    },
+    {
+      name: "Compact AV1",
+      settings: {
+        ...createDefaultSettings(),
+        codec: "av1",
+        rateControl: { quality: "balanced" },
+      },
+    },
+    {
+      name: "ProRes 422",
+      settings: {
+        ...createDefaultSettings(),
+        codec: "proRes",
+        container: "mov",
+        proResProfile: "standard",
+      },
+    },
+  ],
+  customPresets: [],
+};
+
+function normalizeQueueState(raw: unknown): QueueStateEvent {
+  if (Array.isArray(raw)) {
+    return {
+      items: raw as QueueItemView[],
+      running: (raw as QueueItemView[]).some((v) => v.item.status === "running"),
+    };
+  }
+  if (raw && typeof raw === "object" && "items" in raw) {
+    const obj = raw as QueueStateEvent;
+    return {
+      items: Array.isArray(obj.items) ? obj.items : [],
+      running: Boolean(obj.running),
+    };
+  }
+  return { items: [], running: false };
+}
+
+export async function getAppBootstrap(): Promise<AppBootstrap> {
+  if (!isTauriEnvironment()) {
+    return FALLBACK_BOOTSTRAP;
+  }
+  return invoke<AppBootstrap>("get_app_bootstrap");
+}
+
+export async function probeClip(path: string): Promise<MediaInfo> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Video probing requires the Cutdown desktop app.");
+  }
+  return invoke<MediaInfo>("probe_clip", { path });
+}
+
+export async function preparePreview(path: string): Promise<PreviewSession> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Preview generation requires the Cutdown desktop app.");
+  }
+  return invoke<PreviewSession>("prepare_preview", { path });
+}
+
+export async function estimateExport(
+  media: MediaInfo,
+  settings: ExportSettings
+): Promise<ExportEstimate> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Estimation requires the Cutdown desktop app.");
+  }
+  return invoke<ExportEstimate>("estimate_export_cmd", { media, settings });
+}
+
+export async function suggestOutputPath(
+  source: string,
+  folder: string | null,
+  container: ContainerFormat
+): Promise<string> {
+  if (!isTauriEnvironment()) {
+    return source.replace(/\.[^.]+$/, `_cutdown.${container}`);
+  }
+  return invoke<string>("suggest_output_path", { source, folder, container });
+}
+
+export async function startExport(
+  media: MediaInfo,
+  settings: ExportSettings,
+  destination: string,
+  jobId?: string
+): Promise<ExportResult> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Exporting requires the Cutdown desktop app.");
+  }
+  return invoke<ExportResult>("start_export", {
+    media,
+    settings,
+    destination,
+    ...(jobId ? { jobId } : {}),
+  });
+}
+
+export async function cancelExport(jobId?: string): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("cancel_export", jobId ? { jobId } : {});
+}
+
+export async function saveCustomPreset(preset: Preset): Promise<Preset[] | void> {
+  if (!isTauriEnvironment()) return;
+  return invoke<Preset[] | void>("save_custom_preset", { preset });
+}
+
+export async function deleteCustomPreset(name: string): Promise<Preset[] | void> {
+  if (!isTauriEnvironment()) return;
+  return invoke<Preset[] | void>("delete_custom_preset", { name });
+}
+
+export async function updateAppSettings(
+  settings: AppSettings
+): Promise<AppBootstrap | AppSettings | void> {
+  if (!isTauriEnvironment()) return;
+  return invoke<AppBootstrap | AppSettings | void>("update_app_settings", {
+    settings,
+  });
+}
+
+export async function revealInFolder(path: string): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("reveal_in_folder", { path });
+}
+
+export async function queueList(): Promise<QueueStateEvent> {
+  if (!isTauriEnvironment()) return { items: [], running: false };
+  const raw = await invoke<unknown>("queue_list");
+  return normalizeQueueState(raw);
+}
+
+export async function queueAdd(
+  source: string,
+  settings: ExportSettings,
+  destination: string | null
+): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<unknown>("queue_add", {
+    source,
+    settings,
+    destination,
+  });
+  return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueBulkAdd(
+  sources: string[],
+  settings: ExportSettings
+): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<unknown>("queue_bulk_add", { sources, settings });
+  return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueUpdate(
+  id: number,
+  settings: ExportSettings,
+  destination: string | null
+): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<unknown>("queue_update", {
+    id,
+    settings,
+    destination,
+  });
+  return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueRemove(id: number): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<unknown>("queue_remove", { id });
+  return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueReorder(
+  id: number,
+  to: number
+): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<unknown>("queue_reorder", { id, to });
+  return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueClearFinished(): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<unknown>("queue_clear_finished");
+  return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueStart(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("queue_start");
+}
+
+export async function queueStop(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("queue_stop");
+}
+
+// Event listeners
+
+export async function onCapabilitiesReady(
+  handler: (caps: HardwareCapabilities) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<HardwareCapabilities>("capabilities-ready", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onPreviewReady(
+  handler: (ev: PreviewReadyEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<PreviewReadyEvent>("preview-ready", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onExportProgress(
+  handler: (ev: ExportProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<ExportProgressEvent>("export-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onQueueUpdated(
+  handler: (ev: QueueStateEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<unknown>("queue-updated", (event) => {
+    handler(normalizeQueueState(event.payload));
+  });
+}
+
+// File & folder pickers
+
+const VIDEO_EXTENSIONS = [
+  "mkv",
+  "mp4",
+  "mov",
+  "webm",
+  "avi",
+  "m4v",
+  "ts",
+  "m2ts",
+  "flv",
+  "wmv",
+];
+
+export async function pickVideoFile(): Promise<string | null> {
+  if (!isTauriEnvironment()) return null;
+  const selected = await open({
+    multiple: false,
+    title: "Open video clip",
+    filters: [{ name: "Video files", extensions: VIDEO_EXTENSIONS }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickMultipleVideoFiles(): Promise<string[]> {
+  if (!isTauriEnvironment()) return [];
+  const selected = await open({
+    multiple: true,
+    title: "Add video clips to queue",
+    filters: [{ name: "Video files", extensions: VIDEO_EXTENSIONS }],
+  });
+  if (Array.isArray(selected)) return selected;
+  if (typeof selected === "string") return [selected];
+  return [];
+}
+
+export async function pickOutputFolder(
+  defaultPath?: string
+): Promise<string | null> {
+  if (!isTauriEnvironment()) return null;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: "Choose output folder",
+    defaultPath: defaultPath || undefined,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickBinaryFile(title: string): Promise<string | null> {
+  if (!isTauriEnvironment()) return null;
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+// Native OS drag-and-drop
+
+export interface DragDropPayload {
+  type: "enter" | "over" | "drop" | "leave";
+  paths?: string[];
+  position?: { x: number; y: number };
+}
+
+export async function onNativeFileDrop(
+  handler: (payload: DragDropPayload) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  try {
+    const webview = getCurrentWebview();
+    return await webview.onDragDropEvent((event) => {
+      const p = event.payload;
+      if (p.type === "enter") {
+        handler({ type: "enter", paths: p.paths, position: p.position });
+      } else if (p.type === "over") {
+        handler({ type: "over", position: p.position });
+      } else if (p.type === "drop") {
+        handler({ type: "drop", paths: p.paths, position: p.position });
+      } else {
+        handler({ type: "leave" });
+      }
+    });
+  } catch {
+    return () => {};
+  }
+}
