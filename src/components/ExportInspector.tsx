@@ -668,7 +668,7 @@ export function ExportInspector({
 
                   <CheckField
                     label="Best quality, slower export"
-                    hint="Two passes on the CPU. Helps at tight limits."
+                    hint="Uses the CPU. Helps at tight limits."
                     checked={settings.rateControl.fitToSize.maxQuality}
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
