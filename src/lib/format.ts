@@ -437,6 +437,41 @@ export function computeCroppedOutputResolution(
 }
 
 /**
+ * Invert `computeCroppedOutputResolution`: given a custom resolution that targets
+ * a cropped frame, recover the equivalent uncropped full-frame base resolution so
+ * resetting crop, applying suggestions, editing queued items, or loading the next
+ * clip never inherits cropped aspect/dimensions.
+ */
+export function deriveBaseResolutionFromCropped(
+  resolution: Resolution,
+  crop: CropRect | null,
+  media: MediaInfo | null,
+  preview?: PreviewSession | null
+): Resolution {
+  if (resolution === "matchSource" || !crop || !media) {
+    return resolution;
+  }
+  const fullDisplay = cropToDisplayDimensions(null, media, preview);
+  const croppedDisplay = cropToDisplayDimensions(crop, media, preview);
+  if (croppedDisplay.width <= 0 || croppedDisplay.height <= 0) {
+    return resolution;
+  }
+  const scale = Math.min(
+    resolution.custom.width / croppedDisplay.width,
+    resolution.custom.height / croppedDisplay.height
+  );
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return resolution;
+  }
+  return {
+    custom: {
+      width: Math.max(16, snapEvenRound(fullDisplay.width * scale)),
+      height: Math.max(16, snapEvenRound(fullDisplay.height * scale)),
+    },
+  };
+}
+
+/**
  * Constrain a crop rectangle to an aspect ratio preset, snap all coordinates
  * and dimensions to even pixels (`& ~1`), and keep strictly within `[0, sourceW] x [0, sourceH]`.
  * Optional `parX`/`parY` convert display aspect ratios accurately for anamorphic clips.
