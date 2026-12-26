@@ -205,8 +205,8 @@ Keep the system font, so the app feels native on macOS and Windows. Replace the 
 5. Update the queue, number fields and dialogs.
 6. Check all three window sizes again, then test on Windows.
 
-## Decisions needed
+## Decisions
 
-1. **Accent:** switch from blue to the yellow marker, or keep blue and only reduce where it is used? Recommended: yellow.
-2. **Default preset:** fix it before the redesign, in a separate issue? Recommended: yes.
-3. **Fit to size:** should the limit be a maximum rather than a target to fill? Recommended: yes, as a separate issue.
+1. **Accent:** yellow, only for what ends up in the file.
+2. **Default preset:** handled separately in issue #16.
+3. **Fit to size as a maximum:** handled separately in issue #17.
