@@ -195,6 +195,7 @@ export function ExportInspector({
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetDraftName, setPresetDraftName] = useState("");
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
+  const [customSizeSelected, setCustomSizeSelected] = useState(false);
 
   const isCustomPresetActive = useMemo(
     () =>
@@ -430,6 +431,7 @@ export function ExportInspector({
     Math.max(16, snapEvenRound(h * activeAspectRatio));
 
   const handleResolutionSelect = (id: string) => {
+    setCustomSizeSelected(id === "custom");
     if (id === "matchSource") {
       onSettingsChange({ ...settings, resolution: "matchSource" });
       return;
@@ -940,7 +942,9 @@ export function ExportInspector({
               value={
                 settings.resolution === "matchSource"
                   ? "matchSource"
-                  : activeResolutionPresetId
+                  : customSizeSelected
+                    ? "custom"
+                    : activeResolutionPresetId
               }
               onChange={(e) => handleResolutionSelect(e.target.value)}
             >
