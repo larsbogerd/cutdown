@@ -12,6 +12,7 @@ import type {
   FfmpegStatus,
   HardwareCapabilities,
   MediaInfo,
+  MenuAction,
   Preset,
   PreviewSession,
   QueueItemView,
@@ -19,15 +20,19 @@ import type {
 } from "./types/ipc";
 import {
   applyViabilitySuggestion,
+  buildOutputFileName,
+  computeAspectMatchedCrop,
+  computeSplitPoint,
   createBatchTemplate,
   createDefaultSettings,
   fileNameFromPath,
   folderFromPath,
   getClipDuration,
   getCropBounds,
+  isAspectRatioMismatch,
   joinPath,
   rationalToNumber,
-  replaceFileExtension,
+  snapEvenFloor,
   snapToFrameStart,
   stripKnownVideoExtension,
 } from "./lib/format";
@@ -37,9 +42,11 @@ import {
   deleteCustomPreset,
   estimateExport,
   getAppBootstrap,
+  isTauriEnvironment,
   normalizeCutdownError,
   onCapabilitiesReady,
   onExportProgress,
+  onMenuAction,
   onNativeFileDrop,
   onPreviewReady,
   onQueueUpdated,
@@ -68,8 +75,9 @@ import { TopBar } from "./components/TopBar";
 import { VideoMonitor } from "./components/VideoMonitor";
 import { TrimTimeline } from "./components/TrimTimeline";
 import { ExportInspector } from "./components/ExportInspector";
-import { BatchQueueDrawer } from "./components/BatchQueueDrawer";
+import { BatchQueuePanel } from "./components/BatchQueueDrawer";
 import { SettingsModal } from "./components/SettingsModal";
+import { SplitConfirmModal } from "./components/SplitConfirmModal";
 import { LogDrawer, type LogContext } from "./components/LogDrawer";
 
 const NON_TEXT_INPUT_TYPES = new Set([
@@ -103,6 +111,7 @@ export default function App() {
     customFfprobePath: null,
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
+    skipSplitConfirmation: false,
   });
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
   const [customPresets, setCustomPresets] = useState<Preset[]>([]);
@@ -122,8 +131,13 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [shuttleRate, setShuttleRate] = useState(0);
   const [loopTrimRange, setLoopTrimRange] = useState(true);
+  const [timelineZoom, setTimelineZoom] = useState(1);
   const [cropMode, setCropMode] = useState(false);
   const [cropAspect, setCropAspect] = useState<CropAspectPreset>("free");
+  const [customCropAspectRatio, setCustomCropAspectRatio] = useState<
+    number | null
+  >(null);
+  const [aspectRatioLocked, setAspectRatioLocked] = useState(true);
   const [soloAudioTrackIndex, setSoloAudioTrackIndex] = useState<number | null>(
     null
   );
@@ -136,7 +150,7 @@ export default function App() {
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [estimating, setEstimating] = useState(false);
   const [outputFolder, setOutputFolder] = useState("");
-  const [outputFileName, setOutputFileName] = useState("");
+  const [outputFileStem, setOutputFileStem] = useState("");
 
   // Active single-clip export state
   const [exporting, setExporting] = useState(false);
@@ -161,18 +175,21 @@ export default function App() {
 
   // Modals, drawers & drag-and-drop
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [splitModalOpen, setSplitModalOpen] = useState(false);
+  const [pendingSplitTime, setPendingSplitTime] = useState(0);
   const [logOpen, setLogOpen] = useState(false);
   const [logContext, setLogContext] = useState<LogContext | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<
     "none" | "monitor" | "queue"
   >("none");
 
-  const queueDrawerRef = useRef<HTMLElement | null>(null);
+  const queuePanelRef = useRef<HTMLElement | null>(null);
   const previewSessionRef = useRef<string | null>(null);
   const estimateSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const proxyFallbackAttemptedRef = useRef(false);
   const capsUpdatedByEventRef = useRef(false);
+  const menuActionHandlerRef = useRef<(action: MenuAction) => void>(() => {});
 
   const clipDuration = getClipDuration(media, preview);
   const trimIn = settings.trimIn;
@@ -182,6 +199,11 @@ export default function App() {
     const fps = media ? rationalToNumber(media.video.rFrameRate) : 60;
     return fps > 0 ? 1 / fps : 1 / 60;
   }, [media]);
+
+  const splitInfo = useMemo(() => {
+    const fps = frameDuration > 0 ? 1 / frameDuration : 60;
+    return computeSplitPoint(currentTime, trimIn, trimOut, fps);
+  }, [currentTime, trimIn, trimOut, frameDuration]);
 
   const seekTo = useCallback(
     (time: number) => {
@@ -268,6 +290,11 @@ export default function App() {
             setQueueRunning(ev.running);
           })
         ),
+        register(
+          onMenuAction((action) => {
+            menuActionHandlerRef.current(action);
+          })
+        ),
       ]);
       if (disposed) return;
 
@@ -343,9 +370,12 @@ export default function App() {
       setClipLoadError(null);
       setPlaying(false);
       setShuttleRate(0);
+      setTimelineZoom(1);
       setSoloAudioTrackIndex(null);
       setCropMode(false);
       setCropAspect("free");
+      setCustomCropAspectRatio(null);
+      setSplitModalOpen(false);
       setLastExportResult(null);
       setLastExportError(null);
       setEstimate(null);
@@ -388,10 +418,12 @@ export default function App() {
         setCurrentTime(nextSettings.trimIn);
         setSeekVersion((v) => v + 1);
 
-        // Suggest output path
+        // Suggest output path (store stem only; extension is locked to container)
         if (overrideDestination) {
           setOutputFolder(folderFromPath(overrideDestination));
-          setOutputFileName(fileNameFromPath(overrideDestination));
+          setOutputFileStem(
+            stripKnownVideoExtension(fileNameFromPath(overrideDestination))
+          );
         } else {
           const preferredFolder =
             appSettings.rememberLastOutputFolder && appSettings.lastOutputFolder
@@ -405,12 +437,14 @@ export default function App() {
             );
             if (seq !== loadSeqRef.current) return;
             setOutputFolder(folderFromPath(suggested));
-            setOutputFileName(fileNameFromPath(suggested));
+            setOutputFileStem(
+              stripKnownVideoExtension(fileNameFromPath(suggested))
+            );
           } catch {
             if (seq !== loadSeqRef.current) return;
             setOutputFolder(preferredFolder || folderFromPath(path));
             const base = stripKnownVideoExtension(fileNameFromPath(path));
-            setOutputFileName(`${base}_cutdown.${nextSettings.container}`);
+            setOutputFileStem(`${base}_cutdown`);
           }
         }
 
@@ -468,16 +502,52 @@ export default function App() {
     }
   }, [media]);
 
-  // Keep output filename extension synced when container changes
-  const prevContainerRef = useRef(settings.container);
-  useEffect(() => {
-    if (prevContainerRef.current !== settings.container) {
-      prevContainerRef.current = settings.container;
-      setOutputFileName((prev) =>
-        prev ? replaceFileExtension(prev, settings.container) : prev
-      );
-    }
-  }, [settings.container]);
+  // Close current clip & reset workbench to clean dropzone state
+  const handleCloseClip = useCallback(() => {
+    if (exporting) return;
+    loadSeqRef.current += 1;
+    previewSessionRef.current = null;
+    proxyFallbackAttemptedRef.current = false;
+
+    setMedia(null);
+    setPreview(null);
+    setPreviewError(null);
+    setClipLoadError(null);
+    setEstimate(null);
+    setEstimateError(null);
+    setEstimating(false);
+    setPlaying(false);
+    setShuttleRate(0);
+    setCurrentTime(0);
+    setTimelineZoom(1);
+    setCropMode(false);
+    setCropAspect("free");
+    setCustomCropAspectRatio(null);
+    setSoloAudioTrackIndex(null);
+    setEditingQueueItemId(null);
+    setLastExportResult(null);
+    setLastExportError(null);
+    setOutputFileStem("");
+    setOutputFolder("");
+    setSplitModalOpen(false);
+    setSettings((prev) => ({
+      ...prev,
+      trimIn: 0,
+      trimOut: null,
+      crop: null,
+      audio:
+        prev.audio === "mute"
+          ? "mute"
+          : {
+              tracks: {
+                ...prev.audio.tracks,
+                trackMode:
+                  prev.audio.tracks.trackMode === "all" ? "all" : "first",
+                audioIndices: [],
+              },
+            },
+    }));
+  }, [exporting]);
 
   // Debounced live estimate_export_cmd (80ms)
   useEffect(() => {
@@ -556,10 +626,10 @@ export default function App() {
       navigator.userAgent.includes("Windows");
 
     const isPointInQueue = (pos?: { x: number; y: number }): boolean => {
-      if (!queueExpandedRef.current || !pos || !queueDrawerRef.current) {
+      if (!queueExpandedRef.current || !pos || !queuePanelRef.current) {
         return false;
       }
-      const rect = queueDrawerRef.current.getBoundingClientRect();
+      const rect = queuePanelRef.current.getBoundingClientRect();
       const dpr = isWindows ? window.devicePixelRatio || 1 : 1;
       const x = pos.x / dpr;
       const y = pos.y / dpr;
@@ -637,9 +707,72 @@ export default function App() {
   }, [loadClip]);
 
   const handleSettingsChange = useCallback((next: ExportSettings) => {
+    if (next.resolution === "matchSource") {
+      setCustomCropAspectRatio(null);
+    }
     setSettings(next);
     setActivePresetName(null);
   }, []);
+
+  const handleCustomResolutionCommit = useCallback(
+    (width: number, height: number, checkCropMismatch: boolean) => {
+      const evenW = Math.max(16, snapEvenFloor(width));
+      const evenH = Math.max(16, snapEvenFloor(height));
+      setActivePresetName(null);
+
+      if (!checkCropMismatch || !media) {
+        setCustomCropAspectRatio(null);
+        setSettings((prev) => ({
+          ...prev,
+          resolution: { custom: { width: evenW, height: evenH } },
+        }));
+        return;
+      }
+
+      const cropBounds = getCropBounds(media, preview);
+      const curFrameW = settings.crop?.width ?? cropBounds.width;
+      const curFrameH = settings.crop?.height ?? cropBounds.height;
+
+      if (isAspectRatioMismatch(evenW, evenH, curFrameW, curFrameH, 0.02)) {
+        const matchedCrop = computeAspectMatchedCrop(
+          evenW,
+          evenH,
+          cropBounds.width,
+          cropBounds.height
+        );
+        const isFullFrame =
+          matchedCrop.x === 0 &&
+          matchedCrop.y === 0 &&
+          matchedCrop.width >= (cropBounds.width & ~1) &&
+          matchedCrop.height >= (cropBounds.height & ~1);
+
+        if (isFullFrame) {
+          setCustomCropAspectRatio(null);
+          setSettings((prev) => ({
+            ...prev,
+            crop: null,
+            resolution: { custom: { width: evenW, height: evenH } },
+          }));
+        } else {
+          setCropMode(true);
+          setCropAspect("free");
+          setCustomCropAspectRatio(evenW / evenH);
+          setSettings((prev) => ({
+            ...prev,
+            crop: matchedCrop,
+            resolution: { custom: { width: evenW, height: evenH } },
+          }));
+        }
+        return;
+      }
+
+      setSettings((prev) => ({
+        ...prev,
+        resolution: { custom: { width: evenW, height: evenH } },
+      }));
+    },
+    [media, preview, settings.crop]
+  );
 
   const handleTrimChange = useCallback(
     (nextIn: number, nextOut: number | null) => {
@@ -735,7 +868,8 @@ export default function App() {
   );
 
   const handleStartExport = useCallback(async () => {
-    if (!media || exporting || !outputFileName.trim()) return;
+    const fullFileName = buildOutputFileName(outputFileStem, settings.container);
+    if (!media || exporting || !fullFileName) return;
     if (
       settings.codec !== "proRes" &&
       "fitToSize" in settings.rateControl &&
@@ -746,7 +880,7 @@ export default function App() {
 
     const destination = joinPath(
       outputFolder || folderFromPath(media.path),
-      outputFileName.trim()
+      fullFileName
     );
     const jobId =
       typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -802,7 +936,7 @@ export default function App() {
   }, [
     media,
     exporting,
-    outputFileName,
+    outputFileStem,
     outputFolder,
     settings,
     estimate?.viability,
@@ -816,12 +950,73 @@ export default function App() {
     await cancelExport(activeJobIdRef.current ?? undefined);
   }, []);
 
+  const executeSplit = useCallback(
+    async (splitTime: number, dontAskAgain: boolean) => {
+      if (!media) return;
+      const folder = outputFolder || folderFromPath(media.path);
+      const baseStem =
+        stripKnownVideoExtension(outputFileStem).trim() ||
+        stripKnownVideoExtension(fileNameFromPath(media.path));
+      const ext = settings.container;
+      const dest1 = joinPath(folder, `${baseStem}_part1.${ext}`);
+      const dest2 = joinPath(folder, `${baseStem}_part2.${ext}`);
+
+      const settingsPart1: ExportSettings = {
+        ...settings,
+        trimIn,
+        trimOut: splitTime,
+      };
+      const settingsPart2: ExportSettings = {
+        ...settings,
+        trimIn: splitTime,
+        trimOut: settings.trimOut,
+      };
+
+      setSplitModalOpen(false);
+      try {
+        await queueAdd(media.path, settingsPart1, dest1);
+        const res = await queueAdd(media.path, settingsPart2, dest2);
+        if (res) {
+          setQueueItems(res.items);
+          setQueueRunning(res.running);
+        }
+        setQueueExpanded(true);
+
+        if (dontAskAgain && !appSettings.skipSplitConfirmation) {
+          const nextApp: AppSettings = {
+            ...appSettings,
+            skipSplitConfirmation: true,
+          };
+          setAppSettings(nextApp);
+          void updateAppSettings(nextApp);
+        }
+      } catch (err) {
+        setAppError(normalizeCutdownError(err).summary);
+      }
+    },
+    [media, outputFolder, outputFileStem, settings, trimIn, appSettings]
+  );
+
+  const handleRequestSplit = useCallback(() => {
+    if (!media || !splitInfo.valid) return;
+    if (appSettings.skipSplitConfirmation) {
+      void executeSplit(splitInfo.splitTime, false);
+      return;
+    }
+    setPendingSplitTime(splitInfo.splitTime);
+    setSplitModalOpen(true);
+  }, [media, splitInfo, appSettings.skipSplitConfirmation, executeSplit]);
+
   // Global NLE keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
 
       if (e.key === "Escape") {
+        if (splitModalOpen) {
+          setSplitModalOpen(false);
+          return;
+        }
         if (settingsOpen) {
           setSettingsOpen(false);
           return;
@@ -832,31 +1027,56 @@ export default function App() {
         }
       }
 
-      if (mod && e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        if (settingsOpen) return;
-        void handleOpenClip();
-        return;
-      }
-
-      if (mod && e.key.toLowerCase() === "e") {
-        e.preventDefault();
-        if (settingsOpen) return;
-        const active = document.activeElement;
-        if (active instanceof HTMLElement) {
-          active.blur();
+      // Inside Tauri, native menu accelerators own Cmd/Ctrl + O/Shift+O/N/B/L/E/,
+      // and emit "menu-action" — skip JS duplicates so dialogs never double-fire.
+      if (!isTauriEnvironment()) {
+        if (mod && !e.shiftKey && e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          if (settingsOpen || splitModalOpen) return;
+          void handleOpenClip();
+          return;
         }
-        window.setTimeout(() => {
-          void handleStartExportRef.current();
-        }, 0);
+
+        if (mod && !e.shiftKey && e.key.toLowerCase() === "n") {
+          e.preventDefault();
+          if (settingsOpen || splitModalOpen) return;
+          handleCloseClip();
+          return;
+        }
+
+        if (mod && !e.shiftKey && e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          if (settingsOpen || splitModalOpen) return;
+          setQueueExpanded((v) => !v);
+          return;
+        }
+
+        if (mod && !e.shiftKey && e.key.toLowerCase() === "l") {
+          e.preventDefault();
+          if (settingsOpen || splitModalOpen) return;
+          setLogOpen((v) => !v);
+          return;
+        }
+
+        if (mod && !e.shiftKey && e.key.toLowerCase() === "e") {
+          e.preventDefault();
+          if (settingsOpen || splitModalOpen) return;
+          const active = document.activeElement;
+          if (active instanceof HTMLElement) {
+            active.blur();
+          }
+          window.setTimeout(() => {
+            void handleStartExportRef.current();
+          }, 0);
+          return;
+        }
+      }
+
+      if (isEditableElement(e.target) || settingsOpen || splitModalOpen) {
         return;
       }
 
-      if (isEditableElement(e.target) || settingsOpen) {
-        return;
-      }
-
-      if (!media) return;
+      if (!media || mod || e.altKey) return;
 
       switch (e.key) {
         case " ":
@@ -872,6 +1092,25 @@ export default function App() {
         case "O":
           e.preventDefault();
           handleSetOut();
+          break;
+        case "s":
+        case "S":
+          e.preventDefault();
+          handleRequestSplit();
+          break;
+        case "=":
+        case "+":
+          e.preventDefault();
+          setTimelineZoom((z) =>
+            Math.min(20, Number((z * 1.25).toFixed(2)))
+          );
+          break;
+        case "-":
+          e.preventDefault();
+          setTimelineZoom((z) => {
+            const next = Number((z * 0.8).toFixed(2));
+            return next < 1.05 ? 1 : next;
+          });
           break;
         case ",":
           e.preventDefault();
@@ -926,11 +1165,14 @@ export default function App() {
     media,
     preview?.ready,
     settingsOpen,
+    splitModalOpen,
     logOpen,
     handleOpenClip,
+    handleCloseClip,
     handleTogglePlay,
     handleSetIn,
     handleSetOut,
+    handleRequestSplit,
     handleStepFrame,
     handleJumpSeconds,
   ]);
@@ -1049,8 +1291,9 @@ export default function App() {
 
   const handleAddCurrentToQueue = async () => {
     if (!media) return;
-    const dest = outputFileName.trim()
-      ? joinPath(outputFolder || folderFromPath(media.path), outputFileName.trim())
+    const fullName = buildOutputFileName(outputFileStem, settings.container);
+    const dest = fullName
+      ? joinPath(outputFolder || folderFromPath(media.path), fullName)
       : null;
     try {
       const res = await queueAdd(media.path, settings, dest);
@@ -1066,8 +1309,9 @@ export default function App() {
 
   const handleUpdateQueueItem = async () => {
     if (!media || editingQueueItemId === null) return;
-    const dest = outputFileName.trim()
-      ? joinPath(outputFolder || folderFromPath(media.path), outputFileName.trim())
+    const fullName = buildOutputFileName(outputFileStem, settings.container);
+    const dest = fullName
+      ? joinPath(outputFolder || folderFromPath(media.path), fullName)
       : null;
     try {
       const res = await queueUpdate(editingQueueItemId, settings, dest);
@@ -1097,25 +1341,101 @@ export default function App() {
     }
   };
 
+  // Wire native desktop menu bar actions to latest React handlers
+  menuActionHandlerRef.current = (action: MenuAction) => {
+    switch (action) {
+      case "open-clip":
+        void handleOpenClip();
+        break;
+      case "close-clip":
+        handleCloseClip();
+        break;
+      case "add-to-queue":
+        if (media) {
+          void handleAddCurrentToQueue();
+        } else {
+          void handleAddMultipleFilesToQueue();
+        }
+        break;
+      case "export":
+        void handleStartExport();
+        break;
+      case "open-settings":
+        setSettingsOpen(true);
+        break;
+      case "toggle-queue":
+        setQueueExpanded((v) => !v);
+        break;
+      case "toggle-crop":
+        if (media) {
+          setCropMode((v) => !v);
+        }
+        break;
+      case "toggle-log":
+        setLogOpen((v) => !v);
+        break;
+    }
+  };
+
   const handleToggleCropMode = () => {
     setCropMode((prev) => !prev);
   };
 
+  const handleCropAspectChange = (preset: CropAspectPreset) => {
+    setCustomCropAspectRatio(null);
+    setCropAspect(preset);
+  };
+
   const handleCropChange = (nextCrop: CropRect | null) => {
     const { width: cropW, height: cropH } = getCropBounds(media, preview);
-    if (
+    const maxW = Math.max(2, snapEvenFloor(cropW));
+    const maxH = Math.max(2, snapEvenFloor(cropH));
+
+    const normalizedCrop =
       nextCrop &&
       media &&
       nextCrop.x === 0 &&
       nextCrop.y === 0 &&
-      nextCrop.width >= (cropW & ~1) &&
-      nextCrop.height >= (cropH & ~1)
-    ) {
-      setSettings((prev) => ({ ...prev, crop: null }));
-      return;
+      nextCrop.width >= maxW &&
+      nextCrop.height >= maxH
+        ? null
+        : nextCrop;
+
+    if (normalizedCrop === null) {
+      setCustomCropAspectRatio(null);
     }
-    setSettings((prev) => ({ ...prev, crop: nextCrop }));
+
+    setSettings((prev) => {
+      if (prev.resolution === "matchSource" || customCropAspectRatio !== null) {
+        return { ...prev, crop: normalizedCrop };
+      }
+
+      const prevW = prev.crop?.width ?? maxW;
+      const prevH = prev.crop?.height ?? maxH;
+      const nextW = normalizedCrop?.width ?? maxW;
+      const nextH = normalizedCrop?.height ?? maxH;
+
+      // Only update custom output resolution when crop dimensions change (not on pure pan)
+      if (prevW !== nextW || prevH !== nextH) {
+        return {
+          ...prev,
+          crop: normalizedCrop,
+          resolution: {
+            custom: {
+              width: Math.max(16, snapEvenFloor(nextW)),
+              height: Math.max(16, snapEvenFloor(nextH)),
+            },
+          },
+        };
+      }
+      return { ...prev, crop: normalizedCrop };
+    });
   };
+
+  const matchedOutputLabel =
+    customCropAspectRatio !== null && settings.resolution !== "matchSource"
+      ? `${settings.resolution.custom.width}×${settings.resolution.custom.height}`
+      : null;
 
   const hasLogError = Boolean(lastExportError || logContext?.error);
 
@@ -1129,6 +1449,12 @@ export default function App() {
         media={media}
         ffmpegStatus={ffmpegStatus}
         hasLogError={hasLogError}
+        exporting={exporting}
+        queueExpanded={queueExpanded}
+        queueCount={queueItems.length}
+        queueRunning={queueRunning}
+        onToggleQueue={() => setQueueExpanded((v) => !v)}
+        onCloseClip={handleCloseClip}
         onOpenClip={() => void handleOpenClip()}
         onOpenLog={() => setLogOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -1178,40 +1504,126 @@ export default function App() {
 
       {/* Main Split-Pane Workbench */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left/Center: Monitor + Timeline */}
+        {/* Left + Center Workspace: upper (Batch Queue + Monitor) & lower full-width Timeline */}
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          <VideoMonitor
-            media={media}
-            preview={preview}
-            previewError={previewError}
-            currentTime={currentTime}
-            seekVersion={seekVersion}
-            playing={playing}
-            shuttleRate={shuttleRate}
-            trimIn={trimIn}
-            trimOut={trimOut}
-            loopTrimRange={loopTrimRange}
-            crop={settings.crop}
-            cropMode={cropMode}
-            cropAspect={cropAspect}
-            soloAudioTrackIndex={soloAudioTrackIndex}
-            isDragOver={dragOverTarget === "monitor"}
-            onOpenClip={() => void handleOpenClip()}
-            onTimeUpdate={setCurrentTime}
-            onPlayingChange={setPlaying}
-            onTogglePlay={handleTogglePlay}
-            onStepFrame={handleStepFrame}
-            onJumpSeconds={handleJumpSeconds}
-            onSetIn={handleSetIn}
-            onSetOut={handleSetOut}
-            onToggleLoop={() => setLoopTrimRange((v) => !v)}
-            onToggleCropMode={handleToggleCropMode}
-            onCropChange={handleCropChange}
-            onCropAspectChange={setCropAspect}
-            onClearSoloAudio={() => setSoloAudioTrackIndex(null)}
-            onRequestProxyFallback={() => void handleRequestProxyFallback()}
-            onRetryPreview={() => void handleRetryPreview()}
-          />
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {queueExpanded && (
+              <BatchQueuePanel
+                items={queueItems}
+                running={queueRunning}
+                editingItemId={editingQueueItemId}
+                hasActiveClip={Boolean(media)}
+                isDragOverQueue={dragOverTarget === "queue"}
+                panelRef={queuePanelRef}
+                onClose={() => setQueueExpanded(false)}
+                onStartQueue={() =>
+                  void queueStart().catch((err) =>
+                    setAppError(normalizeCutdownError(err).summary)
+                  )
+                }
+                onStopQueue={() =>
+                  void queueStop().catch((err) =>
+                    setAppError(normalizeCutdownError(err).summary)
+                  )
+                }
+                onAddCurrentClip={() => void handleAddCurrentToQueue()}
+                onAddMultipleFiles={() => void handleAddMultipleFilesToQueue()}
+                onClearFinished={() =>
+                  void queueClearFinished()
+                    .then((res) => {
+                      if (res) {
+                        setQueueItems(res.items);
+                        setQueueRunning(res.running);
+                        if (
+                          editingQueueItemId !== null &&
+                          !res.items.some((v) => v.item.id === editingQueueItemId)
+                        ) {
+                          setEditingQueueItemId(null);
+                        }
+                      }
+                    })
+                    .catch((err) =>
+                      setAppError(normalizeCutdownError(err).summary)
+                    )
+                }
+                onSelectItem={(view) => {
+                  void loadClip(
+                    view.item.source,
+                    view.item.settings,
+                    view.item.id,
+                    view.item.destination
+                  );
+                }}
+                onReorderItem={(id, to) =>
+                  void queueReorder(id, to)
+                    .then((res) => {
+                      if (res) {
+                        setQueueItems(res.items);
+                        setQueueRunning(res.running);
+                      }
+                    })
+                    .catch((err) =>
+                      setAppError(normalizeCutdownError(err).summary)
+                    )
+                }
+                onRemoveItem={(id) => {
+                  if (editingQueueItemId === id) setEditingQueueItemId(null);
+                  void queueRemove(id)
+                    .then((res) => {
+                      if (res) {
+                        setQueueItems(res.items);
+                        setQueueRunning(res.running);
+                      }
+                    })
+                    .catch((err) =>
+                      setAppError(normalizeCutdownError(err).summary)
+                    );
+                }}
+                onRevealOutput={(p) => void revealInFolder(p)}
+                onInspectLog={(info) => {
+                  setLogContext(info);
+                  setLogOpen(true);
+                }}
+              />
+            )}
+
+            <VideoMonitor
+              media={media}
+              preview={preview}
+              previewError={previewError}
+              currentTime={currentTime}
+              seekVersion={seekVersion}
+              playing={playing}
+              shuttleRate={shuttleRate}
+              trimIn={trimIn}
+              trimOut={trimOut}
+              loopTrimRange={loopTrimRange}
+              crop={settings.crop}
+              cropMode={cropMode}
+              cropAspect={cropAspect}
+              customCropAspectRatio={customCropAspectRatio}
+              matchedOutputLabel={matchedOutputLabel}
+              soloAudioTrackIndex={soloAudioTrackIndex}
+              canSplit={splitInfo.valid}
+              isDragOver={dragOverTarget === "monitor"}
+              onOpenClip={() => void handleOpenClip()}
+              onTimeUpdate={setCurrentTime}
+              onPlayingChange={setPlaying}
+              onTogglePlay={handleTogglePlay}
+              onStepFrame={handleStepFrame}
+              onJumpSeconds={handleJumpSeconds}
+              onSetIn={handleSetIn}
+              onSetOut={handleSetOut}
+              onSplitAtPlayhead={handleRequestSplit}
+              onToggleLoop={() => setLoopTrimRange((v) => !v)}
+              onToggleCropMode={handleToggleCropMode}
+              onCropChange={handleCropChange}
+              onCropAspectChange={handleCropAspectChange}
+              onClearSoloAudio={() => setSoloAudioTrackIndex(null)}
+              onRequestProxyFallback={() => void handleRequestProxyFallback()}
+              onRetryPreview={() => void handleRetryPreview()}
+            />
+          </div>
 
           <TrimTimeline
             duration={clipDuration}
@@ -1220,7 +1632,9 @@ export default function App() {
             trimIn={trimIn}
             trimOut={trimOut}
             filmstripUrl={preview?.filmstripUrl ?? null}
+            zoom={timelineZoom}
             disabled={!media}
+            onZoomChange={setTimelineZoom}
             onSeek={(t) => {
               setPlaying(false);
               setShuttleRate(0);
@@ -1246,8 +1660,9 @@ export default function App() {
           builtInPresets={builtInPresets}
           customPresets={customPresets}
           activePresetName={activePresetName}
-          outputFileName={outputFileName}
+          outputFileStem={outputFileStem}
           outputFolder={outputFolder}
+          aspectRatioLocked={aspectRatioLocked}
           soloAudioTrackIndex={soloAudioTrackIndex}
           exporting={exporting}
           exportProgress={exportProgress}
@@ -1255,6 +1670,8 @@ export default function App() {
           lastExportError={lastExportError}
           editingQueueItemId={editingQueueItemId}
           onSettingsChange={handleSettingsChange}
+          onCustomResolutionCommit={handleCustomResolutionCommit}
+          onToggleAspectRatioLock={() => setAspectRatioLocked((v) => !v)}
           onSelectPreset={handleSelectPreset}
           onSavePreset={(name) => void handleSavePreset(name)}
           onDeletePreset={(name) => void handleDeletePreset(name)}
@@ -1262,7 +1679,7 @@ export default function App() {
           onToggleSoloAudio={(idx) =>
             setSoloAudioTrackIndex((prev) => (prev === idx ? null : idx))
           }
-          onOutputFileNameChange={setOutputFileName}
+          onOutputFileStemChange={setOutputFileStem}
           onBrowseOutputFolder={() => void handleBrowseOutputFolder()}
           onStartExport={() => void handleStartExport()}
           onCancelExport={() => void handleCancelExport()}
@@ -1273,81 +1690,21 @@ export default function App() {
         />
       </main>
 
-      {/* Bottom Collapsible Batch Queue Drawer */}
-      <BatchQueueDrawer
-        expanded={queueExpanded}
-        items={queueItems}
-        running={queueRunning}
-        editingItemId={editingQueueItemId}
-        hasActiveClip={Boolean(media)}
-        isDragOverQueue={dragOverTarget === "queue"}
-        drawerRef={queueDrawerRef}
-        onToggleExpand={() => setQueueExpanded((v) => !v)}
-        onStartQueue={() =>
-          void queueStart().catch((err) =>
-            setAppError(normalizeCutdownError(err).summary)
-          )
+      {/* Modals & Drawers */}
+      <SplitConfirmModal
+        open={splitModalOpen}
+        splitTime={pendingSplitTime}
+        trimIn={trimIn}
+        trimOut={trimOut}
+        outputStem={
+          stripKnownVideoExtension(outputFileStem).trim() ||
+          (media ? stripKnownVideoExtension(fileNameFromPath(media.path)) : "clip")
         }
-        onStopQueue={() =>
-          void queueStop().catch((err) =>
-            setAppError(normalizeCutdownError(err).summary)
-          )
-        }
-        onAddCurrentClip={() => void handleAddCurrentToQueue()}
-        onAddMultipleFiles={() => void handleAddMultipleFilesToQueue()}
-        onClearFinished={() =>
-          void queueClearFinished()
-            .then((res) => {
-              if (res) {
-                setQueueItems(res.items);
-                setQueueRunning(res.running);
-                if (
-                  editingQueueItemId !== null &&
-                  !res.items.some((v) => v.item.id === editingQueueItemId)
-                ) {
-                  setEditingQueueItemId(null);
-                }
-              }
-            })
-            .catch((err) => setAppError(normalizeCutdownError(err).summary))
-        }
-        onSelectItem={(view) => {
-          void loadClip(
-            view.item.source,
-            view.item.settings,
-            view.item.id,
-            view.item.destination
-          );
-        }}
-        onReorderItem={(id, to) =>
-          void queueReorder(id, to)
-            .then((res) => {
-              if (res) {
-                setQueueItems(res.items);
-                setQueueRunning(res.running);
-              }
-            })
-            .catch((err) => setAppError(normalizeCutdownError(err).summary))
-        }
-        onRemoveItem={(id) => {
-          if (editingQueueItemId === id) setEditingQueueItemId(null);
-          void queueRemove(id)
-            .then((res) => {
-              if (res) {
-                setQueueItems(res.items);
-                setQueueRunning(res.running);
-              }
-            })
-            .catch((err) => setAppError(normalizeCutdownError(err).summary));
-        }}
-        onRevealOutput={(p) => void revealInFolder(p)}
-        onInspectLog={(info) => {
-          setLogContext(info);
-          setLogOpen(true);
-        }}
+        container={settings.container}
+        onCancel={() => setSplitModalOpen(false)}
+        onConfirm={(dontAskAgain) => void executeSplit(pendingSplitTime, dontAskAgain)}
       />
 
-      {/* Modals & Drawers */}
       <SettingsModal
         open={settingsOpen}
         settings={appSettings}

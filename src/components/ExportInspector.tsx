@@ -7,18 +7,18 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Cpu,
   FolderOpen,
   Headphones,
+  Link2,
   ListPlus,
   Loader2,
   RotateCcw,
   Terminal,
   Trash2,
+  Unlink2,
   Volume2,
   VolumeX,
   X,
-  Zap,
 } from "lucide-react";
 import type {
   ContainerFormat,
@@ -32,20 +32,25 @@ import type {
   Preset,
   ProResProfile,
   QualityStop,
+  Rational,
   ViabilitySuggestion,
   VideoCodec,
 } from "../types/ipc";
 import {
   applyCodecChange,
+  codecDisplayName,
+  fileNameFromPath,
   formatBitrate,
   formatBytes,
+  formatBytesRange,
   formatDurationCompactClock,
   formatDurationShort,
   formatFps,
-  friendlyEncoderLabel,
-  isHardwareEncoder,
+  rationalToNumber,
   resolveSelectedAudioIndices,
+  shortEncoderLabel,
   snapEvenFloor,
+  snapEvenRound,
   suggestionLabel,
 } from "../lib/format";
 import { NumberField } from "./NumberField";
@@ -61,8 +66,9 @@ interface ExportInspectorProps {
   builtInPresets: Preset[];
   customPresets: Preset[];
   activePresetName: string | null;
-  outputFileName: string;
+  outputFileStem: string;
   outputFolder: string;
+  aspectRatioLocked: boolean;
   soloAudioTrackIndex: number | null;
   exporting: boolean;
   exportProgress: ExportProgress | null;
@@ -70,12 +76,18 @@ interface ExportInspectorProps {
   lastExportError: CutdownError | null;
   editingQueueItemId: number | null;
   onSettingsChange: (next: ExportSettings) => void;
+  onCustomResolutionCommit: (
+    width: number,
+    height: number,
+    checkCropMismatch: boolean
+  ) => void;
+  onToggleAspectRatioLock: () => void;
   onSelectPreset: (preset: Preset) => void;
   onSavePreset: (name: string) => void;
   onDeletePreset: (name: string) => void;
   onApplySuggestion: (suggestion: ViabilitySuggestion) => void;
   onToggleSoloAudio: (audioIndex: number) => void;
-  onOutputFileNameChange: (name: string) => void;
+  onOutputFileStemChange: (stem: string) => void;
   onBrowseOutputFolder: () => void;
   onStartExport: () => void;
   onCancelExport: () => void;
@@ -86,18 +98,23 @@ interface ExportInspectorProps {
 }
 
 const RESOLUTION_PRESETS = [
-  { label: "2160p", width: 3840, height: 2160 },
-  { label: "1440p", width: 2560, height: 1440 },
-  { label: "1080p", width: 1920, height: 1080 },
-  { label: "720p", width: 1280, height: 720 },
-  { label: "480p", width: 854, height: 480 },
-];
+  { id: "2160", label: "2160p (4K)", height: 2160 },
+  { id: "1440", label: "1440p (QHD)", height: 1440 },
+  { id: "1080", label: "1080p (Full HD)", height: 1080 },
+  { id: "720", label: "720p (HD)", height: 720 },
+  { id: "480", label: "480p (SD)", height: 480 },
+] as const;
 
-const FPS_PRESETS = [
-  { label: "120", num: 120, den: 1 },
-  { label: "60", num: 60, den: 1 },
-  { label: "30", num: 30, den: 1 },
-  { label: "24", num: 24, den: 1 },
+const FPS_PRESETS: Array<{ id: string; label: string; rational: Rational }> = [
+  { id: "120", label: "120 fps", rational: { num: 120, den: 1 } },
+  { id: "60", label: "60 fps", rational: { num: 60, den: 1 } },
+  { id: "59.94", label: "59.94 fps", rational: { num: 60000, den: 1001 } },
+  { id: "50", label: "50 fps", rational: { num: 50, den: 1 } },
+  { id: "30", label: "30 fps", rational: { num: 30, den: 1 } },
+  { id: "29.97", label: "29.97 fps", rational: { num: 30000, den: 1001 } },
+  { id: "25", label: "25 fps", rational: { num: 25, den: 1 } },
+  { id: "24", label: "24 fps", rational: { num: 24, den: 1 } },
+  { id: "23.976", label: "23.976 fps", rational: { num: 24000, den: 1001 } },
 ];
 
 const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
@@ -127,8 +144,9 @@ export function ExportInspector({
   builtInPresets,
   customPresets,
   activePresetName,
-  outputFileName,
+  outputFileStem,
   outputFolder,
+  aspectRatioLocked,
   soloAudioTrackIndex,
   exporting,
   exportProgress,
@@ -136,12 +154,14 @@ export function ExportInspector({
   lastExportError,
   editingQueueItemId,
   onSettingsChange,
+  onCustomResolutionCommit,
+  onToggleAspectRatioLock,
   onSelectPreset,
   onSavePreset,
   onDeletePreset,
   onApplySuggestion,
   onToggleSoloAudio,
-  onOutputFileNameChange,
+  onOutputFileStemChange,
   onBrowseOutputFolder,
   onStartExport,
   onCancelExport,
@@ -153,6 +173,7 @@ export function ExportInspector({
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetDraftName, setPresetDraftName] = useState("");
   const [showAdvancedAudio, setShowAdvancedAudio] = useState(false);
+  const [customFpsSelected, setCustomFpsSelected] = useState(false);
 
   const isCustomPresetActive = useMemo(
     () =>
@@ -296,16 +317,101 @@ export function ExportInspector({
     ffmpegAvailable &&
     !exporting &&
     !isRedBlocked &&
-    outputFileName.trim().length > 0;
-
-  const isHardware = estimate?.encoder
-    ? isHardwareEncoder(estimate.encoder)
-    : settings.hardwareAcceleration;
+    outputFileStem.trim().length > 0;
 
   const fitTargetMb =
     "fitToSize" in settings.rateControl
       ? settings.rateControl.fitToSize.targetMb
       : null;
+
+  const hasEstimateRange =
+    estimate != null &&
+    estimate.estimatedBytesMin != null &&
+    estimate.estimatedBytesMax != null;
+
+  const activeSourceW = settings.crop?.width ?? media?.video.displayWidth ?? 1920;
+  const activeSourceH = settings.crop?.height ?? media?.video.displayHeight ?? 1080;
+  const activeAspectRatio =
+    activeSourceH > 0 ? activeSourceW / activeSourceH : 16 / 9;
+
+  // Determine which Resolution preset matches current custom resolution
+  const activeResolutionPresetId = useMemo(() => {
+    if (settings.resolution === "matchSource") return "custom";
+    const { width, height } = settings.resolution.custom;
+    for (const p of RESOLUTION_PRESETS) {
+      const expectedW = Math.max(16, snapEvenRound(p.height * activeAspectRatio));
+      if (height === p.height && Math.abs(width - expectedW) <= 2) {
+        return p.id;
+      }
+    }
+    return "custom";
+  }, [settings.resolution, activeAspectRatio]);
+
+  // Determine which FPS preset matches current custom fps
+  const matchedFpsPresetId = useMemo(() => {
+    if (settings.fps === "matchSource") return null;
+    const val = rationalToNumber(settings.fps.custom);
+    for (const f of FPS_PRESETS) {
+      if (Math.abs(val - rationalToNumber(f.rational)) < 0.005) {
+        return f.id;
+      }
+    }
+    return null;
+  }, [settings.fps]);
+
+  const activeFpsSelectValue =
+    customFpsSelected || matchedFpsPresetId === null
+      ? "custom"
+      : matchedFpsPresetId;
+
+  const hdrLabel = media?.video.isHdr
+    ? media.video.hdrFormat === "pq"
+      ? "HDR10"
+      : media.video.hdrFormat === "hlg"
+        ? "HLG"
+        : "HDR"
+    : null;
+
+  const audioCount = media?.audioTracks.length ?? 0;
+
+  const summaryOutputDims = useMemo(() => {
+    if (estimate) {
+      return `${estimate.dimensions.width}×${estimate.dimensions.height}`;
+    }
+    if (settings.resolution !== "matchSource") {
+      return `${settings.resolution.custom.width}×${settings.resolution.custom.height}`;
+    }
+    if (settings.crop) {
+      return `${settings.crop.width}×${settings.crop.height}`;
+    }
+    if (media) {
+      return `${media.video.displayWidth}×${media.video.displayHeight}`;
+    }
+    return "—";
+  }, [estimate, settings.resolution, settings.crop, media]);
+
+  const summaryOutputFps = useMemo(() => {
+    if (estimate) return formatFps(estimate.fps);
+    if (settings.fps !== "matchSource") return formatFps(settings.fps.custom);
+    if (media) return formatFps(media.video.rFrameRate);
+    return "—";
+  }, [estimate, settings.fps, media]);
+
+  const summaryOutputSize = useMemo(() => {
+    if (hasEstimateRange && estimate) {
+      return formatBytesRange(
+        estimate.estimatedBytesMin!,
+        estimate.estimatedBytesMax!
+      );
+    }
+    if (estimate) {
+      return `~${formatBytes(estimate.estimatedBytes)}`;
+    }
+    if (fitTargetMb !== null && settings.codec !== "proRes") {
+      return `< ${fitTargetMb} MB`;
+    }
+    return "—";
+  }, [hasEstimateRange, estimate, fitTargetMb, settings.codec]);
 
   return (
     <aside className="w-[360px] shrink-0 bg-[#202023] border-l border-[#34343B] flex flex-col min-h-0">
@@ -412,6 +518,96 @@ export function ExportInspector({
           )}
         </div>
 
+        {/* 1.5 Source / Output Summary */}
+        {media && (
+          <div className="p-3 space-y-2">
+            <span className="text-[12px] font-medium text-[#ECECEF] block">
+              Summary
+            </span>
+            <div className="rounded bg-[#18181A] border border-[#34343B]/80 divide-y divide-[#2B2B31] text-[11px]">
+              {/* Source */}
+              <div className="px-2.5 py-1.5 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider text-[#6C6C76] font-medium shrink-0">
+                    Source
+                  </span>
+                  <span
+                    className="text-[#ECECEF] font-medium truncate"
+                    title={media.path}
+                  >
+                    {fileNameFromPath(media.path)}
+                  </span>
+                </div>
+                <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#9C9CA6] font-mono tabular-nums">
+                  <span>
+                    {media.video.displayWidth}×{media.video.displayHeight}
+                  </span>
+                  <span className="text-[#3E3E47]">·</span>
+                  <span className="inline-flex items-center gap-1">
+                    {formatFps(media.video.rFrameRate)}
+                    {media.video.isVfr && (
+                      <span
+                        className="px-1 rounded text-[9.5px] font-sans font-medium bg-[#E5A024]/15 text-[#E5A024] border border-[#E5A024]/30"
+                        title="Variable frame rate source — normalized to CFR on export"
+                      >
+                        VFR
+                      </span>
+                    )}
+                  </span>
+                  <span className="text-[#3E3E47]">·</span>
+                  <span className="uppercase">{media.video.codec}</span>
+                  {hdrLabel && (
+                    <span className="px-1 rounded text-[9.5px] font-sans font-medium bg-[#2D8CFF]/15 text-[#7AB8FF] border border-[#2D8CFF]/35">
+                      {hdrLabel}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#6C6C76] font-mono tabular-nums text-[10.5px]">
+                  {media.bitrate != null && media.bitrate > 0 && (
+                    <>
+                      <span>{formatBitrate(media.bitrate)}</span>
+                      <span className="text-[#3E3E47]">·</span>
+                    </>
+                  )}
+                  <span>{formatBytes(media.sizeBytes)}</span>
+                  <span className="text-[#3E3E47]">·</span>
+                  <span className="font-sans">
+                    {audioCount === 0
+                      ? "No audio"
+                      : audioCount === 1
+                        ? "1 audio track"
+                        : `${audioCount} audio tracks`}
+                  </span>
+                </div>
+              </div>
+
+              {/* Output */}
+              <div className="px-2.5 py-1.5 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] uppercase tracking-wider text-[#6C6C76] font-medium shrink-0">
+                    Output
+                  </span>
+                  <span className="font-mono tabular-nums text-[#ECECEF]">
+                    {summaryOutputSize}
+                  </span>
+                </div>
+                <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#9C9CA6] font-mono tabular-nums">
+                  <span>{summaryOutputDims}</span>
+                  <span className="text-[#3E3E47]">·</span>
+                  <span>{summaryOutputFps}</span>
+                  <span className="text-[#3E3E47]">·</span>
+                  <span>
+                    {codecDisplayName(settings.codec)}{" "}
+                    <span className="text-[#6C6C76]">
+                      ({settings.container.toUpperCase()})
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 2. Video Section */}
         <div className="p-3 space-y-3">
           <div className="flex items-center justify-between">
@@ -507,17 +703,9 @@ export function ExportInspector({
                   if (checked) {
                     onSettingsChange({ ...settings, resolution: "matchSource" });
                   } else {
-                    const w = settings.crop?.width ?? media?.video.displayWidth ?? 1920;
-                    const h = settings.crop?.height ?? media?.video.displayHeight ?? 1080;
-                    onSettingsChange({
-                      ...settings,
-                      resolution: {
-                        custom: {
-                          width: Math.max(2, snapEvenFloor(w)),
-                          height: Math.max(2, snapEvenFloor(h)),
-                        },
-                      },
-                    });
+                    const w = Math.max(16, snapEvenFloor(activeSourceW));
+                    const h = Math.max(16, snapEvenFloor(activeSourceH));
+                    onCustomResolutionCommit(w, h, false);
                   }
                 }}
               />
@@ -529,73 +717,107 @@ export function ExportInspector({
               </div>
             ) : (
               <div className="space-y-1.5">
-                <div className="grid grid-cols-5 gap-1">
+                <select
+                  value={activeResolutionPresetId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    const preset = RESOLUTION_PRESETS.find((p) => p.id === id);
+                    if (!preset) return;
+                    const targetH = preset.height;
+                    const targetW = Math.max(
+                      16,
+                      snapEvenRound(targetH * activeAspectRatio)
+                    );
+                    onCustomResolutionCommit(targetW, targetH, false);
+                  }}
+                  aria-label="Resolution preset"
+                  className="w-full h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] text-[11.5px] cursor-pointer"
+                >
+                  <option value="custom">Custom</option>
                   {RESOLUTION_PRESETS.map((p) => {
-                    const baseW = settings.crop?.width ?? media?.video.displayWidth ?? 1920;
-                    const baseH = settings.crop?.height ?? media?.video.displayHeight ?? 1080;
-                    const aspect = baseH > 0 ? baseW / baseH : 16 / 9;
-                    const targetH = p.height;
-                    const targetW = Math.max(2, snapEvenFloor(Math.round(targetH * aspect)));
-                    const active =
-                      settings.resolution !== "matchSource" &&
-                      settings.resolution.custom.height === targetH &&
-                      Math.abs(settings.resolution.custom.width - targetW) <= 2;
+                    const scaledW = Math.max(
+                      16,
+                      snapEvenRound(p.height * activeAspectRatio)
+                    );
                     return (
-                      <button
-                        key={p.label}
-                        type="button"
-                        onClick={() =>
-                          onSettingsChange({
-                            ...settings,
-                            resolution: {
-                              custom: { width: targetW, height: targetH },
-                            },
-                          })
-                        }
-                        title={`${targetW} × ${targetH}`}
-                        className={`h-6 rounded text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
-                          active
-                            ? "bg-[#2D8CFF] text-white"
-                            : "bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] border border-[#34343B]"
-                        }`}
-                      >
-                        {p.label}
-                      </button>
+                      <option key={p.id} value={p.id}>
+                        {p.label} — {scaledW}×{p.height}
+                      </option>
                     );
                   })}
-                </div>
+                </select>
+
                 <div className="flex items-center gap-1.5">
                   <NumberField
                     min={16}
                     value={settings.resolution.custom.width}
                     onCommit={(raw) => {
                       if (settings.resolution === "matchSource") return;
-                      const val = Math.max(16, snapEvenFloor(raw));
-                      onSettingsChange({
-                        ...settings,
-                        resolution: {
-                          custom: { ...settings.resolution.custom, width: val },
-                        },
-                      });
+                      const nextW = Math.max(16, snapEvenRound(raw));
+                      if (aspectRatioLocked) {
+                        const nextH = Math.max(
+                          16,
+                          snapEvenRound(nextW / activeAspectRatio)
+                        );
+                        onCustomResolutionCommit(nextW, nextH, false);
+                      } else {
+                        onCustomResolutionCommit(
+                          nextW,
+                          settings.resolution.custom.height,
+                          true
+                        );
+                      }
                     }}
-                    className="flex-1 h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
+                    className="flex-1 min-w-0 h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
                     aria-label="Output width"
                   />
-                  <span className="text-[#6C6C76] text-[11px]">×</span>
+                  <button
+                    type="button"
+                    onClick={onToggleAspectRatioLock}
+                    title={
+                      aspectRatioLocked
+                        ? "Aspect ratio locked — click to unlock"
+                        : "Aspect ratio unlocked — click to lock"
+                    }
+                    aria-label={
+                      aspectRatioLocked
+                        ? "Unlock aspect ratio"
+                        : "Lock aspect ratio"
+                    }
+                    aria-pressed={aspectRatioLocked}
+                    className={`h-7 w-7 shrink-0 rounded border flex items-center justify-center transition-colors cursor-pointer ${
+                      aspectRatioLocked
+                        ? "bg-[#2D8CFF]/15 border-[#2D8CFF]/50 text-[#7AB8FF] hover:bg-[#2D8CFF]/25"
+                        : "bg-[#2A2A2F] border-[#34343B] text-[#6C6C76] hover:text-[#ECECEF]"
+                    }`}
+                  >
+                    {aspectRatioLocked ? (
+                      <Link2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <Unlink2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
                   <NumberField
                     min={16}
                     value={settings.resolution.custom.height}
                     onCommit={(raw) => {
                       if (settings.resolution === "matchSource") return;
-                      const val = Math.max(16, snapEvenFloor(raw));
-                      onSettingsChange({
-                        ...settings,
-                        resolution: {
-                          custom: { ...settings.resolution.custom, height: val },
-                        },
-                      });
+                      const nextH = Math.max(16, snapEvenRound(raw));
+                      if (aspectRatioLocked) {
+                        const nextW = Math.max(
+                          16,
+                          snapEvenRound(nextH * activeAspectRatio)
+                        );
+                        onCustomResolutionCommit(nextW, nextH, false);
+                      } else {
+                        onCustomResolutionCommit(
+                          settings.resolution.custom.width,
+                          nextH,
+                          true
+                        );
+                      }
                     }}
-                    className="flex-1 h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
+                    className="flex-1 min-w-0 h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
                     aria-label="Output height"
                   />
                 </div>
@@ -611,9 +833,11 @@ export function ExportInspector({
                 checked={settings.fps === "matchSource"}
                 onChange={(checked) => {
                   if (checked) {
+                    setCustomFpsSelected(false);
                     onSettingsChange({ ...settings, fps: "matchSource" });
                   } else {
                     const srcFps = media?.video.rFrameRate ?? { num: 60, den: 1 };
+                    setCustomFpsSelected(false);
                     onSettingsChange({
                       ...settings,
                       fps: { custom: srcFps },
@@ -633,32 +857,63 @@ export function ExportInspector({
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-4 gap-1">
-                {FPS_PRESETS.map((f) => {
-                  const active =
-                    settings.fps !== "matchSource" &&
-                    Math.round(settings.fps.custom.num / settings.fps.custom.den) ===
-                      f.num;
-                  return (
-                    <button
-                      key={f.label}
-                      type="button"
-                      onClick={() =>
+              <div className="space-y-1.5">
+                <select
+                  value={activeFpsSelectValue}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === "custom") {
+                      setCustomFpsSelected(true);
+                      return;
+                    }
+                    const preset = FPS_PRESETS.find((f) => f.id === val);
+                    if (!preset) return;
+                    setCustomFpsSelected(false);
+                    onSettingsChange({
+                      ...settings,
+                      fps: { custom: preset.rational },
+                    });
+                  }}
+                  aria-label="Frame rate preset"
+                  className="w-full h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] text-[11.5px] font-mono tabular-nums cursor-pointer"
+                >
+                  {FPS_PRESETS.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.label}
+                    </option>
+                  ))}
+                  <option value="custom">Custom…</option>
+                </select>
+
+                {activeFpsSelectValue === "custom" && (
+                  <div className="relative">
+                    <NumberField
+                      min={1}
+                      max={240}
+                      allowDecimal
+                      value={rationalToNumber(settings.fps.custom) || 30}
+                      formatValue={(v) =>
+                        String(Number(v.toFixed(3)))
+                      }
+                      onCommit={(fpsVal) => {
+                        const clamped = Math.max(1, Math.min(240, fpsVal));
+                        const isInt = Math.abs(clamped - Math.round(clamped)) < 1e-4;
+                        const rational: Rational = isInt
+                          ? { num: Math.round(clamped), den: 1 }
+                          : { num: Math.round(clamped * 1000), den: 1000 };
                         onSettingsChange({
                           ...settings,
-                          fps: { custom: { num: f.num, den: f.den } },
-                        })
-                      }
-                      className={`h-6.5 rounded text-[11.5px] font-mono tabular-nums transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#2D8CFF] text-white"
-                          : "bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] border border-[#34343B]"
-                      }`}
-                    >
-                      {f.label} fps
-                    </button>
-                  );
-                })}
+                          fps: { custom: rational },
+                        });
+                      }}
+                      aria-label="Custom frame rate"
+                      className="w-full h-7 pl-2 pr-9 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
+                    />
+                    <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-[#6C6C76] pointer-events-none">
+                      fps
+                    </span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -713,12 +968,9 @@ export function ExportInspector({
             </div>
           )}
 
-          {/* Hardware Acceleration */}
-          <div className="pt-1 border-t border-[#34343B]/60 space-y-1.5">
-            <label className="flex items-center justify-between cursor-pointer">
-              <span className="text-[11.5px] text-[#ECECEF]">
-                Hardware acceleration
-              </span>
+          {/* Hardware Acceleration (quiet single-line row) */}
+          <div className="pt-1.5 border-t border-[#34343B]/60 flex items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none shrink-0">
               <input
                 type="checkbox"
                 checked={settings.hardwareAcceleration}
@@ -730,42 +982,28 @@ export function ExportInspector({
                 }
                 className="w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
               />
+              <span className="text-[11.5px] text-[#ECECEF]">
+                Hardware acceleration
+              </span>
             </label>
 
-            <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span
+              className="text-[11px] text-[#6C6C76] truncate"
+              title={estimate?.encoder ?? undefined}
+            >
               {capabilitiesProbing ? (
-                <span className="flex items-center gap-1.5 text-[#9C9CA6]">
-                  <Loader2 className="w-3 h-3 animate-spin text-[#2D8CFF]" />
-                  Probing hardware…
+                <span className="inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Probing…
                 </span>
               ) : estimate?.encoder ? (
-                <>
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium ${
-                      isHardware
-                        ? "bg-[#2D8CFF]/15 text-[#7AB8FF] border border-[#2D8CFF]/30"
-                        : "bg-[#2A2A2F] text-[#9C9CA6] border border-[#34343B]"
-                    }`}
-                  >
-                    {isHardware ? (
-                      <Zap className="w-3 h-3" />
-                    ) : (
-                      <Cpu className="w-3 h-3" />
-                    )}
-                    {isHardware ? "Hardware accelerated" : "Software"}
-                  </span>
-                  <span className="text-[#9C9CA6] truncate">
-                    {friendlyEncoderLabel(estimate.encoder)}
-                  </span>
-                </>
+                shortEncoderLabel(estimate.encoder)
+              ) : settings.hardwareAcceleration ? (
+                "Auto"
               ) : (
-                <span className="text-[#6C6C76]">
-                  {settings.hardwareAcceleration
-                    ? "Hardware preferred when available"
-                    : "Software encoding"}
-                </span>
+                "CPU"
               )}
-            </div>
+            </span>
           </div>
         </div>
 
@@ -1000,21 +1238,22 @@ export function ExportInspector({
                 </div>
               )}
 
-              {/* Planner notes */}
-              {estimate && estimate.notes.length > 0 && (
-                <ul className="space-y-1 pt-0.5">
-                  {estimate.notes.map((note, idx) => (
-                    <li
-                      key={idx}
-                      className="text-[11px] text-[#9C9CA6] leading-snug flex items-start gap-1.5"
-                    >
-                      <span className="text-[#6C6C76] mt-0.5">•</span>
-                      <span>{note}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
             </>
+          )}
+
+          {/* Planner notes (shown in Quality, Fit to size, Bitrate, and ProRes modes) */}
+          {estimate && estimate.notes.length > 0 && (
+            <ul className="space-y-1 pt-0.5">
+              {estimate.notes.map((note, idx) => (
+                <li
+                  key={idx}
+                  className="text-[11px] text-[#9C9CA6] leading-snug flex items-start gap-1.5"
+                >
+                  <span className="text-[#6C6C76] mt-0.5">•</span>
+                  <span>{note}</span>
+                </li>
+              ))}
+            </ul>
           )}
         </div>
 
@@ -1331,6 +1570,18 @@ export function ExportInspector({
           <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
             {estimating && !estimate ? (
               <span className="text-[12px] text-[#6C6C76]">Calculating…</span>
+            ) : hasEstimateRange && estimate ? (
+              <>
+                <span className="text-[14px] font-semibold text-[#ECECEF]">
+                  {formatBytesRange(
+                    estimate.estimatedBytesMin!,
+                    estimate.estimatedBytesMax!
+                  )}
+                </span>
+                <span className="text-[11px] font-sans text-[#6C6C76]">
+                  Variable
+                </span>
+              </>
             ) : estimate ? (
               <>
                 <span className="text-[14px] font-semibold text-[#ECECEF]">
@@ -1364,17 +1615,29 @@ export function ExportInspector({
           </div>
         )}
 
-        {/* Output Filename & Folder */}
+        {/* Output Filename (stem-only input + locked container suffix pill) & Folder */}
         <div className="space-y-1.5">
-          <input
-            type="text"
-            disabled={!media || exporting}
-            value={outputFileName}
-            onChange={(e) => onOutputFileNameChange(e.target.value)}
-            placeholder="output_cutdown.mp4"
-            className="w-full h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono text-[11.5px] disabled:opacity-45"
-            aria-label="Output filename"
-          />
+          <div
+            className={`flex items-center h-7 rounded bg-[#18181A] border border-[#34343B] focus-within:border-[#2D8CFF] overflow-hidden ${
+              !media || exporting ? "opacity-45" : ""
+            }`}
+          >
+            <input
+              type="text"
+              disabled={!media || exporting}
+              value={outputFileStem}
+              onChange={(e) => onOutputFileStemChange(e.target.value)}
+              placeholder="output_cutdown"
+              className="flex-1 min-w-0 h-full px-2 bg-transparent text-[#ECECEF] font-mono text-[11.5px] focus:outline-none disabled:cursor-not-allowed"
+              aria-label="Output filename"
+            />
+            <span
+              className="shrink-0 h-full px-2 flex items-center bg-[#25252B] border-l border-[#34343B] text-[#9C9CA6] font-mono text-[11px] select-none"
+              title={`Locked container extension (.${settings.container})`}
+            >
+              .{settings.container}
+            </span>
+          </div>
           <div className="flex items-center gap-1.5">
             <div
               className="flex-1 min-w-0 h-6.5 px-2 rounded bg-[#18181A]/80 border border-[#34343B]/70 flex items-center text-[11px] text-[#9C9CA6] truncate"

@@ -2,22 +2,30 @@ import { describe, expect, it } from "vitest";
 import {
   applyCropAspect,
   applyViabilitySuggestion,
+  buildOutputFileName,
+  computeAspectMatchedCrop,
+  computeSplitPoint,
   createBatchTemplate,
   createDefaultSettings,
   folderFromPath,
   formatBitrate,
   formatBytes,
+  formatBytesRange,
   formatFps,
   formatTimecode,
   friendlyEncoderLabel,
   getClipDuration,
   getCropBounds,
+  isAspectRatioMismatch,
   joinPath,
+  KNOWN_VIDEO_EXTENSIONS,
   normalizeTemplateAudio,
   parseTimecode,
   replaceFileExtension,
   resolveSelectedAudioIndices,
+  shortEncoderLabel,
   snapToFrameStart,
+  stripKnownVideoExtension,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
 import type { MediaInfo } from "../types/ipc";
@@ -489,5 +497,83 @@ describe("L5: fallback built-in presets match Rust defaults", () => {
         expect(preset.settings.audio.tracks.audioIndices).toEqual([]);
       }
     }
+  });
+});
+
+describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
+  it("formats honest Quality-mode byte ranges cleanly (Issue #1)", () => {
+    expect(formatBytesRange(45_000_000, 95_000_000)).toBe("~45–95 MB");
+    expect(formatBytesRange(1_800_000, 3_600_000)).toBe("~1.8–3.6 MB");
+    expect(formatBytesRange(450_000, 900_000)).toBe("~450–900 KB");
+    expect(formatBytesRange(800_000, 1_600_000)).toBe("~800.0 KB–1.6 MB");
+    expect(formatBytesRange(1_150_000_000, 2_300_000_000)).toBe("~1.15–2.30 GB");
+  });
+
+  it("strips known video extensions (including .mxf) while keeping dotted stems intact (Issues #2 & #10)", () => {
+    expect(KNOWN_VIDEO_EXTENSIONS).toContain("mxf");
+    expect(stripKnownVideoExtension("Match 1.2 highlights")).toBe(
+      "Match 1.2 highlights"
+    );
+    expect(stripKnownVideoExtension("Match 1.2 highlights.mp4")).toBe(
+      "Match 1.2 highlights"
+    );
+    expect(stripKnownVideoExtension("capture.mkv")).toBe("capture");
+    expect(stripKnownVideoExtension("master.MOV")).toBe("master");
+    expect(stripKnownVideoExtension("camera_a001.mxf")).toBe("camera_a001");
+    expect(stripKnownVideoExtension("camera_a001.MXF")).toBe("camera_a001");
+
+    expect(buildOutputFileName("Match 1.2 highlights", "mp4")).toBe(
+      "Match 1.2 highlights.mp4"
+    );
+    expect(buildOutputFileName("clip.mp4", "mkv")).toBe("clip.mkv");
+    expect(buildOutputFileName("   ", "mp4")).toBe("");
+  });
+
+  it("computes centered aspect-ratio-matched crop for mismatched custom WxH (Issue #4)", () => {
+    // 2560 x 480 (aspect 5.3333) on 1920 x 1080 (aspect 1.7778)
+    expect(isAspectRatioMismatch(2560, 480, 1920, 1080)).toBe(true);
+    expect(isAspectRatioMismatch(1280, 720, 1920, 1080)).toBe(false);
+
+    const wideCrop = computeAspectMatchedCrop(2560, 480, 1920, 1080);
+    expect(wideCrop).toEqual({ x: 0, y: 360, width: 1920, height: 360 });
+    expect(wideCrop.width / wideCrop.height).toBeCloseTo(2560 / 480, 4);
+    expect(wideCrop.x % 2).toBe(0);
+    expect(wideCrop.y % 2).toBe(0);
+    expect(wideCrop.width % 2).toBe(0);
+    expect(wideCrop.height % 2).toBe(0);
+
+    // 1080 x 1920 (9:16 portrait) on 1920 x 1080
+    const tallCrop = computeAspectMatchedCrop(1080, 1920, 1920, 1080);
+    expect(tallCrop).toEqual({ x: 656, y: 0, width: 608, height: 1080 });
+    expect(tallCrop.x + tallCrop.width).toBeLessThanOrEqual(1920);
+    expect(tallCrop.y + tallCrop.height).toBeLessThanOrEqual(1080);
+  });
+
+  it("shortens hardware encoder names for quiet inspector row (Issue #5)", () => {
+    expect(shortEncoderLabel("h264_videotoolbox")).toBe("Apple Media Engine");
+    expect(shortEncoderLabel("hevc_nvenc")).toBe("NVIDIA NVENC");
+    expect(shortEncoderLabel("libx264")).toBe("CPU (x264)");
+  });
+
+  it("validates split point bounds and frame snapping cleanly (Issue #9)", () => {
+    // Inside trim range: valid and frame-snapped
+    const mid = computeSplitPoint((300 + 0.5) / 60, 0, 10, 60);
+    expect(mid.valid).toBe(true);
+    expect(mid.splitTime).toBeCloseTo(5.0, 9);
+    expect(mid.part1Duration).toBeCloseTo(5.0, 9);
+    expect(mid.part2Duration).toBeCloseTo(5.0, 9);
+
+    // At or too close to trimIn or trimOut: invalid
+    expect(computeSplitPoint(0, 0, 10, 60).valid).toBe(false);
+    expect(computeSplitPoint(0.02, 0, 10, 60).valid).toBe(false);
+    expect(computeSplitPoint(9.98, 0, 10, 60).valid).toBe(false);
+    expect(computeSplitPoint(10, 0, 10, 60).valid).toBe(false);
+
+    // Outside active trim bounds: invalid
+    expect(computeSplitPoint(2, 3, 8, 60).valid).toBe(false);
+    expect(computeSplitPoint(9, 3, 8, 60).valid).toBe(false);
+
+    // Trim range too short to split: invalid
+    expect(computeSplitPoint(5.02, 5.0, 5.05, 60).valid).toBe(false);
   });
 });

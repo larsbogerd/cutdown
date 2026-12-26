@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw, ZoomIn } from "lucide-react";
 import {
   formatDurationCompactClock,
@@ -14,13 +14,21 @@ interface TrimTimelineProps {
   trimIn: number;
   trimOut: number;
   filmstripUrl: string | null;
+  zoom: number;
   disabled: boolean;
+  onZoomChange: (nextZoom: number) => void;
   onSeek: (time: number) => void;
   onTrimChange: (nextIn: number, nextOut: number | null) => void;
   onResetTrim: () => void;
 }
 
 type DragTarget = "in" | "out" | "playhead";
+
+interface ZoomedStripOverlay {
+  start: number;
+  end: number;
+  url: string;
+}
 
 export function TrimTimeline({
   duration,
@@ -29,18 +37,26 @@ export function TrimTimeline({
   trimIn,
   trimOut,
   filmstripUrl,
+  zoom,
   disabled,
+  onZoomChange,
   onSeek,
   onTrimChange,
   onResetTrim,
 }: TrimTimelineProps) {
-  const [zoom, setZoom] = useState(1);
   const [inDraft, setInDraft] = useState(formatTimecode(trimIn));
   const [outDraft, setOutDraft] = useState(formatTimecode(trimOut));
   const [editingField, setEditingField] = useState<"in" | "out" | null>(null);
+  const [zoomedStrip, setZoomedStrip] = useState<ZoomedStripOverlay | null>(null);
 
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragTarget | null>(null);
+  const stripTimerRef = useRef<number | null>(null);
+  const pendingAnchorRef = useRef<{
+    anchorTime: number;
+    pointerOffsetPx: number;
+  } | null>(null);
 
   // Sync formatted drafts whenever trim changes externally
   useEffect(() => {
@@ -62,13 +78,133 @@ export function TrimTimeline({
   const pct = (sec: number) =>
     Math.max(0, Math.min(100, (sec / safeDuration) * 100));
 
-  const timeFromClientX = (clientX: number): number => {
-    const el = trackRef.current;
-    if (!el || duration <= 0) return 0;
-    const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return ratio * duration;
-  };
+  const timeFromClientX = useCallback(
+    (clientX: number): number => {
+      const el = trackRef.current;
+      if (!el || duration <= 0) return 0;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return ratio * duration;
+    },
+    [duration]
+  );
+
+  // Schedule debounced zoomed filmstrip refresh for visible viewport window
+  const scheduleZoomedStripUpdate = useCallback(() => {
+    if (stripTimerRef.current !== null) {
+      window.clearTimeout(stripTimerRef.current);
+      stripTimerRef.current = null;
+    }
+
+    if (zoom <= 1.05 || !filmstripUrl || duration <= 0) {
+      setZoomedStrip(null);
+      return;
+    }
+
+    stripTimerRef.current = window.setTimeout(() => {
+      stripTimerRef.current = null;
+      const scrollEl = scrollRef.current;
+      const trackEl = trackRef.current;
+      if (!scrollEl || !trackEl) return;
+
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const trackRect = trackEl.getBoundingClientRect();
+      if (trackRect.width <= 0) return;
+
+      const visLeftPx = Math.max(0, scrollRect.left - trackRect.left);
+      const visRightPx = Math.min(trackRect.width, scrollRect.right - trackRect.left);
+      const viewStart = Math.max(
+        0,
+        Math.min(duration, (visLeftPx / trackRect.width) * duration)
+      );
+      const viewEnd = Math.max(
+        viewStart,
+        Math.min(duration, (visRightPx / trackRect.width) * duration)
+      );
+
+      if (viewEnd - viewStart <= 0.02) {
+        return;
+      }
+
+      const sep = filmstripUrl.includes("?") ? "&" : "?";
+      const url = `${filmstripUrl}${sep}start=${viewStart.toFixed(3)}&end=${viewEnd.toFixed(3)}&tiles=16`;
+      setZoomedStrip({ start: viewStart, end: viewEnd, url });
+    }, 220);
+  }, [zoom, filmstripUrl, duration]);
+
+  // Keep pointer time anchored smoothly across zoom changes
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    const scrollEl = scrollRef.current;
+    const trackEl = trackRef.current;
+    if (anchor && scrollEl && trackEl && duration > 0) {
+      pendingAnchorRef.current = null;
+      const trackWidth = trackEl.offsetWidth;
+      const trackOffsetLeft = trackEl.offsetLeft;
+      const desiredScrollLeft =
+        trackOffsetLeft +
+        (anchor.anchorTime / duration) * trackWidth -
+        anchor.pointerOffsetPx;
+      scrollEl.scrollLeft = Math.max(0, desiredScrollLeft);
+    }
+    scheduleZoomedStripUpdate();
+  }, [zoom, duration, scheduleZoomedStripUpdate]);
+
+  // Refresh zoomed filmstrip on container resize or clip change
+  useEffect(() => {
+    scheduleZoomedStripUpdate();
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+    const observer = new ResizeObserver(() => {
+      scheduleZoomedStripUpdate();
+    });
+    observer.observe(scrollEl);
+    return () => {
+      observer.disconnect();
+      if (stripTimerRef.current !== null) {
+        window.clearTimeout(stripTimerRef.current);
+        stripTimerRef.current = null;
+      }
+    };
+  }, [scheduleZoomedStripUpdate]);
+
+  // Premiere-style wheel zoom (Option/Alt + Scroll or Cmd/Ctrl + Scroll)
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
+
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      if (disabled || duration <= 0) return;
+      if (!(e.altKey || e.metaKey || e.ctrlKey)) return;
+      if (e.deltaY === 0) return;
+
+      e.preventDefault();
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const pointerOffsetPx = e.clientX - scrollRect.left;
+      const anchorTime = timeFromClientX(e.clientX);
+
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      const rawNext = zoomRef.current * factor;
+      const clamped = Math.max(1, Math.min(20, Number(rawNext.toFixed(2))));
+      const nextZoom = clamped < 1.03 ? 1 : clamped;
+
+      if (nextZoom !== zoomRef.current) {
+        pendingAnchorRef.current = { anchorTime, pointerOffsetPx };
+        onZoomChangeRef.current(nextZoom);
+      }
+    };
+
+    scrollEl.addEventListener("wheel", handleWheel, { passive: false });
+    return () => {
+      scrollEl.removeEventListener("wheel", handleWheel);
+    };
+  }, [disabled, duration, timeFromClientX]);
 
   const applyDragAt = (clientX: number) => {
     const target = dragRef.current;
@@ -246,7 +382,10 @@ export function TrimTimeline({
         </div>
 
         <div className="flex items-center gap-2.5">
-          <div className="flex items-center gap-1.5">
+          <div
+            className="flex items-center gap-1.5"
+            title="Timeline zoom (+ / -, or Alt/Option + Scroll)"
+          >
             <ZoomIn className="w-3.5 h-3.5 text-[#6C6C76]" />
             <input
               type="range"
@@ -255,11 +394,11 @@ export function TrimTimeline({
               step={0.5}
               disabled={disabled}
               value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
+              onChange={(e) => onZoomChange(Number(e.target.value))}
               className="w-24 h-1.5 cursor-pointer disabled:opacity-40"
               aria-label="Timeline zoom"
             />
-            <span className="w-8 text-right font-mono tabular-nums text-[11px] text-[#9C9CA6]">
+            <span className="w-9 text-right font-mono tabular-nums text-[11px] text-[#9C9CA6]">
               {zoom % 1 === 0 ? `${zoom}×` : `${zoom.toFixed(1)}×`}
             </span>
           </div>
@@ -278,7 +417,11 @@ export function TrimTimeline({
       </div>
 
       {/* Scrollable zoomed timeline track */}
-      <div className="overflow-x-auto px-3 py-2.5 bg-[#18181A]">
+      <div
+        ref={scrollRef}
+        onScroll={scheduleZoomedStripUpdate}
+        className="overflow-x-auto px-3 py-2.5 bg-[#18181A]"
+      >
         <div
           ref={trackRef}
           className={`relative select-none ${disabled ? "opacity-40" : "cursor-pointer"}`}
@@ -290,18 +433,28 @@ export function TrimTimeline({
         >
           {/* Ruler ticks */}
           <div className="relative h-4 mb-1 border-b border-[#34343B]/70">
-            {ticks.map((tick) => (
-              <div
-                key={tick.time}
-                className="absolute top-0 bottom-0 flex flex-col justify-end pointer-events-none"
-                style={{ left: `${tick.leftPct}%` }}
-              >
-                <span className="text-[9.5px] font-mono tabular-nums text-[#6C6C76] -translate-x-1/2 whitespace-nowrap mb-0.5">
-                  {tick.label}
-                </span>
-                <div className="w-px h-1.5 bg-[#34343B]" />
-              </div>
-            ))}
+            {ticks.map((tick, idx) => {
+              const labelAlign =
+                idx === 0
+                  ? "translate-x-0"
+                  : idx === ticks.length - 1
+                    ? "-translate-x-full"
+                    : "-translate-x-1/2";
+              return (
+                <div
+                  key={tick.time}
+                  className="absolute top-0 bottom-0 flex flex-col justify-end pointer-events-none"
+                  style={{ left: `${tick.leftPct}%` }}
+                >
+                  <span
+                    className={`text-[9.5px] font-mono tabular-nums text-[#6C6C76] whitespace-nowrap mb-0.5 ${labelAlign}`}
+                  >
+                    {tick.label}
+                  </span>
+                  <div className="w-px h-1.5 bg-[#34343B]" />
+                </div>
+              );
+            })}
           </div>
 
           {/* Filmstrip lane */}
@@ -318,6 +471,21 @@ export function TrimTimeline({
               />
             ) : (
               <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,#242429_0px,#242429_1px,transparent_1px,transparent_32px)]" />
+            )}
+
+            {/* Dynamic zoomed viewport filmstrip overlay */}
+            {zoomedStrip && duration > 0 && (
+              <div
+                className="absolute top-0 bottom-0 opacity-95 pointer-events-none"
+                style={{
+                  left: `${(zoomedStrip.start / duration) * 100}%`,
+                  width: `${((zoomedStrip.end - zoomedStrip.start) / duration) * 100}%`,
+                  backgroundImage: `url("${zoomedStrip.url}")`,
+                  backgroundRepeat: "no-repeat",
+                  backgroundSize: "100% 100%",
+                  backgroundPosition: "center",
+                }}
+              />
             )}
 
             {/* Dimmed pre-In region */}
