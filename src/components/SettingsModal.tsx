@@ -1,12 +1,27 @@
 import { useEffect, useState } from "react";
-import { Check, Cpu, FolderOpen, Loader2, RotateCcw, X } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  Cpu,
+  FolderOpen,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
 import type {
   AppSettings,
   FfmpegStatus,
   HardwareCapabilities,
 } from "../types/ipc";
-import { friendlyEncoderLabel, isHardwareEncoder } from "../lib/format";
-import { pickBinaryFile } from "../lib/ipc";
+import {
+  formatBytes,
+  friendlyEncoderLabel,
+  isHardwareEncoder,
+} from "../lib/format";
+import { normalizeCutdownError, pickBinaryFile } from "../lib/ipc";
 
 interface SettingsModalProps {
   open: boolean;
@@ -16,6 +31,8 @@ interface SettingsModalProps {
   capabilitiesProbing: boolean;
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<void>;
+  onReprobeCapabilities: () => Promise<void>;
+  onClearPreviewCache: () => Promise<number | void>;
 }
 
 export function SettingsModal({
@@ -26,6 +43,8 @@ export function SettingsModal({
   capabilitiesProbing,
   onClose,
   onSave,
+  onReprobeCapabilities,
+  onClearPreviewCache,
 }: SettingsModalProps) {
   const [ffmpegPath, setFfmpegPath] = useState(settings.customFfmpegPath ?? "");
   const [ffprobePath, setFfprobePath] = useState(
@@ -35,12 +54,18 @@ export function SettingsModal({
     settings.rememberLastOutputFolder
   );
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [reprobing, setReprobing] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheMessage, setCacheMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setFfmpegPath(settings.customFfmpegPath ?? "");
       setFfprobePath(settings.customFfprobePath ?? "");
       setRememberFolder(settings.rememberLastOutputFolder);
+      setSaveError(null);
+      setCacheMessage(null);
     }
   }, [open, settings]);
 
@@ -56,6 +81,7 @@ export function SettingsModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setSaveError(null);
     try {
       await onSave({
         customFfmpegPath: ffmpegPath.trim() || null,
@@ -64,8 +90,40 @@ export function SettingsModal({
         lastOutputFolder: rememberFolder ? settings.lastOutputFolder : null,
       });
       onClose();
+    } catch (err) {
+      setSaveError(normalizeCutdownError(err).summary);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleReprobe = async () => {
+    setReprobing(true);
+    setSaveError(null);
+    try {
+      await onReprobeCapabilities();
+    } catch (err) {
+      setSaveError(normalizeCutdownError(err).summary);
+    } finally {
+      setReprobing(false);
+    }
+  };
+
+  const handleClearCache = async () => {
+    setClearingCache(true);
+    setSaveError(null);
+    setCacheMessage(null);
+    try {
+      const freed = await onClearPreviewCache();
+      if (typeof freed === "number" && freed > 0) {
+        setCacheMessage(`Cleared ${formatBytes(freed)} from preview cache.`);
+      } else {
+        setCacheMessage("Preview cache cleared.");
+      }
+    } catch (err) {
+      setSaveError(normalizeCutdownError(err).summary);
+    } finally {
+      setClearingCache(false);
     }
   };
 
@@ -97,6 +155,14 @@ export function SettingsModal({
           onSubmit={handleSubmit}
           className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5"
         >
+          {/* Inline error banner */}
+          {saveError && (
+            <div className="p-2.5 rounded bg-[#E5484D]/12 border border-[#E5484D]/40 flex items-start gap-2 text-[12px] text-[#ECECEF]">
+              <AlertCircle className="w-4 h-4 text-[#E5484D] shrink-0 mt-0.5" />
+              <span className="leading-snug">{saveError}</span>
+            </div>
+          )}
+
           {/* Output Preferences */}
           <div className="space-y-2">
             <h3 className="text-[12px] font-medium text-[#ECECEF]">Output</h3>
@@ -192,16 +258,31 @@ export function SettingsModal({
 
           {/* Hardware Capabilities Matrix */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-[12px] font-medium text-[#ECECEF] flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-[#9C9CA6]" />
                 <span>Verified hardware &amp; encoder capabilities</span>
               </h3>
-              {capabilities && (
-                <span className="text-[11px] font-mono text-[#6C6C76]">
-                  HDR tone-map: {capabilities.toneMap}
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {capabilities && (
+                  <span className="text-[11px] font-mono text-[#6C6C76]">
+                    HDR tone-map: {capabilities.toneMap}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={capabilitiesProbing || reprobing}
+                  onClick={() => void handleReprobe()}
+                  className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${
+                      capabilitiesProbing || reprobing ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>Re-probe hardware</span>
+                </button>
+              </div>
             </div>
 
             {capabilitiesProbing ? (
@@ -272,6 +353,34 @@ export function SettingsModal({
             ) : (
               <div className="p-3 rounded bg-[#18181A] border border-[#34343B] text-[11.5px] text-[#6C6C76]">
                 No verified encoders reported yet.
+              </div>
+            )}
+          </div>
+
+          {/* Preview Cache Maintenance */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[12px] font-medium text-[#ECECEF] flex items-center gap-1.5">
+                <HardDrive className="w-3.5 h-3.5 text-[#9C9CA6]" />
+                <span>Preview cache</span>
+              </h3>
+              <button
+                type="button"
+                disabled={clearingCache}
+                onClick={() => void handleClearCache()}
+                className="h-6.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3 h-3 text-[#9C9CA6]" />
+                <span>{clearingCache ? "Clearing…" : "Clear preview cache"}</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-[#6C6C76]">
+              Remove temporary proxy videos and filmstrips cached on disk.
+            </p>
+            {cacheMessage && (
+              <div className="text-[11.5px] text-[#2CC56E] flex items-center gap-1.5">
+                <Check className="w-3.5 h-3.5 shrink-0" />
+                <span>{cacheMessage}</span>
               </div>
             )}
           </div>

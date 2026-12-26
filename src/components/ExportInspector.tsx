@@ -44,14 +44,17 @@ import {
   formatFps,
   friendlyEncoderLabel,
   isHardwareEncoder,
+  resolveSelectedAudioIndices,
   snapEvenFloor,
   suggestionLabel,
 } from "../lib/format";
+import { NumberField } from "./NumberField";
 
 interface ExportInspectorProps {
   media: MediaInfo | null;
   settings: ExportSettings;
   estimate: ExportEstimate | null;
+  estimateError: string | null;
   estimating: boolean;
   capabilitiesProbing: boolean;
   ffmpegAvailable: boolean;
@@ -117,6 +120,7 @@ export function ExportInspector({
   media,
   settings,
   estimate,
+  estimateError,
   estimating,
   capabilitiesProbing,
   ffmpegAvailable,
@@ -219,7 +223,10 @@ export function ExportInspector({
 
   const audioMuted = settings.audio === "mute";
   const audioTracksConfig = settings.audio === "mute" ? null : settings.audio.tracks;
-  const selectedTrackIndices = audioTracksConfig?.audioIndices ?? [];
+  const selectedTrackIndices = useMemo(
+    () => resolveSelectedAudioIndices(settings.audio, media),
+    [settings.audio, media]
+  );
 
   const toggleTrackSelection = (audioIndex: number) => {
     if (!audioTracksConfig) {
@@ -228,6 +235,7 @@ export function ExportInspector({
         audio: {
           tracks: {
             audioIndices: [audioIndex],
+            trackMode: "explicit",
             mixDown: true,
             sampleRate: "matchSource",
             channels: "matchSource",
@@ -237,16 +245,17 @@ export function ExportInspector({
       });
       return;
     }
-    const exists = audioTracksConfig.audioIndices.includes(audioIndex);
+    const exists = selectedTrackIndices.includes(audioIndex);
     const nextIndices = exists
-      ? audioTracksConfig.audioIndices.filter((i) => i !== audioIndex)
-      : [...audioTracksConfig.audioIndices, audioIndex].sort((a, b) => a - b);
+      ? selectedTrackIndices.filter((i) => i !== audioIndex)
+      : [...selectedTrackIndices, audioIndex].sort((a, b) => a - b);
 
     onSettingsChange({
       ...settings,
       audio: {
         tracks: {
           ...audioTracksConfig,
+          trackMode: "explicit",
           audioIndices: nextIndices,
         },
       },
@@ -255,15 +264,12 @@ export function ExportInspector({
 
   const toggleMute = () => {
     if (audioMuted) {
-      const defaultIdx =
-        media && media.audioTracks.length > 0
-          ? [media.audioTracks[0].audioIndex]
-          : [0];
       onSettingsChange({
         ...settings,
         audio: {
           tracks: {
-            audioIndices: defaultIdx,
+            audioIndices: [],
+            trackMode: "first",
             mixDown: true,
             sampleRate: "matchSource",
             channels: "matchSource",
@@ -275,6 +281,10 @@ export function ExportInspector({
       onSettingsChange({ ...settings, audio: "mute" });
     }
   };
+
+  const channelsLockedStereo = Boolean(
+    audioTracksConfig?.mixDown && selectedTrackIndices.length > 1
+  );
 
   const isRedBlocked =
     settings.codec !== "proRes" &&
@@ -555,14 +565,12 @@ export function ExportInspector({
                   })}
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <input
-                    type="number"
+                  <NumberField
                     min={16}
-                    step={2}
                     value={settings.resolution.custom.width}
-                    onChange={(e) => {
+                    onCommit={(raw) => {
                       if (settings.resolution === "matchSource") return;
-                      const val = Math.max(2, snapEvenFloor(Number(e.target.value) || 2));
+                      const val = Math.max(16, snapEvenFloor(raw));
                       onSettingsChange({
                         ...settings,
                         resolution: {
@@ -574,14 +582,12 @@ export function ExportInspector({
                     aria-label="Output width"
                   />
                   <span className="text-[#6C6C76] text-[11px]">×</span>
-                  <input
-                    type="number"
+                  <NumberField
                     min={16}
-                    step={2}
                     value={settings.resolution.custom.height}
-                    onChange={(e) => {
+                    onCommit={(raw) => {
                       if (settings.resolution === "matchSource") return;
-                      const val = Math.max(2, snapEvenFloor(Number(e.target.value) || 2));
+                      const val = Math.max(16, snapEvenFloor(raw));
                       onSettingsChange({
                         ...settings,
                         resolution: {
@@ -897,20 +903,18 @@ export function ExportInspector({
                     </div>
 
                     <div className="relative w-[78px] shrink-0">
-                      <input
-                        type="number"
-                        min={1}
-                        step={1}
+                      <NumberField
+                        min={0.1}
+                        allowDecimal
                         value={settings.rateControl.fitToSize.targetMb}
-                        onChange={(e) => {
+                        onCommit={(val) => {
                           if (!("fitToSize" in settings.rateControl)) return;
-                          const val = Math.max(1, Number(e.target.value) || 1);
                           onSettingsChange({
                             ...settings,
                             rateControl: {
                               fitToSize: {
                                 ...settings.rateControl.fitToSize,
-                                targetMb: val,
+                                targetMb: Math.max(0.1, val),
                               },
                             },
                           });
@@ -970,20 +974,19 @@ export function ExportInspector({
                     Target video bitrate
                   </span>
                   <div className="relative w-28">
-                    <input
-                      type="number"
+                    <NumberField
                       min={0.2}
                       max={200}
-                      step={0.5}
-                      value={Number(
-                        (settings.rateControl.targetBitrate.videoKbps / 1000).toFixed(2)
-                      )}
-                      onChange={(e) => {
-                        const mbps = Math.max(0.1, Number(e.target.value) || 0.5);
+                      allowDecimal
+                      value={settings.rateControl.targetBitrate.videoKbps / 1000}
+                      formatValue={(v) => String(Number(v.toFixed(2)))}
+                      onCommit={(mbps) => {
                         onSettingsChange({
                           ...settings,
                           rateControl: {
-                            targetBitrate: { videoKbps: Math.round(mbps * 1000) },
+                            targetBitrate: {
+                              videoKbps: Math.max(100, Math.round(mbps * 1000)),
+                            },
                           },
                         });
                       }}
@@ -1229,13 +1232,29 @@ export function ExportInspector({
                       </div>
 
                       {/* Channels */}
-                      <div className="space-y-1">
+                      <div
+                        className="space-y-1"
+                        title={
+                          channelsLockedStereo
+                            ? "Mixed tracks output stereo"
+                            : undefined
+                        }
+                      >
                         <div className="flex items-center justify-between">
                           <span className="text-[11px] text-[#9C9CA6]">
                             Channels
                           </span>
                           <MatchSourceCheckbox
-                            checked={audioTracksConfig.channels === "matchSource"}
+                            checked={
+                              !channelsLockedStereo &&
+                              audioTracksConfig.channels === "matchSource"
+                            }
+                            disabled={channelsLockedStereo}
+                            title={
+                              channelsLockedStereo
+                                ? "Mixed tracks output stereo"
+                                : undefined
+                            }
                             onChange={(checked) =>
                               onSettingsChange({
                                 ...settings,
@@ -1251,41 +1270,48 @@ export function ExportInspector({
                             }
                           />
                         </div>
-                        {audioTracksConfig.channels !== "matchSource" && (
-                          <div className="grid grid-cols-2 gap-1">
-                            {[
-                              { ch: 2, label: "Stereo" },
-                              { ch: 1, label: "Mono" },
-                            ].map((opt) => {
-                              const active =
-                                audioTracksConfig.channels !== "matchSource" &&
-                                audioTracksConfig.channels.custom === opt.ch;
-                              return (
-                                <button
-                                  key={opt.ch}
-                                  type="button"
-                                  onClick={() =>
-                                    onSettingsChange({
-                                      ...settings,
-                                      audio: {
-                                        tracks: {
-                                          ...audioTracksConfig,
-                                          channels: { custom: opt.ch },
-                                        },
-                                      },
-                                    })
-                                  }
-                                  className={`h-6 rounded text-[11px] cursor-pointer ${
-                                    active
-                                      ? "bg-[#2D8CFF] text-white"
-                                      : "bg-[#2A2A2F] text-[#9C9CA6] border border-[#34343B]"
-                                  }`}
-                                >
-                                  {opt.label}
-                                </button>
-                              );
-                            })}
+                        {channelsLockedStereo ? (
+                          <div className="px-2 py-1 rounded bg-[#18181A] border border-[#34343B]/60 text-[11px] text-[#6C6C76]">
+                            Stereo (mixed tracks output stereo)
                           </div>
+                        ) : (
+                          audioTracksConfig.channels !== "matchSource" && (
+                            <div className="grid grid-cols-2 gap-1">
+                              {[
+                                { ch: 2, label: "Stereo" },
+                                { ch: 1, label: "Mono" },
+                              ].map((opt) => {
+                                const active =
+                                  audioTracksConfig.channels !== "matchSource" &&
+                                  audioTracksConfig.channels.custom === opt.ch;
+                                return (
+                                  <button
+                                    key={opt.ch}
+                                    type="button"
+                                    disabled={channelsLockedStereo}
+                                    onClick={() =>
+                                      onSettingsChange({
+                                        ...settings,
+                                        audio: {
+                                          tracks: {
+                                            ...audioTracksConfig,
+                                            channels: { custom: opt.ch },
+                                          },
+                                        },
+                                      })
+                                    }
+                                    className={`h-6 rounded text-[11px] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                      active
+                                        ? "bg-[#2D8CFF] text-white"
+                                        : "bg-[#2A2A2F] text-[#9C9CA6] border border-[#34343B]"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )
                         )}
                       </div>
                     </div>
@@ -1329,6 +1355,14 @@ export function ExportInspector({
             )}
           </div>
         </div>
+
+        {/* Live Estimate Error Banner */}
+        {estimateError && (
+          <div className="p-2 rounded bg-[#E5484D]/10 border border-[#E5484D]/40 flex items-start gap-2 text-[11px] text-[#ECECEF]">
+            <AlertCircle className="w-3.5 h-3.5 text-[#E5484D] shrink-0 mt-0.5" />
+            <span className="leading-snug">{estimateError}</span>
+          </div>
+        )}
 
         {/* Output Filename & Folder */}
         <div className="space-y-1.5">
@@ -1506,18 +1540,28 @@ export function ExportInspector({
 
 function MatchSourceCheckbox({
   checked,
+  disabled = false,
+  title,
   onChange,
 }: {
   checked: boolean;
+  disabled?: boolean;
+  title?: string;
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+    <label
+      title={title}
+      className={`inline-flex items-center gap-1.5 select-none ${
+        disabled ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
+      }`}
+    >
       <input
         type="checkbox"
         checked={checked}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.checked)}
-        className="w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
+        className="w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer disabled:cursor-not-allowed"
       />
       <span
         className={`text-[11px] ${checked ? "text-[#7AB8FF]" : "text-[#6C6C76]"}`}

@@ -110,8 +110,6 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
       settings: {
         ...createDefaultSettings(),
         resolution: { custom: { width: 1920, height: 1080 } },
-        fps: { custom: { num: 60, den: 1 } },
-        rateControl: { quality: "high" },
       },
     },
     {
@@ -166,11 +164,17 @@ export async function probeClip(path: string): Promise<MediaInfo> {
   return invoke<MediaInfo>("probe_clip", { path });
 }
 
-export async function preparePreview(path: string): Promise<PreviewSession> {
+export async function preparePreview(
+  path: string,
+  forceProxy?: boolean
+): Promise<PreviewSession> {
   if (!isTauriEnvironment()) {
     throw normalizeCutdownError("Preview generation requires the Cutdown desktop app.");
   }
-  return invoke<PreviewSession>("prepare_preview", { path });
+  return invoke<PreviewSession>("prepare_preview", {
+    path,
+    forceProxy: Boolean(forceProxy),
+  });
 }
 
 export async function estimateExport(
@@ -233,6 +237,20 @@ export async function updateAppSettings(
   return invoke<AppBootstrap | AppSettings | void>("update_app_settings", {
     settings,
   });
+}
+
+export async function reprobeCapabilities(): Promise<
+  AppBootstrap | HardwareCapabilities | void
+> {
+  if (!isTauriEnvironment()) return;
+  return invoke<AppBootstrap | HardwareCapabilities | void>(
+    "reprobe_capabilities"
+  );
+}
+
+export async function clearPreviewCache(): Promise<number | void> {
+  if (!isTauriEnvironment()) return;
+  return invoke<number | void>("clear_preview_cache");
 }
 
 export async function revealInFolder(path: string): Promise<void> {

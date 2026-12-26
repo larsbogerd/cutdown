@@ -4,6 +4,7 @@ import {
   formatDurationCompactClock,
   formatTimecode,
   parseTimecode,
+  snapToFrameStart,
 } from "../lib/format";
 
 interface TrimTimelineProps {
@@ -15,7 +16,7 @@ interface TrimTimelineProps {
   filmstripUrl: string | null;
   disabled: boolean;
   onSeek: (time: number) => void;
-  onTrimChange: (nextIn: number, nextOut: number) => void;
+  onTrimChange: (nextIn: number, nextOut: number | null) => void;
   onResetTrim: () => void;
 }
 
@@ -55,6 +56,7 @@ export function TrimTimeline({
   }, [trimOut, editingField]);
 
   const safeDuration = Math.max(duration, 0.001);
+  const fps = frameDuration > 0 ? 1 / frameDuration : 60;
   const minGap = Math.max(frameDuration, 0.04);
 
   const pct = (sec: number) =>
@@ -79,15 +81,27 @@ export function TrimTimeline({
     }
 
     if (target === "in") {
-      const clampedIn = Math.max(0, Math.min(trimOut - minGap, t));
-      onTrimChange(clampedIn, trimOut);
+      const snapped = snapToFrameStart(t, fps);
+      const maxIn = snapToFrameStart(Math.max(0, trimOut - minGap), fps);
+      const clampedIn = Math.max(0, Math.min(maxIn, snapped));
+      onTrimChange(clampedIn, trimOut >= duration - 1e-4 ? null : trimOut);
       onSeek(clampedIn);
       return;
     }
 
     if (target === "out") {
-      const clampedOut = Math.min(duration, Math.max(trimIn + minGap, t));
-      onTrimChange(trimIn, clampedOut);
+      if (t >= duration - frameDuration * 0.5) {
+        onTrimChange(trimIn, null);
+        onSeek(duration);
+        return;
+      }
+      const snapped = snapToFrameStart(t, fps);
+      const minOut = Math.min(
+        duration,
+        Math.ceil((trimIn + minGap) * fps - 1e-4) / fps
+      );
+      const clampedOut = Math.min(duration, Math.max(minOut, snapped));
+      onTrimChange(trimIn, clampedOut >= duration - 1e-4 ? null : clampedOut);
       onSeek(clampedOut);
     }
   };
@@ -127,7 +141,7 @@ export function TrimTimeline({
       return;
     }
     const clamped = Math.max(0, Math.min(trimOut - minGap, parsed));
-    onTrimChange(clamped, trimOut);
+    onTrimChange(clamped, trimOut >= duration - 1e-4 ? null : trimOut);
     onSeek(clamped);
     setInDraft(formatTimecode(clamped));
   };
@@ -140,7 +154,7 @@ export function TrimTimeline({
       return;
     }
     const clamped = Math.min(duration, Math.max(trimIn + minGap, parsed));
-    onTrimChange(trimIn, clamped);
+    onTrimChange(trimIn, clamped >= duration - 1e-4 ? null : clamped);
     onSeek(clamped);
     setOutDraft(formatTimecode(clamped));
   };

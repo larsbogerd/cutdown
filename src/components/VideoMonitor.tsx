@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   ChevronLeft,
   ChevronRight,
   Crop,
@@ -8,6 +9,7 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   Repeat,
   RotateCcw,
   SkipBack,
@@ -24,9 +26,12 @@ import type {
 import {
   applyCropAspect,
   formatTimecode,
+  getClipDuration,
+  getCropBounds,
   snapEvenFloor,
 } from "../lib/format";
 import { CropOverlay } from "./CropOverlay";
+import { NumberField } from "./NumberField";
 
 interface VideoMonitorProps {
   media: MediaInfo | null;
@@ -57,6 +62,8 @@ interface VideoMonitorProps {
   onCropChange: (crop: CropRect | null) => void;
   onCropAspectChange: (preset: CropAspectPreset) => void;
   onClearSoloAudio: () => void;
+  onRequestProxyFallback: () => void;
+  onRetryPreview: () => void;
 }
 
 const ASPECT_OPTIONS: Array<{ id: CropAspectPreset; label: string }> = [
@@ -98,17 +105,38 @@ export function VideoMonitor({
   onCropChange,
   onCropAspectChange,
   onClearSoloAudio,
+  onRequestProxyFallback,
+  onRetryPreview,
 }: VideoMonitorProps) {
   const wellRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const seekingRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
+  const seekWatchdogRef = useRef<number | null>(null);
+  const seekRetryCountRef = useRef(0);
+  const lastSeekTargetRef = useRef<number>(0);
+  const fallbackRequestedForSessionRef = useRef<string | null>(null);
   const resumeAfterSoloSwapRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
   const [wellSize, setWellSize] = useState({ width: 0, height: 0 });
   const [videoReadyToPaint, setVideoReadyToPaint] = useState(false);
   const [videoDecodeFailed, setVideoDecodeFailed] = useState(false);
+  const [seekStalled, setSeekStalled] = useState(false);
   const [debouncedCropSnapTime, setDebouncedCropSnapTime] = useState<number | null>(null);
+
+  const clearSeekWatchdog = () => {
+    if (seekWatchdogRef.current !== null) {
+      window.clearTimeout(seekWatchdogRef.current);
+      seekWatchdogRef.current = null;
+    }
+  };
+
+  // Clear watchdog on unmount
+  useEffect(() => clearSeekWatchdog, []);
+
+  // Reset proxy fallback tracking when switching clips
+  useEffect(() => {
+    fallbackRequestedForSessionRef.current = null;
+  }, [media?.path]);
 
   // Measure the recessed monitor well for exact letterboxed CropOverlay alignment
   useEffect(() => {
@@ -124,12 +152,15 @@ export function VideoMonitor({
     return () => observer.disconnect();
   }, []);
 
-  // Reset paint/decode flags when preview source URL changes
+  // Reset paint/decode/seek flags when preview source URL changes
   useEffect(() => {
+    clearSeekWatchdog();
     setVideoReadyToPaint(false);
     setVideoDecodeFailed(false);
+    setSeekStalled(false);
     seekingRef.current = false;
     pendingSeekRef.current = null;
+    seekRetryCountRef.current = 0;
   }, [preview?.videoUrl, preview?.ready]);
 
   const fps = useMemo(() => {
@@ -139,13 +170,12 @@ export function VideoMonitor({
     return r > 0 && Number.isFinite(r) ? r : 60;
   }, [media]);
 
-  // Phase 0 finding: WKWebView lags separate <audio> by 295-512ms.
-  // For Direct & Remux sessions, use the server's zero-drift moov-patched video URL (?a=N).
+  const duration = getClipDuration(media, preview);
+
+  // Unified zero-drift moov-patched solo URL (?a=N) for ALL ready preview strategies
+  // (Direct, Remux, and Proxy).
   const useMoovPatchedSolo =
-    soloAudioTrackIndex !== null &&
-    preview !== null &&
-    preview.ready &&
-    preview.strategy !== "proxy";
+    soloAudioTrackIndex !== null && preview !== null && preview.ready;
 
   const activeVideoUrl = useMemo(() => {
     if (!preview?.videoUrl) return "";
@@ -174,27 +204,22 @@ export function VideoMonitor({
     }
   }, [activeVideoUrl, currentTime, playing, shuttleRate]);
 
-  // Solo audio element URL (fallback ONLY when playing a proxy where moov has 1 audio track)
-  const soloAudioUrl = useMemo(() => {
-    if (soloAudioTrackIndex === null || !preview || useMoovPatchedSolo) return null;
-    return (
-      preview.audioTracks.find((t) => t.audioIndex === soloAudioTrackIndex)
-        ?.url ?? null
-    );
-  }, [soloAudioTrackIndex, preview, useMoovPatchedSolo]);
+  // SAR-corrected display dimensions for the monitor stage
+  const displayWidth = media?.video.displayWidth ?? preview?.sourceWidth ?? 1920;
+  const displayHeight = media?.video.displayHeight ?? preview?.sourceHeight ?? 1080;
 
-  const sourceWidth = media?.video.displayWidth ?? preview?.sourceWidth ?? 1920;
-  const sourceHeight = media?.video.displayHeight ?? preview?.sourceHeight ?? 1080;
+  // Post-rotation, pre-SAR pixel dimensions for crop coordinates & bounds
+  const { width: cropWidth, height: cropHeight } = getCropBounds(media, preview);
 
   // Exact fitted video rectangle inside the monitor well (with small 16px padding)
   const fittedRect = useMemo(() => {
     const pad = 16;
     const availW = Math.max(0, wellSize.width - pad * 2);
     const availH = Math.max(0, wellSize.height - pad * 2);
-    if (availW <= 0 || availH <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
+    if (availW <= 0 || availH <= 0 || displayWidth <= 0 || displayHeight <= 0) {
       return { width: 0, height: 0 };
     }
-    const aspect = sourceWidth / sourceHeight;
+    const aspect = displayWidth / displayHeight;
     let w = availW;
     let h = w / aspect;
     if (h > availH) {
@@ -202,7 +227,7 @@ export function VideoMonitor({
       w = h * aspect;
     }
     return { width: Math.floor(w), height: Math.floor(h) };
-  }, [wellSize.width, wellSize.height, sourceWidth, sourceHeight]);
+  }, [wellSize.width, wellSize.height, displayWidth, displayHeight]);
 
   const soloTrackLabel = useMemo(() => {
     if (soloAudioTrackIndex === null || !media) return null;
@@ -212,40 +237,74 @@ export function VideoMonitor({
     return track?.displayLabel ?? `Track ${soloAudioTrackIndex + 1}`;
   }, [soloAudioTrackIndex, media]);
 
+  const triggerProxyFallbackOnce = () => {
+    if (
+      preview &&
+      preview.strategy !== "proxy" &&
+      fallbackRequestedForSessionRef.current !== preview.sessionId
+    ) {
+      fallbackRequestedForSessionRef.current = preview.sessionId;
+      onRequestProxyFallback();
+    }
+  };
+
+  const issueVideoSeek = (
+    vid: HTMLVideoElement,
+    target: number,
+    isRetry = false
+  ) => {
+    clearSeekWatchdog();
+    seekingRef.current = true;
+    lastSeekTargetRef.current = target;
+    if (!isRetry) {
+      seekRetryCountRef.current = 0;
+    }
+    try {
+      vid.currentTime = target;
+    } catch {
+      seekingRef.current = false;
+      return;
+    }
+
+    seekWatchdogRef.current = window.setTimeout(() => {
+      seekWatchdogRef.current = null;
+      if (!seekingRef.current) return;
+      seekingRef.current = false;
+      const currentVid = videoRef.current;
+      if (seekRetryCountRef.current === 0 && currentVid) {
+        seekRetryCountRef.current = 1;
+        const pending = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        const baseTarget = pending ?? lastSeekTargetRef.current;
+        const maxTime = Math.max(0, duration - 0.001);
+        const nudged = Math.min(maxTime, baseTarget + 0.001);
+        issueVideoSeek(currentVid, nudged, true);
+      } else {
+        pendingSeekRef.current = null;
+        setSeekStalled(true);
+      }
+    }, 350);
+  };
+
   // Phase 0 finding: aim <video> seeks at frame midpoint (n + 0.5) / fps (40/40 exact vs 26/40 for n/fps)
   // and coalesce rapid scrubs with a latest-wins queue.
   const applyVideoSeek = (targetTime: number) => {
     const vid = videoRef.current;
     if (!vid || !preview?.ready || !Number.isFinite(targetTime)) return;
-    const maxTime = Math.max(0, (media?.durationSeconds ?? preview.durationSeconds) - 0.001);
-    const frameIndex = Math.max(0, Math.floor(targetTime * fps));
+    const maxTime = Math.max(0, duration - 0.001);
+    const frameIndex = Math.max(0, Math.floor(targetTime * fps + 1e-4));
     const midFrame = Math.min(maxTime, (frameIndex + 0.5) / fps);
     if (Math.abs(vid.currentTime - midFrame) <= 0.002) return;
     if (seekingRef.current) {
       pendingSeekRef.current = midFrame;
       return;
     }
-    seekingRef.current = true;
-    try {
-      vid.currentTime = midFrame;
-    } catch {
-      seekingRef.current = false;
-    }
+    issueVideoSeek(vid, midFrame, false);
   };
 
-  // Sync external seeks into <video> and fallback <audio>
+  // Sync external seeks into <video>
   useEffect(() => {
     applyVideoSeek(currentTime);
-    const aud = audioRef.current;
-    if (aud && soloAudioUrl && Number.isFinite(currentTime)) {
-      if (Math.abs(aud.currentTime - currentTime) > 0.03) {
-        try {
-          aud.currentTime = currentTime;
-        } catch {
-          // ignore
-        }
-      }
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seekVersion]);
 
@@ -264,15 +323,15 @@ export function VideoMonitor({
   // Sync play/pause & shuttle playbackRate
   useEffect(() => {
     const vid = videoRef.current;
-    const aud = audioRef.current;
 
-    // Reverse shuttle is handled by interval stepping in App; forward uses native playbackRate
+    // Reverse shuttle is handled by rAF stepping in App; forward uses native playbackRate
     const forwardRate = shuttleRate > 0 ? shuttleRate : 1;
 
     if (vid && preview?.ready) {
-      vid.muted = soloAudioUrl !== null;
+      vid.muted = false;
       vid.playbackRate = Math.max(0.25, Math.min(8, forwardRate));
       if (playing && shuttleRate >= 0) {
+        setSeekStalled(false);
         void vid.play().catch(() => {
           onPlayingChange(false);
         });
@@ -280,48 +339,60 @@ export function VideoMonitor({
         vid.pause();
       }
     }
+  }, [playing, shuttleRate, preview?.ready, onPlayingChange]);
 
-    if (aud && soloAudioUrl) {
-      aud.playbackRate = Math.max(0.25, Math.min(8, forwardRate));
-      if (playing && shuttleRate >= 0) {
-        if (vid && Math.abs(aud.currentTime - vid.currentTime) > 0.06) {
-          aud.currentTime = vid.currentTime;
-        }
-        void aud.play().catch(() => {});
-      } else {
-        aud.pause();
-      }
-    } else if (aud) {
-      aud.pause();
-    }
-  }, [playing, shuttleRate, preview?.ready, soloAudioUrl, onPlayingChange]);
-
-  // Keep solo <audio> locked on source switch
+  // Tight rAF loop during forward playback for smooth playhead updates & frame-tight trim-Out looping
   useEffect(() => {
-    const aud = audioRef.current;
-    if (!aud || !soloAudioUrl) return;
-    aud.currentTime = currentTime;
-    if (playing && shuttleRate >= 0) {
-      void aud.play().catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [soloAudioUrl]);
+    if (!playing || shuttleRate < 0 || !preview?.ready) return;
+    let rafId = 0;
+
+    const tick = () => {
+      const vid = videoRef.current;
+      if (vid && !vid.paused) {
+        const t = vid.currentTime;
+        if (trimOut > trimIn && t >= trimOut - 0.004) {
+          if (loopTrimRange) {
+            vid.currentTime = trimIn;
+            onTimeUpdate(trimIn);
+          } else {
+            vid.pause();
+            vid.currentTime = trimOut;
+            onPlayingChange(false);
+            onTimeUpdate(trimOut);
+            return;
+          }
+        } else {
+          onTimeUpdate(t);
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    playing,
+    shuttleRate,
+    preview?.ready,
+    trimIn,
+    trimOut,
+    loopTrimRange,
+    onTimeUpdate,
+    onPlayingChange,
+  ]);
 
   const handleVideoTimeUpdate = () => {
+    if (shuttleRate < 0) return;
     const vid = videoRef.current;
     if (!vid) return;
     const t = vid.currentTime;
     if (loopTrimRange && playing && trimOut > trimIn && t >= trimOut) {
       vid.currentTime = trimIn;
-      if (audioRef.current && soloAudioUrl) {
-        audioRef.current.currentTime = trimIn;
-      }
       onTimeUpdate(trimIn);
       return;
     }
     if (!loopTrimRange && playing && trimOut > trimIn && t >= trimOut) {
       vid.pause();
-      if (audioRef.current) audioRef.current.pause();
       onPlayingChange(false);
       onTimeUpdate(trimOut);
       return;
@@ -330,19 +401,20 @@ export function VideoMonitor({
   };
 
   // Phase 0 finding: FFmpeg snapshots need (n - 0.5) / fps (opposite of <video>),
-  // and snapshots are ONLY shown while proxy builds, if WebView decode fails,
+  // and snapshots are ONLY shown while proxy builds, if WebView decode/seek fails,
   // or debounced while paused in Crop Mode on a 720p proxy (never spamming during scrubs!).
   const showFrameImg =
     Boolean(preview?.frameBaseUrl) &&
     (!preview?.ready ||
       !videoReadyToPaint ||
       videoDecodeFailed ||
+      seekStalled ||
       debouncedCropSnapTime !== null);
 
   const frameSnapshotUrl = useMemo(() => {
     if (!showFrameImg || !preview?.frameBaseUrl) return null;
     const rawTime = debouncedCropSnapTime ?? currentTime;
-    const frameIndex = Math.max(0, Math.floor(rawTime * fps));
+    const frameIndex = Math.max(0, Math.floor(rawTime * fps + 1e-4));
     const ffmpegTime = Math.max(0, (frameIndex - 0.5) / fps);
     const sep = preview.frameBaseUrl.includes("?") ? "&" : "?";
     return `${preview.frameBaseUrl}${sep}t=${ffmpegTime.toFixed(3)}`;
@@ -351,35 +423,35 @@ export function VideoMonitor({
   const effectiveCrop: CropRect = crop ?? {
     x: 0,
     y: 0,
-    width: Math.max(2, snapEvenFloor(sourceWidth)),
-    height: Math.max(2, snapEvenFloor(sourceHeight)),
+    width: Math.max(2, snapEvenFloor(cropWidth)),
+    height: Math.max(2, snapEvenFloor(cropHeight)),
   };
 
-  const handleCropNumericChange = (
-    field: keyof CropRect,
-    raw: string
-  ) => {
-    const parsed = Number(raw);
+  const handleCropNumericChange = (field: keyof CropRect, parsed: number) => {
     if (!Number.isFinite(parsed)) return;
     const next: CropRect = { ...effectiveCrop, [field]: Math.max(0, parsed) };
-    const constrained = applyCropAspect(next, "free", sourceWidth, sourceHeight);
+    const constrained = applyCropAspect(next, "free", cropWidth, cropHeight);
     onCropAspectChange("free");
     onCropChange(constrained);
   };
 
   const handleAspectSelect = (preset: CropAspectPreset) => {
     onCropAspectChange(preset);
-    const base = crop ?? {
+    if (preset === "free") {
+      if (!crop) return;
+      const next = applyCropAspect(crop, "free", cropWidth, cropHeight);
+      onCropChange(next);
+      return;
+    }
+    const fullFrame: CropRect = {
       x: 0,
       y: 0,
-      width: Math.max(2, snapEvenFloor(sourceWidth)),
-      height: Math.max(2, snapEvenFloor(sourceHeight)),
+      width: cropWidth,
+      height: cropHeight,
     };
-    const next = applyCropAspect(base, preset, sourceWidth, sourceHeight);
+    const next = applyCropAspect(fullFrame, preset, cropWidth, cropHeight);
     onCropChange(next);
   };
-
-  const duration = media?.durationSeconds ?? preview?.durationSeconds ?? 0;
 
   return (
     <section className="flex-1 min-h-0 flex flex-col bg-[#18181A]">
@@ -427,12 +499,12 @@ export function VideoMonitor({
                 src={activeVideoUrl}
                 playsInline
                 preload="auto"
-                muted={soloAudioUrl !== null}
                 onLoadedData={() => {
                   const vid = videoRef.current;
                   if (!vid) return;
                   if (vid.videoWidth === 0 || vid.videoHeight === 0) {
                     setVideoDecodeFailed(true);
+                    triggerProxyFallbackOnce();
                     return;
                   }
                   setVideoDecodeFailed(false);
@@ -453,19 +525,18 @@ export function VideoMonitor({
                 }}
                 onError={() => {
                   setVideoDecodeFailed(true);
+                  triggerProxyFallbackOnce();
                 }}
                 onSeeked={() => {
+                  clearSeekWatchdog();
                   seekingRef.current = false;
+                  seekRetryCountRef.current = 0;
+                  setSeekStalled(false);
                   const pending = pendingSeekRef.current;
                   if (pending !== null && videoRef.current) {
                     pendingSeekRef.current = null;
                     if (Math.abs(videoRef.current.currentTime - pending) > 0.002) {
-                      seekingRef.current = true;
-                      try {
-                        videoRef.current.currentTime = pending;
-                      } catch {
-                        seekingRef.current = false;
-                      }
+                      issueVideoSeek(videoRef.current, pending, false);
                     }
                   }
                 }}
@@ -485,7 +556,7 @@ export function VideoMonitor({
               />
             )}
 
-            {/* Exact-frame snapshot layer when proxy is still generating or paused/stepping */}
+            {/* Exact-frame snapshot layer when proxy is still generating or decode/seek stalled */}
             {showFrameImg && frameSnapshotUrl && (
               <img
                 src={frameSnapshotUrl}
@@ -495,25 +566,38 @@ export function VideoMonitor({
               />
             )}
 
-            {/* Placeholder if neither frame nor video yet */}
-            {!preview && (
+            {/* Loading placeholder only when no preview and no error */}
+            {!preview && !previewError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-[#6C6C76]">
                 <Film className="w-6 h-6 animate-pulse" />
                 <span className="text-[12px]">Loading preview…</span>
               </div>
             )}
 
-            {/* Synced solo audio element */}
-            {soloAudioUrl && (
-              <audio ref={audioRef} src={soloAudioUrl} preload="auto" className="hidden" />
+            {/* Preview error state with Retry button when preview failed to start */}
+            {!preview && previewError && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+                <AlertCircle className="w-6 h-6 text-[#E5484D]" />
+                <p className="text-[12.5px] text-[#ECECEF] max-w-md leading-snug">
+                  {previewError}
+                </p>
+                <button
+                  type="button"
+                  onClick={onRetryPreview}
+                  className="h-7 px-3 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry preview</span>
+                </button>
+              </div>
             )}
 
             {/* Interactive or preview Crop Overlay */}
             {(cropMode || crop !== null) && (
               <CropOverlay
                 crop={effectiveCrop}
-                sourceWidth={sourceWidth}
-                sourceHeight={sourceHeight}
+                sourceWidth={cropWidth}
+                sourceHeight={cropHeight}
                 displayWidth={fittedRect.width}
                 displayHeight={fittedRect.height}
                 aspectPreset={cropAspect}
@@ -541,7 +625,7 @@ export function VideoMonitor({
           </div>
         )}
 
-        {media && previewError && (
+        {media && preview && previewError && (
           <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#E5484D]/15 border border-[#E5484D]/40 text-[11.5px] text-[#ECECEF] shadow-lg">
             Preview fallback active: {previewError}
           </div>
@@ -596,12 +680,12 @@ export function VideoMonitor({
                   <span className="text-[#6C6C76] font-mono text-[10.5px]">
                     {label}
                   </span>
-                  <input
-                    type="number"
-                    step={2}
+                  <NumberField
                     min={field === "width" || field === "height" ? 2 : 0}
+                    max={field === "x" || field === "width" ? cropWidth : cropHeight}
                     value={effectiveCrop[field]}
-                    onChange={(e) => handleCropNumericChange(field, e.target.value)}
+                    onCommit={(val) => handleCropNumericChange(field, val)}
+                    aria-label={`Crop ${label}`}
                     className="w-14 h-6 px-1.5 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[11px]"
                   />
                 </label>

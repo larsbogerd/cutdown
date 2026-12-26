@@ -2,14 +2,24 @@ import { describe, expect, it } from "vitest";
 import {
   applyCropAspect,
   applyViabilitySuggestion,
+  createBatchTemplate,
   createDefaultSettings,
+  folderFromPath,
   formatBitrate,
   formatBytes,
   formatFps,
   formatTimecode,
   friendlyEncoderLabel,
+  getClipDuration,
+  getCropBounds,
+  joinPath,
+  normalizeTemplateAudio,
   parseTimecode,
+  replaceFileExtension,
+  resolveSelectedAudioIndices,
+  snapToFrameStart,
 } from "./format";
+import { getAppBootstrap } from "./ipc";
 import type { MediaInfo } from "../types/ipc";
 
 const mockMedia: MediaInfo = {
@@ -25,6 +35,8 @@ const mockMedia: MediaInfo = {
     codedWidth: 1920,
     codedHeight: 1080,
     rotation: 0,
+    cropWidth: 1920,
+    cropHeight: 1080,
     displayWidth: 1920,
     displayHeight: 1080,
     rFrameRate: { num: 60, den: 1 },
@@ -190,5 +202,292 @@ describe("applyViabilitySuggestion", () => {
     expect(mbRes.rateControl).toEqual({
       fitToSize: { targetMb: 25, maxQuality: true },
     });
+  });
+});
+
+describe("C1: getClipDuration with OBS audio tails", () => {
+  it("caps duration at video stream duration when container audio outlasts video", () => {
+    const obsClip: MediaInfo = {
+      ...mockMedia,
+      durationSeconds: 60.085,
+      video: { ...mockMedia.video, durationSeconds: 60.0 },
+    };
+    expect(getClipDuration(obsClip)).toBe(60.0);
+  });
+
+  it("falls back to container duration when video duration is null", () => {
+    const noVidDur: MediaInfo = {
+      ...mockMedia,
+      durationSeconds: 42.5,
+      video: { ...mockMedia.video, durationSeconds: null },
+    };
+    expect(getClipDuration(noVidDur)).toBe(42.5);
+    expect(getClipDuration(null, { durationSeconds: 12.3 })).toBe(12.3);
+    expect(getClipDuration(null, null)).toBe(0);
+  });
+});
+
+describe("H1: snapToFrameStart", () => {
+  it("snaps mid-frame <video> timestamps back to exact frame start n / fps", () => {
+    expect(snapToFrameStart((10 + 0.5) / 60, 60)).toBeCloseTo(10 / 60, 9);
+    expect(snapToFrameStart(10 / 60 - 1e-7, 60)).toBeCloseTo(10 / 60, 9);
+    expect(snapToFrameStart(0, 60)).toBe(0);
+    expect(snapToFrameStart(-1, 60)).toBe(0);
+
+    const fps2997 = 30000 / 1001;
+    expect(snapToFrameStart((25 + 0.5) / fps2997, fps2997)).toBeCloseTo(
+      25 / fps2997,
+      9
+    );
+  });
+});
+
+describe("H3: audio trackMode defaults, selection & batch templates", () => {
+  const multiTrackMedia: MediaInfo = {
+    ...mockMedia,
+    audioTracks: [
+      {
+        streamIndex: 1,
+        audioIndex: 0,
+        codec: "aac",
+        channels: 2,
+        channelLayout: "stereo",
+        sampleRate: 48000,
+        bitrate: 192000,
+        language: null,
+        title: "Game",
+        displayLabel: "Track 1 — Game",
+      },
+      {
+        streamIndex: 2,
+        audioIndex: 1,
+        codec: "aac",
+        channels: 2,
+        channelLayout: "stereo",
+        sampleRate: 48000,
+        bitrate: 192000,
+        language: null,
+        title: "Mic",
+        displayLabel: "Track 2 — Mic",
+      },
+    ],
+  };
+
+  it("uses trackMode 'first' and empty audioIndices in default settings", () => {
+    const def = createDefaultSettings();
+    expect(def.audio).not.toBe("mute");
+    if (def.audio !== "mute") {
+      expect(def.audio.tracks.trackMode).toBe("first");
+      expect(def.audio.tracks.audioIndices).toEqual([]);
+    }
+  });
+
+  it("resolves visual selection for first, all, explicit, and mute", () => {
+    const def = createDefaultSettings();
+    expect(resolveSelectedAudioIndices(def.audio, multiTrackMedia)).toEqual([0]);
+    expect(resolveSelectedAudioIndices(def.audio, mockMedia)).toEqual([]);
+    expect(
+      resolveSelectedAudioIndices(
+        {
+          tracks: {
+            audioIndices: [],
+            trackMode: "all",
+            mixDown: true,
+            sampleRate: "matchSource",
+            channels: "matchSource",
+            bitrateKbps: null,
+          },
+        },
+        multiTrackMedia
+      )
+    ).toEqual([0, 1]);
+    expect(
+      resolveSelectedAudioIndices(
+        {
+          tracks: {
+            audioIndices: [1],
+            trackMode: "explicit",
+            mixDown: true,
+            sampleRate: "matchSource",
+            channels: "matchSource",
+            bitrateKbps: null,
+          },
+        },
+        multiTrackMedia
+      )
+    ).toEqual([1]);
+    expect(resolveSelectedAudioIndices("mute", multiTrackMedia)).toEqual([]);
+  });
+
+  it("normalizes batch/preset templates so queued clips never inherit clip-specific indices", () => {
+    const singleTrackPicked = {
+      ...createDefaultSettings(),
+      trimIn: 5,
+      trimOut: 15,
+      crop: { x: 0, y: 0, width: 100, height: 100 },
+      audio: {
+        tracks: {
+          audioIndices: [1],
+          trackMode: "explicit" as const,
+          mixDown: true,
+          sampleRate: "matchSource" as const,
+          channels: "matchSource" as const,
+          bitrateKbps: null,
+        },
+      },
+    };
+    const tpl1 = createBatchTemplate(singleTrackPicked, multiTrackMedia);
+    expect(tpl1.trimIn).toBe(0);
+    expect(tpl1.trimOut).toBeNull();
+    expect(tpl1.crop).toBeNull();
+    expect(tpl1.audio).toEqual({
+      tracks: {
+        audioIndices: [],
+        trackMode: "first",
+        mixDown: true,
+        sampleRate: "matchSource",
+        channels: "matchSource",
+        bitrateKbps: null,
+      },
+    });
+
+    // When all tracks on a multi-track clip are selected, promote template to trackMode "all"
+    const allTracksPicked = {
+      ...singleTrackPicked,
+      audio: {
+        tracks: {
+          ...singleTrackPicked.audio.tracks,
+          audioIndices: [0, 1],
+        },
+      },
+    };
+    const tplAll = createBatchTemplate(allTracksPicked, multiTrackMedia);
+    expect(tplAll.audio).toEqual({
+      tracks: {
+        audioIndices: [],
+        trackMode: "all",
+        mixDown: true,
+        sampleRate: "matchSource",
+        channels: "matchSource",
+        bitrateKbps: null,
+      },
+    });
+
+    // Silent open clip still produces trackMode "first" so queued clips keep audio
+    const tplSilent = normalizeTemplateAudio(
+      {
+        tracks: {
+          audioIndices: [],
+          trackMode: "explicit",
+          mixDown: true,
+          sampleRate: "matchSource",
+          channels: "matchSource",
+          bitrateKbps: null,
+        },
+      },
+      mockMedia
+    );
+    expect(tplSilent).toEqual({
+      tracks: {
+        audioIndices: [],
+        trackMode: "first",
+        mixDown: true,
+        sampleRate: "matchSource",
+        channels: "matchSource",
+        bitrateKbps: null,
+      },
+    });
+
+    // Muted stays muted
+    expect(normalizeTemplateAudio("mute", multiTrackMedia)).toBe("mute");
+  });
+});
+
+describe("M3 + M4: folderFromPath, joinPath, and replaceFileExtension", () => {
+  it("preserves Windows and POSIX drive/root trailing slashes", () => {
+    expect(folderFromPath("D:\\out.mp4")).toBe("D:\\");
+    expect(folderFromPath("D:/out.mp4")).toBe("D:/");
+    expect(folderFromPath("/x.mp4")).toBe("/");
+    expect(folderFromPath("D:\\clips\\out.mp4")).toBe("D:\\clips");
+    expect(folderFromPath("/Users/lars/out.mp4")).toBe("/Users/lars");
+    expect(folderFromPath("out.mp4")).toBe("");
+  });
+
+  it("joins paths without doubling slashes on roots or trailing separators", () => {
+    expect(joinPath("D:\\", "out.mp4")).toBe("D:\\out.mp4");
+    expect(joinPath("/", "x.mp4")).toBe("/x.mp4");
+    expect(joinPath("D:\\clips\\", "out.mp4")).toBe("D:\\clips\\out.mp4");
+    expect(joinPath("D:\\clips", "out.mp4")).toBe("D:\\clips\\out.mp4");
+    expect(joinPath("/Users/lars/", "out.mp4")).toBe("/Users/lars/out.mp4");
+    expect(joinPath("", "out.mp4")).toBe("out.mp4");
+  });
+
+  it("only replaces known video extensions and preserves dots in filenames", () => {
+    expect(replaceFileExtension("Match 1.2 highlights", "mp4")).toBe(
+      "Match 1.2 highlights.mp4"
+    );
+    expect(replaceFileExtension("Match 1.2 highlights.mkv", "mp4")).toBe(
+      "Match 1.2 highlights.mp4"
+    );
+    expect(replaceFileExtension("clip.MOV", "mkv")).toBe("clip.mkv");
+    expect(replaceFileExtension("v2.5.final", "mov")).toBe("v2.5.final.mov");
+    expect(replaceFileExtension("", "mp4")).toBe("output.mp4");
+  });
+});
+
+describe("M6 + L1: anamorphic crop bounds & non-shrinking aspect switching", () => {
+  it("uses cropWidth/cropHeight for anamorphic sources distinct from displayWidth", () => {
+    const anamorphic: MediaInfo = {
+      ...mockMedia,
+      video: {
+        ...mockMedia.video,
+        codedWidth: 1440,
+        codedHeight: 1080,
+        cropWidth: 1440,
+        cropHeight: 1080,
+        displayWidth: 1920,
+        displayHeight: 1080,
+      },
+    };
+    expect(getCropBounds(anamorphic)).toEqual({ width: 1440, height: 1080 });
+  });
+
+  it("computes aspect switches from full frame without cumulative shrinking", () => {
+    const full = { x: 0, y: 0, width: 1920, height: 1080 };
+    const r916 = applyCropAspect(full, "ratio9x16", 1920, 1080);
+    const r169 = applyCropAspect(full, "ratio16x9", 1920, 1080);
+    const r11 = applyCropAspect(full, "ratio1x1", 1920, 1080);
+    expect(r916).toEqual({ x: 656, y: 0, width: 608, height: 1080 });
+    expect(r169).toEqual({ x: 0, y: 0, width: 1920, height: 1080 });
+    expect(r11).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
+  });
+});
+
+describe("L5: fallback built-in presets match Rust defaults", () => {
+  it("exposes ProRes 422 and Web 1080p H.264 with matchSource fps", async () => {
+    const boot = await getAppBootstrap();
+    const prores = boot.builtInPresets.find(
+      (p) => p.name === "ProRes 422"
+    );
+    expect(prores).toBeDefined();
+    expect(prores?.settings.codec).toBe("proRes");
+    expect(prores?.settings.container).toBe("mov");
+
+    const web1080 = boot.builtInPresets.find(
+      (p) => p.name === "Web 1080p H.264"
+    );
+    expect(web1080).toBeDefined();
+    expect(web1080?.settings.fps).toBe("matchSource");
+    expect(web1080?.settings.resolution).toEqual({
+      custom: { width: 1920, height: 1080 },
+    });
+
+    for (const preset of boot.builtInPresets) {
+      expect(preset.settings.audio).not.toBe("mute");
+      if (preset.settings.audio !== "mute") {
+        expect(preset.settings.audio.tracks.trackMode).toBe("first");
+        expect(preset.settings.audio.tracks.audioIndices).toEqual([]);
+      }
+    }
   });
 });

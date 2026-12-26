@@ -1,9 +1,11 @@
 import type {
+  AudioSelection,
   ContainerFormat,
   CropAspectPreset,
   CropRect,
   ExportSettings,
   MediaInfo,
+  PreviewSession,
   Rational,
   ViabilitySuggestion,
   VideoCodec,
@@ -195,6 +197,133 @@ export function snapEvenRound(n: number): number {
 }
 
 /**
+ * Snap a timestamp in seconds to the exact start of its video frame (`n / fps`),
+ * preventing off-by-one-frame exports when `<video>` reports mid-frame times.
+ */
+export function snapToFrameStart(t: number, fps: number): number {
+  if (!Number.isFinite(t) || t <= 0) return 0;
+  if (!Number.isFinite(fps) || fps <= 0) return t;
+  return Math.floor(t * fps + 1e-4) / fps;
+}
+
+/**
+ * Effective clip duration bounded by the video stream duration so clips whose
+ * audio tail outlasts video (e.g. OBS recordings) never overshoot video end.
+ */
+export function getClipDuration(
+  media: MediaInfo | null,
+  preview?: Pick<PreviewSession, "durationSeconds"> | null
+): number {
+  if (media) {
+    const vidDur = media.video.durationSeconds;
+    return Math.min(media.durationSeconds, vidDur ?? media.durationSeconds);
+  }
+  return preview?.durationSeconds ?? 0;
+}
+
+/**
+ * Crop coordinate bounds in post-rotation, pre-SAR pixel space.
+ */
+export function getCropBounds(
+  media: MediaInfo | null,
+  preview?: Pick<
+    PreviewSession,
+    "cropWidth" | "cropHeight" | "sourceWidth" | "sourceHeight"
+  > | null
+): { width: number; height: number } {
+  const width =
+    media?.video.cropWidth ||
+    media?.video.displayWidth ||
+    preview?.cropWidth ||
+    preview?.sourceWidth ||
+    1920;
+  const height =
+    media?.video.cropHeight ||
+    media?.video.displayHeight ||
+    preview?.cropHeight ||
+    preview?.sourceHeight ||
+    1080;
+  return { width, height };
+}
+
+/**
+ * Resolve which audio track indices are visually selected for the currently open clip.
+ */
+export function resolveSelectedAudioIndices(
+  audio: AudioSelection,
+  media: MediaInfo | null
+): number[] {
+  if (audio === "mute") return [];
+  const { trackMode, audioIndices } = audio.tracks;
+  if (trackMode === "first") {
+    return media && media.audioTracks.length > 0
+      ? [media.audioTracks[0].audioIndex]
+      : [];
+  }
+  if (trackMode === "all") {
+    return media ? media.audioTracks.map((t) => t.audioIndex) : [];
+  }
+  return audioIndices;
+}
+
+/**
+ * Normalize audio selection for reusable templates (bulk queue & custom presets)
+ * so clip-specific track indices never break files with different track counts.
+ */
+export function normalizeTemplateAudio(
+  audio: AudioSelection,
+  media: MediaInfo | null
+): AudioSelection {
+  if (audio === "mute") return "mute";
+  if (audio.tracks.trackMode === "all") {
+    return {
+      tracks: {
+        ...audio.tracks,
+        trackMode: "all",
+        audioIndices: [],
+      },
+    };
+  }
+
+  if (media && media.audioTracks.length > 1) {
+    const selected = resolveSelectedAudioIndices(audio, media);
+    const allSelected = media.audioTracks.every((t) =>
+      selected.includes(t.audioIndex)
+    );
+    if (allSelected) {
+      return {
+        tracks: {
+          ...audio.tracks,
+          trackMode: "all",
+          audioIndices: [],
+        },
+      };
+    }
+  }
+
+  return {
+    tracks: {
+      ...audio.tracks,
+      trackMode: "first",
+      audioIndices: [],
+    },
+  };
+}
+
+export function createBatchTemplate(
+  settings: ExportSettings,
+  media: MediaInfo | null
+): ExportSettings {
+  return {
+    ...settings,
+    trimIn: 0,
+    trimOut: null,
+    crop: null,
+    audio: normalizeTemplateAudio(settings.audio, media),
+  };
+}
+
+/**
  * Constrain a crop rectangle to an aspect ratio preset, snap all coordinates
  * and dimensions to even pixels (`& ~1`), and keep strictly within `[0, sourceW] x [0, sourceH]`.
  */
@@ -308,9 +437,10 @@ export function applyViabilitySuggestion(
   }
 
   if ("trimUnderSeconds" in suggestion) {
-    const safeTrimIn = Math.max(0, Math.min(media.durationSeconds, settings.trimIn));
+    const clipDur = getClipDuration(media);
+    const safeTrimIn = Math.max(0, Math.min(clipDur, settings.trimIn));
     const maxAllowed = Math.max(0.5, suggestion.trimUnderSeconds);
-    const nextOut = Math.min(media.durationSeconds, safeTrimIn + maxAllowed);
+    const nextOut = Math.min(clipDur, safeTrimIn + maxAllowed);
     return {
       ...settings,
       trimIn: safeTrimIn,
@@ -406,16 +536,33 @@ export function fileNameFromPath(filePath: string): string {
 
 export function folderFromPath(filePath: string): string {
   const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
-  if (idx <= 0) return "";
+  if (idx < 0) return "";
+  if (idx === 0) return filePath[0];
+  if (idx === 2 && /^[A-Za-z]:$/.test(filePath.slice(0, 2))) {
+    return filePath.slice(0, 3);
+  }
   return filePath.slice(0, idx);
 }
 
 export function joinPath(folder: string, fileName: string): string {
   if (!folder) return fileName;
+  const cleanFile = fileName.replace(/^[/\\]+/, "");
+  if (!cleanFile) return folder;
+  if (folder === "/" || folder === "\\") {
+    return `${folder}${cleanFile}`;
+  }
+  if (/^[A-Za-z]:[/\\]+$/.test(folder)) {
+    return `${folder.slice(0, 2)}${folder[2]}${cleanFile}`;
+  }
   const sep = folder.includes("\\") && !folder.includes("/") ? "\\" : "/";
   const cleanFolder = folder.replace(/[/\\]+$/, "");
-  const cleanFile = fileName.replace(/^[/\\]+/, "");
   return `${cleanFolder}${sep}${cleanFile}`;
+}
+
+const KNOWN_VIDEO_EXT_RE = /\.(mp4|mkv|mov|webm|avi|m4v|ts|m2ts|flv|wmv)$/i;
+
+export function stripKnownVideoExtension(fileName: string): string {
+  return fileName.trim().replace(KNOWN_VIDEO_EXT_RE, "");
 }
 
 export function replaceFileExtension(
@@ -424,9 +571,10 @@ export function replaceFileExtension(
 ): string {
   const trimmed = fileName.trim();
   if (!trimmed) return `output.${container}`;
-  const dot = trimmed.lastIndexOf(".");
-  const stem = dot > 0 ? trimmed.slice(0, dot) : trimmed;
-  return `${stem}.${container}`;
+  if (KNOWN_VIDEO_EXT_RE.test(trimmed)) {
+    return trimmed.replace(KNOWN_VIDEO_EXT_RE, `.${container}`);
+  }
+  return `${trimmed}.${container}`;
 }
 
 export function codecDisplayName(codec: VideoCodec): string {
@@ -486,7 +634,8 @@ export function createDefaultSettings(): ExportSettings {
     hdrHandling: "matchSource",
     audio: {
       tracks: {
-        audioIndices: [0],
+        audioIndices: [],
+        trackMode: "first",
         mixDown: true,
         sampleRate: "matchSource",
         channels: "matchSource",
