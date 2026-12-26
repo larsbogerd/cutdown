@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -106,12 +107,43 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev
+            librsvg2-dev \
+            xz-utils
+
+      - name: Download static FFmpeg & FFprobe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          $binDir = (Get-ChildItem -Path ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
+          "CUTDOWN_FFMPEG_DIR=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Download static FFmpeg & FFprobe (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o ffmpeg.tar.xz
+          mkdir -p ffmpeg-extract
+          tar -xf ffmpeg.tar.xz -C ffmpeg-extract
+          BIN_DIR="$(dirname "$(find ffmpeg-extract -name ffmpeg -type f | head -n 1)")"
+          echo "CUTDOWN_FFMPEG_DIR=$BIN_DIR" >> "$GITHUB_ENV"
+
+      - name: Download static FFmpeg & FFprobe (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ffmpeg-extract
+          curl -fsSL "https://www.osxexperts.net/ffmpeg71arm.zip" -o ffmpeg.zip
+          curl -fsSL "https://www.osxexperts.net/ffprobe71arm.zip" -o ffprobe.zip
+          unzip -o ffmpeg.zip -d ffmpeg-extract
+          unzip -o ffprobe.zip -d ffmpeg-extract
+          chmod +x ffmpeg-extract/ffmpeg ffmpeg-extract/ffprobe
+          echo "CUTDOWN_FFMPEG_DIR=$PWD/ffmpeg-extract" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Prepare FFmpeg sidecars
+      - name: Prepare & verify portable FFmpeg sidecars
         run: bun scripts/prepare-sidecars.mjs
 
       - name: Build Tauri desktop bundle
@@ -122,6 +154,7 @@ jobs:
           name: cutdown-${{ matrix.os }}
           path: |
             target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app
             target/release/bundle/msi/*.msi
             target/release/bundle/nsis/*.exe
             target/release/bundle/deb/*.deb
