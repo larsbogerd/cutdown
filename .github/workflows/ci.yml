@@ -133,8 +133,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p ffmpeg-extract
-          curl -fsSL "https://www.osxexperts.net/ffmpeg71arm.zip" -o ffmpeg.zip
-          curl -fsSL "https://www.osxexperts.net/ffprobe71arm.zip" -o ffprobe.zip
+          curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o ffmpeg.zip
+          curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip" -o ffprobe.zip
           unzip -o ffmpeg.zip -d ffmpeg-extract
           unzip -o ffprobe.zip -d ffmpeg-extract
           chmod +x ffmpeg-extract/ffmpeg ffmpeg-extract/ffprobe

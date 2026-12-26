@@ -858,3 +858,43 @@ async fn anamorphic_crop_with_incomplete_sdr_tags() {
     assert_eq!(v["sample_aspect_ratio"], "1:1");
     assert_eq!(v["color_space"], "bt709");
 }
+
+#[tokio::test]
+async fn rgb_source_exports_to_sdr() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rgb.mkv");
+    checked(
+        ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=24:d=0.5,format=rgb24",
+                "-c:v",
+                "libx264rgb",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "18",
+            ])
+            .arg(&path),
+    );
+    let media = probe_media(paths(), &path).unwrap();
+    assert_eq!(media.video.color_space.as_deref(), Some("gbr"));
+    for hw in [true, false] {
+        let result = export(
+            &path,
+            ExportSettings {
+                hardware_acceleration: hw,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!result.ffmpeg_command.contains("colorspace=all=bt709"));
+        let v = &inspect(&result.output_path)["streams"][0];
+        assert_eq!(v["pix_fmt"], "yuv420p");
+        assert_eq!(v["color_space"], "bt709");
+        assert_eq!(v["color_primaries"], "bt709");
+        assert_eq!(v["color_transfer"], "bt709");
+    }
+}
