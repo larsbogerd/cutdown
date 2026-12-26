@@ -240,15 +240,16 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
             field(&s["tags"], "title").or_else(|| field(&s["tags"], "TITLE"));
         let codec: String = field(s, "codec_name").unwrap_or_else(|| "unknown".into());
         let channels = field(s, "channels").unwrap_or_default();
+        let name = title.as_ref().map(|t| format!(": {t}")).unwrap_or_default();
+        let layout = match channels {
+            1 => "mono".into(),
+            2 => "stereo".into(),
+            n => format!("{n} channels"),
+        };
         let display_label = format!(
-            "Track {}{} · {} · {} ch",
+            "Track {}{name} ({}, {layout})",
             audio_index + 1,
-            title
-                .as_ref()
-                .map(|t| format!(" — {t}"))
-                .unwrap_or_default(),
             codec.to_uppercase(),
-            channels
         );
         audio_tracks.push(AudioTrack {
             stream_index: field(s, "index").unwrap_or(i),
@@ -315,7 +316,11 @@ mod tests {
             ),
             (1080, 1920, 1088)
         );
-        assert!(m.audio_tracks[0].display_label.contains("Game"));
+        assert!(
+            m.audio_tracks[0]
+                .display_label
+                .starts_with("Track 1: Game (")
+        );
         assert_eq!(
             (
                 m.audio_tracks[1].stream_index,
