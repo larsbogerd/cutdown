@@ -204,6 +204,12 @@ export default function App() {
   const updater = useUpdaterState();
   const exportRunningRef = useRef(false);
   exportRunningRef.current = exporting || queueRunning;
+  const hasUnsavedWorkRef = useRef(false);
+  hasUnsavedWorkRef.current =
+    Boolean(media) ||
+    queueItems.some(
+      (q) => q.item.status === "pending" || q.item.status === "running"
+    );
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [pendingSplitTime, setPendingSplitTime] = useState(0);
   const [logOpen, setLogOpen] = useState(false);
@@ -1509,14 +1515,36 @@ export default function App() {
 
   const handleInstallAndRestartUpdate = useCallback(() => {
     if (exportRunningRef.current) return;
+    const isWindows =
+      typeof navigator !== "undefined" &&
+      navigator.userAgent.includes("Windows");
+    // On Windows, the NSIS installer closes the app during install (before relaunch),
+    // so confirm up front if an open clip or pending queue items would be discarded.
+    if (isWindows && hasUnsavedWorkRef.current) {
+      const current = getUpdaterState();
+      const ver = current.status === "available" ? ` v${current.version}` : "";
+      const ok = window.confirm(
+        `Install Cutdown${ver} now? The installer will close Cutdown and clear your open clip and pending batch queue.`
+      );
+      if (!ok) return;
+    }
     void downloadAndInstallUpdate({
       autoRelaunch: true,
-      canRelaunch: () => !exportRunningRef.current,
+      // On macOS/Linux, if a clip is open or items are queued, park safely in "ready"
+      // so the user can click Restart when they are ready instead of losing work.
+      canRelaunch: () =>
+        !exportRunningRef.current && !hasUnsavedWorkRef.current,
     });
   }, []);
 
   const handleRestartToUpdate = useCallback(() => {
     if (exportRunningRef.current) return;
+    if (hasUnsavedWorkRef.current) {
+      const ok = window.confirm(
+        "Restart Cutdown to finish updating? Your open clip and pending batch queue will be cleared."
+      );
+      if (!ok) return;
+    }
     void restartToUpdate();
   }, []);
 
@@ -1981,6 +2009,8 @@ export default function App() {
         onSave={handleSaveAppSettings}
         onReprobeCapabilities={handleReprobeCapabilities}
         onClearPreviewCache={handleClearPreviewCache}
+        onInstallUpdate={handleInstallAndRestartUpdate}
+        onRestartToUpdate={handleRestartToUpdate}
       />
 
       <LogDrawer

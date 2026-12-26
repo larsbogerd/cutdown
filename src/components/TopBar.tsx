@@ -198,14 +198,6 @@ export function TopBar({
                 "FFmpeg was not found. Configure a custom FFmpeg/FFprobe path in Settings."}
             </span>
           </div>
-          <UpdateStatusButton
-            updater={updater}
-            busy={exporting || queueRunning}
-            onInstallAndRestart={onInstallUpdate}
-            onRestart={onRestartToUpdate}
-            onOpenUpdates={onOpenUpdates}
-          />
-
           <button
             type="button"
             onClick={onOpenSettings}

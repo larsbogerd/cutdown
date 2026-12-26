@@ -10,9 +10,7 @@ import {
 import { formatBytes } from "../lib/format";
 import {
   checkForUpdates,
-  downloadAndInstallUpdate,
   getAppVersion,
-  restartToUpdate,
   useUpdaterState,
 } from "../lib/updater";
 
@@ -23,6 +21,8 @@ interface UpdatesSectionProps {
   busy: boolean;
   /** Changes each time the user asks to see this section. 0 means no request. */
   focusRequest: number;
+  onInstallAndRestart: () => void;
+  onRestart: () => void;
 }
 
 const PRIMARY_BUTTON =
@@ -40,12 +40,12 @@ export function UpdatesSection({
   onCheckOnLaunchChange,
   busy,
   focusRequest,
+  onInstallAndRestart,
+  onRestart,
 }: UpdatesSectionProps) {
   const updater = useUpdaterState();
   const [version, setVersion] = useState<string | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
 
   useEffect(() => {
     let disposed = false;
@@ -146,12 +146,7 @@ export function UpdatesSection({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() =>
-                  void downloadAndInstallUpdate({
-                    autoRelaunch: true,
-                    canRelaunch: () => !busyRef.current,
-                  })
-                }
+                onClick={onInstallAndRestart}
                 className={PRIMARY_BUTTON}
               >
                 <Download className="w-3 h-3" />
@@ -174,7 +169,7 @@ export function UpdatesSection({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void restartToUpdate()}
+              onClick={onRestart}
               className={PRIMARY_BUTTON}
             >
               <RotateCcw className="w-3 h-3" />
