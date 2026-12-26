@@ -11,7 +11,9 @@ pub(crate) fn quality_args(name: &str, stop: QualityStop) -> Vec<String> {
         "libsvtav1" => format!("-crf {}", [42, 34, 26, 16][i]),
         "hevc_amf" => format!("-rc:v cqp -qp_i {qp} -qp_p {qp}"),
         "av1_vaapi" => format!("-rc_mode:v CQP -global_quality:v {av1}"),
-        _ if name.ends_with("_videotoolbox") => format!("-q:v {}", [35, 55, 75, 95][i]),
+        // Calibrated on Apple M4 with high-motion 1080p60 footage to land near the
+        // libx264 stops. Bitrate climbs steeply above 65.
+        _ if name.ends_with("_videotoolbox") => format!("-q:v {}", [35, 48, 58, 70][i]),
         _ if name.ends_with("_nvenc") => {
             let cq = if name == "av1_nvenc" {
                 [40, 32, 24, 16][i]

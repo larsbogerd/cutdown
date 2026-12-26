@@ -438,6 +438,8 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         audio_bps: audio.iter().map(|a| a.bps).collect(),
         overhead_bytes,
         estimated_bytes: 0,
+        estimated_bytes_min: None,
+        estimated_bytes_max: None,
         target_bytes: target,
         bits_per_pixel: bpp,
         viability: ViabilityLevel::Green,
@@ -553,16 +555,52 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         let factor = if prores {
             [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize]
         } else if let RateControl::Quality(q) = mode {
-            [0.04, 0.08, 0.14, 0.4][q as usize]
+            let efficiency = match s.codec {
+                VideoCodec::Hevc => 0.75,
+                VideoCodec::Av1 => 0.58,
+                _ => 1.0,
+            };
+            [0.045, 0.095, 0.145, 0.27][q as usize] * efficiency
         } else {
             0.0
         };
         (pixels * factor) as u64
     });
-    plan.estimate.estimated_bytes = (fixed
-        + (u128::from(video_rate) * u128::from(duration_us)).div_ceil(8_000_000))
-    .min(u128::from(u64::MAX)) as u64;
+    let video_bytes = (u128::from(video_rate) * u128::from(duration_us)).div_ceil(8_000_000);
+    let total = |video: u128| (fixed + video).min(u128::from(u64::MAX)) as u64;
+    plan.estimate.estimated_bytes = total(video_bytes);
+    if !prores && let RateControl::Quality(stop) = mode {
+        // Actual size depends on the footage, so show a range instead of one number.
+        plan.estimate.estimated_bytes_min = Some(total(video_bytes * 65 / 100));
+        plan.estimate.estimated_bytes_max = Some(total(video_bytes * 145 / 100));
+        plan.estimate
+            .notes
+            .extend(bloat_note(m, pixels, video_rate, stop));
+    }
     Ok(plan)
+}
+
+/// Warns when a quality export will likely outgrow its source. Upscales and
+/// higher frame rates are excluded because they need more data anyway.
+fn bloat_note(m: &MediaInfo, pixels: f64, video_rate: u64, stop: QualityStop) -> Option<String> {
+    let bitrate = m.bitrate?;
+    let audio_bps: u64 = m.audio_tracks.iter().filter_map(|a| a.bitrate).sum();
+    // Zero means the probed bitrates contradict each other, not a tiny source.
+    let video_bps = Some(bitrate.saturating_sub(audio_bps)).filter(|&b| b > 0)?;
+    let v = &m.video;
+    let source_pixels =
+        f64::from(v.display_width) * f64::from(v.display_height) * v.nominal_fps().as_f64();
+    let suggestion = match stop {
+        QualityStop::Low => "Fit to size",
+        QualityStop::Balanced => "Low or Fit to size",
+        QualityStop::High | QualityStop::NearLossless => "Balanced or Fit to size",
+    };
+    (pixels <= source_pixels * 1.05 && video_rate > (video_bps as f64 * 1.15) as u64).then(|| {
+        format!(
+            "This quality level may produce a larger file than your {:.1} Mbps source. Try {suggestion} to shrink it.",
+            bitrate as f64 / 1e6
+        )
+    })
 }
 
 fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {

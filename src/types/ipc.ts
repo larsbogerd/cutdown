@@ -90,6 +90,8 @@ export interface ExportEstimate {
   audioBps: number[];
   overheadBytes: number;
   estimatedBytes: number;
+  estimatedBytesMin?: number | null;
+  estimatedBytesMax?: number | null;
   targetBytes: number | null;
   bitsPerPixel: number | null;
   viability: ViabilityLevel;
@@ -219,7 +221,18 @@ export interface AppSettings {
   customFfprobePath: string | null;
   rememberLastOutputFolder: boolean;
   lastOutputFolder: string | null;
+  skipSplitConfirmation: boolean;
 }
+
+export type MenuAction =
+  | "open-clip"
+  | "close-clip"
+  | "add-to-queue"
+  | "export"
+  | "open-settings"
+  | "toggle-queue"
+  | "toggle-crop"
+  | "toggle-log";
 
 export interface AppBootstrap {
   ffmpegStatus: FfmpegStatus;
