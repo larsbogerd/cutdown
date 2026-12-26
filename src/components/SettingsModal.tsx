@@ -36,6 +36,8 @@ interface SettingsModalProps {
   onSave: (next: AppSettings) => Promise<void>;
   onReprobeCapabilities: () => Promise<void>;
   onClearPreviewCache: () => Promise<number | void>;
+  onInstallUpdate: () => void;
+  onRestartToUpdate: () => void;
 }
 
 export function SettingsModal({
@@ -50,6 +52,8 @@ export function SettingsModal({
   onSave,
   onReprobeCapabilities,
   onClearPreviewCache,
+  onInstallUpdate,
+  onRestartToUpdate,
 }: SettingsModalProps) {
   const [ffmpegPath, setFfmpegPath] = useState(settings.customFfmpegPath ?? "");
   const [ffprobePath, setFfprobePath] = useState(
@@ -422,6 +426,8 @@ export function SettingsModal({
             onCheckOnLaunchChange={setCheckUpdates}
             busy={exportRunning}
             focusRequest={updatesFocusRequest}
+            onInstallAndRestart={onInstallUpdate}
+            onRestart={onRestartToUpdate}
           />
         </form>
 

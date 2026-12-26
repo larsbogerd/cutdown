@@ -8,6 +8,8 @@ import {
   X,
 } from "lucide-react";
 import type { FfmpegStatus, MediaInfo } from "../types/ipc";
+import type { UpdaterState } from "../lib/updater";
+import { UpdateStatusButton } from "./UpdateStatusButton";
 
 interface TopBarProps {
   media: MediaInfo | null;
@@ -17,11 +19,15 @@ interface TopBarProps {
   queueExpanded: boolean;
   queueCount: number;
   queueRunning: boolean;
+  updater: UpdaterState;
   onToggleQueue: () => void;
   onCloseClip: () => void;
   onOpenClip: () => void;
   onOpenLog: () => void;
   onOpenSettings: () => void;
+  onOpenUpdates: () => void;
+  onInstallUpdate: () => void;
+  onRestartToUpdate: () => void;
 }
 
 export function TopBar({
@@ -32,11 +38,15 @@ export function TopBar({
   queueExpanded,
   queueCount,
   queueRunning,
+  updater,
   onToggleQueue,
   onCloseClip,
   onOpenClip,
   onOpenLog,
   onOpenSettings,
+  onOpenUpdates,
+  onInstallUpdate,
+  onRestartToUpdate,
 }: TopBarProps) {
   const isMac =
     typeof navigator !== "undefined" &&
@@ -157,6 +167,14 @@ export function TopBar({
               />
             )}
           </button>
+
+          <UpdateStatusButton
+            updater={updater}
+            busy={exporting || queueRunning}
+            onInstallAndRestart={onInstallUpdate}
+            onRestart={onRestartToUpdate}
+            onOpenUpdates={onOpenUpdates}
+          />
 
           <button
             type="button"

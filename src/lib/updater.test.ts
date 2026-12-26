@@ -55,6 +55,7 @@ describe("checkForUpdates", () => {
     expect(await updater.getAppVersion()).toBe("0.1.0");
     expect(await updater.checkForUpdates()).toEqual({
       status: "error",
+      phase: "check",
       message: updater.UPDATER_MESSAGES.browser,
     });
     expect(mocks.invoke).not.toHaveBeenCalled();
@@ -64,6 +65,7 @@ describe("checkForUpdates", () => {
     mocks.invoke.mockResolvedValue(false);
     expect(await updater.checkForUpdates()).toEqual({
       status: "error",
+      phase: "check",
       message: updater.UPDATER_MESSAGES.unsigned,
     });
     expect(mocks.invoke).toHaveBeenCalledWith("updater_configured");
@@ -99,6 +101,7 @@ describe("checkForUpdates", () => {
     await launch;
     expect(await manual).toEqual({
       status: "error",
+      phase: "check",
       message: updater.UPDATER_MESSAGES.unreachable,
     });
     expect(mocks.check).toHaveBeenCalledTimes(1);
@@ -152,9 +155,62 @@ describe("downloadAndInstallUpdate", () => {
     await updater.downloadAndInstallUpdate();
     expect(updater.getUpdaterState()).toEqual({
       status: "error",
+      phase: "install",
       message: updater.UPDATER_MESSAGES.unverified,
     });
     expect(update.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("auto-relaunches in one click when autoRelaunch is enabled and idle", async () => {
+    const update = fakeUpdate([{ event: "Finished" }]);
+    mocks.check.mockResolvedValue(update);
+    await updater.checkForUpdates();
+
+    await updater.downloadAndInstallUpdate({
+      autoRelaunch: true,
+      canRelaunch: () => true,
+    });
+    expect(mocks.relaunch).toHaveBeenCalledTimes(1);
+    expect(updater.getUpdaterState()).toEqual({
+      status: "restarting",
+      version: "0.2.0",
+    });
+    // Subsequent checks must not clobber restarting state.
+    expect((await updater.checkForUpdates()).status).toBe("restarting");
+  });
+
+  it("stops safely in ready state when an export starts mid-download", async () => {
+    let exportActive = false;
+    const update = fakeUpdate([]);
+    update.downloadAndInstall = vi.fn(async () => {
+      exportActive = true;
+    });
+    mocks.check.mockResolvedValue(update);
+    await updater.checkForUpdates();
+
+    await updater.downloadAndInstallUpdate({
+      autoRelaunch: true,
+      canRelaunch: () => !exportActive,
+    });
+    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(updater.getUpdaterState()).toEqual({
+      status: "ready",
+      version: "0.2.0",
+    });
+  });
+
+  it("maps relaunch failures to phase 'restart'", async () => {
+    const update = fakeUpdate([{ event: "Finished" }]);
+    mocks.check.mockResolvedValue(update);
+    mocks.relaunch.mockRejectedValueOnce(new Error("spawn failed"));
+    await updater.checkForUpdates();
+
+    await updater.downloadAndInstallUpdate({ autoRelaunch: true });
+    expect(updater.getUpdaterState()).toEqual({
+      status: "error",
+      phase: "restart",
+      message: updater.UPDATER_MESSAGES.restart,
+    });
   });
 });
 

@@ -10,9 +10,7 @@ import {
 import { formatBytes } from "../lib/format";
 import {
   checkForUpdates,
-  downloadAndInstallUpdate,
   getAppVersion,
-  restartToUpdate,
   useUpdaterState,
 } from "../lib/updater";
 
@@ -23,6 +21,8 @@ interface UpdatesSectionProps {
   busy: boolean;
   /** Changes each time the user asks to see this section. 0 means no request. */
   focusRequest: number;
+  onInstallAndRestart: () => void;
+  onRestart: () => void;
 }
 
 const PRIMARY_BUTTON =
@@ -40,6 +40,8 @@ export function UpdatesSection({
   onCheckOnLaunchChange,
   busy,
   focusRequest,
+  onInstallAndRestart,
+  onRestart,
 }: UpdatesSectionProps) {
   const updater = useUpdaterState();
   const [version, setVersion] = useState<string | null>(null);
@@ -90,7 +92,8 @@ export function UpdatesSection({
           disabled={
             checking ||
             updater.status === "downloading" ||
-            updater.status === "ready"
+            updater.status === "ready" ||
+            updater.status === "restarting"
           }
           onClick={() => void checkForUpdates()}
           className="h-6.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
@@ -110,8 +113,8 @@ export function UpdatesSection({
         <div>
           <div className="text-[12px] text-[#ECECEF]">Check for updates on launch</div>
           <div className="text-[11px] text-[#6C6C76]">
-            When off, Cutdown makes no network requests unless you click Check for updates.
-            When on, it asks GitHub for the latest release each time it starts.
+            Checks GitHub for new releases when Cutdown starts and shows an update
+            button in the top bar when one is available. Turn off for zero network traffic.
           </div>
         </div>
       </label>
@@ -143,11 +146,11 @@ export function UpdatesSection({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void downloadAndInstallUpdate()}
+                onClick={onInstallAndRestart}
                 className={PRIMARY_BUTTON}
               >
                 <Download className="w-3 h-3" />
-                <span>Download &amp; install</span>
+                <span>Update &amp; restart</span>
               </button>
             </div>
             {updater.notes && (
@@ -166,12 +169,19 @@ export function UpdatesSection({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void restartToUpdate()}
+              onClick={onRestart}
               className={PRIMARY_BUTTON}
             >
               <RotateCcw className="w-3 h-3" />
               <span>Restart to update</span>
             </button>
+          </div>
+        )}
+
+        {updater.status === "restarting" && (
+          <div className="p-2.5 rounded bg-[#18181A] border border-[#2CC56E]/45 flex items-center gap-2 text-[12px] text-[#ECECEF]">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2CC56E]" />
+            <span>Restarting to finish updating to v{updater.version}…</span>
           </div>
         )}
 

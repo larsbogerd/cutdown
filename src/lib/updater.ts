@@ -24,7 +24,8 @@ export type UpdaterState =
       percent: number | null;
     }
   | { status: "ready"; version: string }
-  | { status: "error"; message: string };
+  | { status: "restarting"; version: string }
+  | { status: "error"; phase: "check" | "install" | "restart"; message: string };
 
 const BROWSER_VERSION = "0.1.0";
 const CHECK_TIMEOUT_MS = 20_000;
@@ -113,7 +114,11 @@ export function checkForUpdates({ silent = false } = {}): Promise<UpdaterState> 
     activeCheckSilent &&= silent;
     return activeCheck;
   }
-  if (state.status === "downloading" || state.status === "ready") {
+  if (
+    state.status === "downloading" ||
+    state.status === "ready" ||
+    state.status === "restarting"
+  ) {
     return Promise.resolve(state);
   }
   activeCheckSilent = silent;
@@ -129,7 +134,11 @@ async function runCheck(): Promise<UpdaterState> {
   void previous?.close().catch(() => {});
 
   const fail = (message: string) =>
-    setState(activeCheckSilent ? { status: "idle" } : { status: "error", message });
+    setState(
+      activeCheckSilent
+        ? { status: "idle" }
+        : { status: "error", phase: "check", message }
+    );
   try {
     if (!isTauriEnvironment()) {
       fail(UPDATER_MESSAGES.browser);
@@ -156,8 +165,17 @@ async function runCheck(): Promise<UpdaterState> {
   return state;
 }
 
+export interface DownloadUpdateOptions {
+  /** Automatically relaunch Cutdown immediately after install finishes. */
+  autoRelaunch?: boolean;
+  /** Live guard checked right before relaunching (e.g. skip if an export started). */
+  canRelaunch?: () => boolean;
+}
+
 /** Downloads and installs the available update. On Windows, the installer closes the app. */
-export async function downloadAndInstallUpdate(): Promise<void> {
+export async function downloadAndInstallUpdate(
+  options?: DownloadUpdateOptions
+): Promise<void> {
   if (state.status !== "available") return;
   const { update, version } = state;
   let downloadedBytes = 0;
@@ -172,6 +190,7 @@ export async function downloadAndInstallUpdate(): Promise<void> {
   };
   report();
 
+  let installed = false;
   try {
     await update.downloadAndInstall((event) => {
       if (event.event === "Started") {
@@ -189,19 +208,45 @@ export async function downloadAndInstallUpdate(): Promise<void> {
         }
       }
     });
+    installed = true;
     setState({ status: "ready", version });
   } catch (err) {
     console.warn("Update install failed.", err);
-    setState({ status: "error", message: friendlyUpdaterError(err, "install") });
+    setState({
+      status: "error",
+      phase: "install",
+      message: friendlyUpdaterError(err, "install"),
+    });
+  } finally {
+    void update.close().catch(() => {});
   }
-  void update.close().catch(() => {});
+
+  if (
+    installed &&
+    options?.autoRelaunch &&
+    (options.canRelaunch ? options.canRelaunch() : true)
+  ) {
+    setState({ status: "restarting", version });
+    await restartToUpdate();
+  }
 }
 
 export async function restartToUpdate(): Promise<void> {
+  const version =
+    state.status === "ready" || state.status === "restarting"
+      ? state.version
+      : null;
+  if (version && state.status !== "restarting") {
+    setState({ status: "restarting", version });
+  }
   try {
     await relaunch();
   } catch (err) {
     console.warn("Restart failed.", err);
-    setState({ status: "error", message: UPDATER_MESSAGES.restart });
+    setState({
+      status: "error",
+      phase: "restart",
+      message: UPDATER_MESSAGES.restart,
+    });
   }
 }
