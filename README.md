@@ -1,196 +1,151 @@
 # Cutdown
 
-**Trim, crop and compress video clips on your own computer.** Cutdown is a free desktop app for macOS, Windows and Linux. It is made for OBS and ShadowPlay recordings that you want to share quickly. FFmpeg is included, so there is nothing else to set up.
+Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It runs locally and comes with FFmpeg.
 
-**[Download the latest version](https://github.com/larsbogerd/cutdown/releases/latest)**
+- Trim to the frame or split a clip at the playhead.
+- Preview and mix multi-track audio.
+- Set a file size limit in MB or choose a quality level.
+- Queue multiple exports and keep the original files intact.
 
-## What you get
-
-- **Files that fit the limit.** Set a maximum size in MB. Cutdown measures the finished file and encodes it again if it is too large. If the clip cannot fit, Cutdown tells you and does not save an oversized file.
-- **A warning before you export.** As you trim, Cutdown shows if the result will look sharp or soft. If the limit is tight, it suggests changes that you can apply with one click.
-- **Exact cuts and a visual crop.** Trim to the frame. Drag the crop box, or choose a shape such as 16:9, 9:16 or 1:1.
-- **Many clips from one recording.** Split a clip at the playhead to send both parts to the queue. The queue exports its items one by one.
-- **Control of each OBS audio track.** Use **Solo** to hear one track. Then mix the tracks you want, keep them separate, or remove the audio.
-- **Match source for each setting.** Resolution, frame rate, color and audio format follow the original clip until you change them. You can save your settings as a preset.
-- **Fast exports.** Cutdown uses your graphics hardware by default when it can. If not, it uses the CPU.
-- **Safe originals.** Cutdown does not change your clip or replace an existing file. Each export is a new file.
-- **Updates with one click.** Cutdown checks the signature of each update before it installs the update.
-
-Cutdown opens MP4, MOV, MKV, WebM, MXF and other common video files. It exports H.264, HEVC, AV1 and ProRes.
-
-## Download and install
-
-Get the file for your computer from the **[latest release](https://github.com/larsbogerd/cutdown/releases/latest)**.
+## [Download Cutdown](https://github.com/larsbogerd/cutdown/releases/latest)
 
 | System | File |
 |---|---|
-| Windows (64-bit Intel or AMD) | `Cutdown_<version>_x64-setup.exe` |
-| macOS (Apple Silicon) | `Cutdown_<version>_aarch64.dmg` |
-| Linux (64-bit Intel or AMD) | `Cutdown_<version>_amd64.AppImage` or `Cutdown_<version>_amd64.deb` |
+| Windows (x64) | `-setup.exe` or portable `.zip` when available |
+| macOS (Apple Silicon) | `.dmg` |
+| Linux (x64) | `.AppImage` or `.deb` |
 
-### Windows
+<details>
+<summary>Windows</summary>
 
-1. Download the `-setup.exe` file.
-2. Open the file.
-3. If Windows SmartScreen shows a warning, select **More info**. Then select **Run anyway**.
+1. Open the `-setup.exe` file.
+2. If SmartScreen shows a warning, check that the installer came from the Cutdown release page.
+3. If you trust the installer, select **More info**. Select **Run anyway**.
 4. Follow the instructions in the installer.
 
-> [!NOTE]
-> The SmartScreen warning can appear because the installer does not have a code-signing certificate yet.
+For the portable version, extract the `.zip` file. Open Cutdown from the extracted folder.
 
-### macOS
+</details>
 
-Cutdown needs a Mac with Apple Silicon (M1 or later). There is no version for Intel Macs.
+<details>
+<summary>macOS</summary>
 
-1. Download the `.dmg` file.
-2. Open the file.
-3. Drag **Cutdown** to the **Applications** folder.
-4. Open **Cutdown** from the **Applications** folder.
+Cutdown requires Apple Silicon (M1 or later).
 
-> [!NOTE]
-> Apple has not notarized Cutdown yet. macOS can block the app, or tell you that the app is damaged. If this occurs, make sure that you downloaded Cutdown from the release page above. Then run this command in Terminal and open Cutdown again:
->
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/Cutdown.app
-> ```
->
-> This command removes the macOS download check for Cutdown only.
+1. Open the `.dmg` file.
+2. Drag **Cutdown** to **Applications**.
+3. Open **Cutdown** from **Applications**.
 
-### Linux
+Cutdown lacks Apple notarization. If macOS blocks Cutdown, check that the file came from the Cutdown release page.
+Only if you trust the file, run this command in Terminal. Then open Cutdown again.
 
-Cutdown needs glibc 2.39 or later, for example Ubuntu 24.04.
+```sh
+xattr -dr com.apple.quarantine /Applications/Cutdown.app
+```
 
-**AppImage**
+</details>
 
-1. Download the `.AppImage` file.
-2. Open a terminal in the download folder.
-3. Make the file executable:
+<details>
+<summary>Linux</summary>
 
-   ```sh
-   chmod +x Cutdown_*_amd64.AppImage
-   ```
+Cutdown requires glibc 2.39 or later. Open a terminal in the download folder.
 
-4. Start Cutdown:
+For the AppImage, run these commands.
 
-   ```sh
-   ./Cutdown_*_amd64.AppImage
-   ```
+```sh
+chmod +x Cutdown_*_amd64.AppImage
+./Cutdown_*_amd64.AppImage
+```
 
-**Debian and Ubuntu package**
+For Debian or Ubuntu, install the package with this command.
 
-1. Download the `.deb` file.
-2. Open a terminal in the download folder.
-3. Install the package:
+```sh
+sudo apt install ./Cutdown_*_amd64.deb
+```
 
-   ```sh
-   sudo apt install ./Cutdown_*_amd64.deb
-   ```
+The `.deb` package requires manual updates. For each update, download the new package. Install it with the same command.
 
-The `.deb` version cannot update itself. To update it, download and install the new `.deb` file.
+</details>
 
 ## Quick start
 
-1. **Open a clip.** Drop a video on the window, or select **Open clip**.
-2. **Trim and crop.** Move the playhead and press `I` to set the start. Press `O` to set the end. Select **Crop** to change the frame.
-3. **Choose the size or the quality.** Select **Fit to size** and type a maximum size in MB. If you do not have a size limit, select **Quality**.
-4. **Export.** Select **Export** to save the clip now. Select **Add to queue** to export it later with other clips.
+1. Drop a video onto the window.
+2. Press `I` at the start of the section you want. Press `O` at the end.
+3. To change the frame, select **Crop**.
+4. Select **Quality** or enter a limit in MB under **Fit to size**.
+5. Select **Export** or **Add to queue**.
 
-Cutdown saves the new file in the same folder as the original clip. To use a different folder, select **Change** before you export.
+<details>
+<summary>Keyboard shortcuts</summary>
 
-## Keyboard shortcuts
-
-On macOS, use `Cmd` where the table shows `Ctrl`.
+On macOS, use `Cmd` instead of `Ctrl`.
 
 | Shortcut | Action |
 |---|---|
 | `Space` | Play or pause |
-| `I` / `O` | Set the start / end of the clip |
-| `←` / `→` or `,` / `.` | Go back / forward one frame |
-| `Shift` + `←` / `→` | Go back / forward one second |
-| `J` / `K` / `L` | Play backward / stop / play forward. Press `J` or `L` again to go faster. |
-| `S` | Split the clip at the playhead and add both parts to the queue |
-| `+` / `-` | Zoom the timeline in / out |
-| `Ctrl` + `O` | Open a clip |
-| `Ctrl` + `N` | Close the clip |
+| `I` / `O` | Set the start or end |
+| `←` / `→` or `,` / `.` | Move one frame backward or forward |
+| `Shift` + `←` / `→` | Move one second backward or forward |
+| `J` / `K` / `L` | Play backward, pause or play forward |
+| `S` | Split at the playhead |
+| `+` / `-` | Zoom in or out on the timeline |
+| `Ctrl` + `O` / `Ctrl` + `N` | Open or close a clip |
 | `Ctrl` + `E` | Export |
-| `Ctrl` + `Shift` + `O` | Add the open clip to the queue. If no clip is open, choose files to add. |
+| `Ctrl` + `Shift` + `O` | Queue the current clip or choose files if no clip is open |
 | `Ctrl` + `B` | Show or hide the queue |
 | `Ctrl` + `L` | Show or hide the FFmpeg log |
 | `Ctrl` + `,` | Open Settings |
 
-## Privacy and network use
-
-- Your media stays on your computer. Cutdown does not upload it.
-- Cutdown has no accounts and no telemetry.
-- When Cutdown starts, it asks GitHub Releases if there is a new version. It downloads an update only when you select the update button.
-
-To stop the automatic check:
-
-1. Open **Settings**.
-2. Clear **Check for updates when Cutdown starts**.
-3. Select **Save**.
-
-Cutdown then makes no internet connections unless you check for updates yourself.
+</details>
 
 ## License
 
-The Cutdown source code has the [MIT License](./LICENSE). The installers also contain static builds of FFmpeg and ffprobe, which have the GNU General Public License v3.0. See [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) for the details and source links.
-
-## For developers
+Cutdown uses the [MIT License](./LICENSE). The bundled FFmpeg and ffprobe binaries use [GPLv3](./THIRD_PARTY_LICENSES.md).
 
 <details>
-<summary>Build, test and release Cutdown</summary>
+<summary>For developers</summary>
 
-Cutdown uses Tauri v2, a Rust core and a React interface. See [SPEC.md](./SPEC.md) for the product and engineering specification.
+### Build and test
 
-### Run the app
+1. Install [Rust](https://rustup.rs), [Bun](https://bun.sh) and the [Tauri dependencies](https://v2.tauri.app/start/prerequisites/).
+2. Install [FFmpeg](https://ffmpeg.org/download.html).
+3. Make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
+4. Run `bun install` in the repository root.
 
-1. Install [Rust](https://rustup.rs), [Bun](https://bun.sh) and the [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/).
-2. Install [FFmpeg](https://ffmpeg.org/download.html). Make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
-3. Install the packages and start the app:
+| Task | Command |
+|---|---|
+| Start Cutdown | `bun run tauri dev` |
+| Build the desktop app | `bun run tauri build` |
+| Test the interface | `bun run test` |
+| Test the Rust workspace | `cargo test --workspace` |
 
-   ```sh
-   bun install
-   bun run tauri dev
-   ```
+### Sign updates for a fork
 
-### Run the tests
+Keep the existing key for Cutdown releases. Installed copies reject updates if you change the signing key.
 
-The Rust tests use the FFmpeg on your `PATH`.
+For a new fork, complete these steps once.
 
-```sh
-bun run test
-cargo test --workspace
-```
-
-### Release a signed update
-
-This repository already has a public key. Do these steps only if you publish your own fork. If you replace the key, installed copies reject the new updates.
-
-1. Create a key pair:
-
-   ```sh
-   bun run tauri signer generate -w ~/.tauri/cutdown.key
-   ```
-
-2. Make a backup of the private key. Do not add it to the repository. Installed copies accept only updates that have a signature from this key.
-3. Put the public key in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`.
+1. Run `bun run tauri signer generate -w ~/.tauri/cutdown.key`.
+2. Save a backup of the private key outside the repository.
+3. Set `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` to the public key.
 4. Add `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as GitHub Actions secrets.
 
-For each release, do these steps. The example uses version 0.2.0.
+### Publish a release
 
-1. Set the new version in `package.json`, `src-tauri/tauri.conf.json` and the two crate `Cargo.toml` files. Also set `BROWSER_VERSION` in `src/lib/updater.ts` and the version in its test.
-2. Push the tag `v0.2.0`. GitHub Actions builds the installers.
-3. Download all the build artifacts into one folder with the name `artifacts`.
-4. Write the release notes in `notes.md`.
-5. Create the update manifest with [`generate-latest-json.mjs`](./scripts/generate-latest-json.mjs):
+This example uses version `0.2.0`.
+
+1. Set the version in `package.json`, `src-tauri/tauri.conf.json` and both crate manifests (`Cargo.toml`).
+2. Update `BROWSER_VERSION` in `src/lib/updater.ts` and the corresponding test.
+3. Push the tag `v0.2.0`. GitHub Actions builds the installers.
+4. Download the build artifacts and signatures into the `artifacts` folder.
+5. Write the release notes in `notes.md`.
+6. Create the update manifest with this command.
 
    ```sh
    bun scripts/generate-latest-json.mjs --version 0.2.0 --dir artifacts --notes-file notes.md --out latest.json
    ```
 
-6. Publish a GitHub release for the tag. Add the installers, `Cutdown.app.tar.gz` and `latest.json`.
-
-The updater reads `latest.json` from the latest release. The repository must be public. The release must not be a draft or a pre-release.
+7. Attach the installers, `Cutdown.app.tar.gz` and `latest.json` to the GitHub release for the tag.
+8. Publish the release as the latest stable release in a public repository.
 
 </details>
