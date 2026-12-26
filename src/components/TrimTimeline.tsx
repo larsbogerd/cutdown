@@ -432,22 +432,22 @@ export function TrimTimeline({
           onPointerCancel={handlePointerUp}
         >
           {/* Ruler ticks */}
-          <div className="relative h-4 mb-1 border-b border-[#34343B]/70">
-            {ticks.map((tick, idx) => {
+          <div className="relative h-5 mb-1 border-b border-[#34343B]/70">
+            {ticks.map((tick) => {
               const labelAlign =
-                idx === 0
+                tick.leftPct <= 2
                   ? "translate-x-0"
-                  : idx === ticks.length - 1
+                  : tick.leftPct >= 98
                     ? "-translate-x-full"
                     : "-translate-x-1/2";
               return (
                 <div
                   key={tick.time}
-                  className="absolute top-0 bottom-0 flex flex-col justify-end pointer-events-none"
+                  className="absolute top-0 bottom-0 flex flex-col justify-between pointer-events-none"
                   style={{ left: `${tick.leftPct}%` }}
                 >
                   <span
-                    className={`text-[9.5px] font-mono tabular-nums text-[#6C6C76] whitespace-nowrap mb-0.5 ${labelAlign}`}
+                    className={`text-[9.5px] font-mono tabular-nums text-[#6C6C76] whitespace-nowrap leading-none ${labelAlign}`}
                   >
                     {tick.label}
                   </span>
@@ -457,57 +457,59 @@ export function TrimTimeline({
             })}
           </div>
 
-          {/* Filmstrip lane */}
-          <div className="relative h-12 rounded bg-[#202023] border border-[#34343B] overflow-hidden">
-            {filmstripUrl ? (
+          {/* Filmstrip lane + trim handles (outer wrapper allows unclipped handles at 0%/100%) */}
+          <div className="relative h-12">
+            <div className="absolute inset-0 rounded bg-[#202023] border border-[#34343B] overflow-hidden">
+              {filmstripUrl ? (
+                <div
+                  className="absolute inset-0 opacity-85"
+                  style={{
+                    backgroundImage: `url("${filmstripUrl}")`,
+                    backgroundRepeat: "no-repeat",
+                    backgroundSize: "100% 100%",
+                    backgroundPosition: "center",
+                  }}
+                />
+              ) : (
+                <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,#242429_0px,#242429_1px,transparent_1px,transparent_32px)]" />
+              )}
+
+              {/* Dynamic zoomed viewport filmstrip overlay */}
+              {zoomedStrip && duration > 0 && (
+                <div
+                  className="absolute top-0 bottom-0 opacity-95 pointer-events-none"
+                  style={{
+                    left: `${(zoomedStrip.start / duration) * 100}%`,
+                    width: `${((zoomedStrip.end - zoomedStrip.start) / duration) * 100}%`,
+                    backgroundImage: `url("${zoomedStrip.url}")`,
+                    backgroundRepeat: "no-repeat",
+                    backgroundSize: "100% 100%",
+                    backgroundPosition: "center",
+                  }}
+                />
+              )}
+
+              {/* Dimmed pre-In region */}
               <div
-                className="absolute inset-0 opacity-85"
+                className="absolute top-0 bottom-0 left-0 bg-[#0D0D0F]/75 pointer-events-none"
+                style={{ width: `${pct(trimIn)}%` }}
+              />
+
+              {/* Dimmed post-Out region */}
+              <div
+                className="absolute top-0 bottom-0 right-0 bg-[#0D0D0F]/75 pointer-events-none"
+                style={{ width: `${100 - pct(trimOut)}%` }}
+              />
+
+              {/* Active trimmed range top & bottom cobalt rails */}
+              <div
+                className="absolute top-0 bottom-0 border-y-2 border-[#2D8CFF] pointer-events-none"
                 style={{
-                  backgroundImage: `url("${filmstripUrl}")`,
-                  backgroundRepeat: "no-repeat",
-                  backgroundSize: "100% 100%",
-                  backgroundPosition: "center",
+                  left: `${pct(trimIn)}%`,
+                  width: `${Math.max(0, pct(trimOut) - pct(trimIn))}%`,
                 }}
               />
-            ) : (
-              <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,#242429_0px,#242429_1px,transparent_1px,transparent_32px)]" />
-            )}
-
-            {/* Dynamic zoomed viewport filmstrip overlay */}
-            {zoomedStrip && duration > 0 && (
-              <div
-                className="absolute top-0 bottom-0 opacity-95 pointer-events-none"
-                style={{
-                  left: `${(zoomedStrip.start / duration) * 100}%`,
-                  width: `${((zoomedStrip.end - zoomedStrip.start) / duration) * 100}%`,
-                  backgroundImage: `url("${zoomedStrip.url}")`,
-                  backgroundRepeat: "no-repeat",
-                  backgroundSize: "100% 100%",
-                  backgroundPosition: "center",
-                }}
-              />
-            )}
-
-            {/* Dimmed pre-In region */}
-            <div
-              className="absolute top-0 bottom-0 left-0 bg-[#0D0D0F]/75 pointer-events-none"
-              style={{ width: `${pct(trimIn)}%` }}
-            />
-
-            {/* Dimmed post-Out region */}
-            <div
-              className="absolute top-0 bottom-0 right-0 bg-[#0D0D0F]/75 pointer-events-none"
-              style={{ width: `${100 - pct(trimOut)}%` }}
-            />
-
-            {/* Active trimmed range top & bottom cobalt rails */}
-            <div
-              className="absolute top-0 bottom-0 border-y-2 border-[#2D8CFF] pointer-events-none"
-              style={{
-                left: `${pct(trimIn)}%`,
-                width: `${Math.max(0, pct(trimOut) - pct(trimIn))}%`,
-              }}
-            />
+            </div>
 
             {/* Draggable In Handle */}
             <div
@@ -548,14 +550,14 @@ export function TrimTimeline({
             </div>
           </div>
 
-          {/* Playhead shaft + cap spanning ruler + filmstrip */}
+          {/* Playhead shaft + cap anchored cleanly at the ruler bottom below tick labels */}
           {duration > 0 && (
             <div
-              className="absolute top-0 bottom-0 z-20 pointer-events-none"
+              className="absolute top-[14px] bottom-0 z-20 pointer-events-none"
               style={{ left: `${pct(currentTime)}%` }}
             >
-              <div className="w-2.5 h-2.5 -ml-[5px] bg-[#2D8CFF] border border-[#ECECEF] rotate-45 -mt-0.5 rounded-[1px]" />
-              <div className="w-[1.5px] -ml-[0.75px] h-[calc(100%-6px)] bg-[#ECECEF] shadow-[0_0_4px_rgba(0,0,0,0.9)]" />
+              <div className="w-2.5 h-2.5 -ml-[5px] bg-[#2D8CFF] border border-[#ECECEF] rotate-45 rounded-[1px]" />
+              <div className="w-[1.5px] -ml-[0.75px] h-[calc(100%-8px)] bg-[#ECECEF] shadow-[0_0_4px_rgba(0,0,0,0.9)]" />
             </div>
           )}
         </div>
