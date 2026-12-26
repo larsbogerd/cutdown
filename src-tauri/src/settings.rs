@@ -1,5 +1,6 @@
-use cutdown_core::{FfmpegPaths, Result};
+use cutdown_core::{FfmpegPaths, Result, presets::Preset};
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -41,12 +42,14 @@ pub struct Store {
     pub presets: PathBuf,
     pub capabilities: PathBuf,
     binaries: PathBuf,
+    warnings: Mutex<Vec<String>>,
 }
 
 impl Store {
     pub fn new(app: &AppHandle) -> tauri::Result<Self> {
         let config = app.path().app_config_dir()?;
         Ok(Self {
+            warnings: Default::default(),
             settings: config.join("settings.json"),
             presets: config.join("presets.json"),
             capabilities: app.path().app_cache_dir()?.join("capabilities.json"),
@@ -54,15 +57,59 @@ impl Store {
         })
     }
 
-    pub fn load(&self) -> Result<AppSettings> {
-        match fs::read(&self.settings) {
-            Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(AppSettings::default()),
-            Err(e) => Err(e.into()),
+    fn read_config<T: serde::de::DeserializeOwned + Default>(&self, path: &Path) -> Result<T> {
+        let data = match fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) => return Err(e.into()),
+        };
+        match serde_json::from_slice(&data) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                let mut backup = path.with_added_extension("bad");
+                if fs::symlink_metadata(&backup).is_ok() {
+                    backup = path.with_added_extension(format!("{}.bad", uuid::Uuid::new_v4()));
+                }
+                let message = match fs::rename(path, &backup) {
+                    Ok(()) => format!(
+                        "Could not read {}. Saved the original as {} and loaded defaults.",
+                        path.display(),
+                        backup.display()
+                    ),
+                    Err(e) => format!(
+                        "Could not read {} or move it to a backup. Loaded defaults. {e}",
+                        path.display()
+                    ),
+                };
+                let mut warnings = self.warnings.lock().unwrap();
+                if !warnings.contains(&message) {
+                    warnings.push(message);
+                }
+                Ok(T::default())
+            }
         }
     }
 
+    pub fn warning(&self) -> Option<String> {
+        let warnings = self.warnings.lock().unwrap();
+        (!warnings.is_empty()).then(|| warnings.join(" "))
+    }
+    pub fn load(&self) -> Result<AppSettings> {
+        self.read_config(&self.settings)
+    }
+    pub fn load_presets(&self) -> Result<Vec<Preset>> {
+        self.read_config(&self.presets)
+    }
+
     pub fn save(&self, settings: &AppSettings) -> Result<()> {
+        // Refuse to overwrite an unreadable original if moving it aside failed.
+        match fs::read(&self.settings) {
+            Ok(data) => {
+                serde_json::from_slice::<AppSettings>(&data)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let dir = self.settings.parent().unwrap();
         fs::create_dir_all(dir)?;
         let file = tempfile::NamedTempFile::new_in(dir)?;
@@ -81,6 +128,15 @@ impl Store {
         };
         let ffmpeg = custom(&settings.custom_ffmpeg_path);
         let ffprobe = custom(&settings.custom_ffprobe_path);
+        if let (Some(ffmpeg), Some(ffprobe)) = (&ffmpeg, &ffprobe) {
+            return FfmpegPaths::discover(
+                Some(&FfmpegPaths {
+                    ffmpeg: ffmpeg.clone(),
+                    ffprobe: ffprobe.clone(),
+                }),
+                None,
+            );
+        }
         let resolve = |mut pair: FfmpegPaths| {
             if let Some(path) = &ffmpeg {
                 pair.ffmpeg.clone_from(path);
@@ -105,7 +161,12 @@ impl Store {
                 return Ok(paths);
             }
         }
-        resolve(FfmpegPaths::discover(None, None)?)
+        let paths = FfmpegPaths::discover(None, None)?;
+        if ffmpeg.is_none() && ffprobe.is_none() {
+            Ok(paths)
+        } else {
+            resolve(paths)
+        }
     }
 }
 
@@ -117,15 +178,16 @@ mod tests {
     fn settings_round_trip_and_binary_override() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store {
+            warnings: Default::default(),
             settings: temp.path().join("config/settings.json"),
             presets: temp.path().join("config/presets.json"),
             capabilities: temp.path().join("cache/capabilities.json"),
             binaries: temp.path().join("binaries"),
         };
         assert!(!store.load().unwrap().remember_last_output_folder);
-        let exe = env::current_exe().unwrap();
+        let pair = FfmpegPaths::discover(None, None).unwrap();
         let json = serde_json::json!({
-            "customFfmpegPath": exe, "customFfprobePath": exe,
+            "customFfmpegPath": pair.ffmpeg, "customFfprobePath": pair.ffprobe,
             "rememberLastOutputFolder": true, "lastOutputFolder": "folder #1"
         });
         store
@@ -133,8 +195,38 @@ mod tests {
             .unwrap();
         let mut settings = store.load().unwrap();
         assert_eq!(serde_json::to_value(&settings).unwrap(), json);
-        assert_eq!(store.discover(&settings).unwrap().ffmpeg, exe);
+        assert_eq!(store.discover(&settings).unwrap().ffmpeg, pair.ffmpeg);
         settings.custom_ffprobe_path = Some("missing-ffprobe".into());
         assert!(store.discover(&settings).is_err());
+    }
+
+    #[test]
+    fn corrupt_settings_and_presets_are_preserved_with_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store {
+            settings: temp.path().join("settings.json"),
+            presets: temp.path().join("presets.json"),
+            capabilities: temp.path().join("capabilities.json"),
+            binaries: temp.path().join("binaries"),
+            warnings: Default::default(),
+        };
+        assert!(store.warning().is_none());
+        for path in [&store.settings, &store.presets] {
+            fs::write(path, b"{bad").unwrap();
+        }
+        assert!(!store.load().unwrap().remember_last_output_folder);
+        assert!(store.load_presets().unwrap().is_empty());
+        for path in [&store.settings, &store.presets] {
+            assert_eq!(fs::read(path.with_added_extension("bad")).unwrap(), b"{bad");
+            assert!(!path.exists());
+            assert!(store.warning().unwrap().contains(&*path.to_string_lossy()));
+        }
+        fs::write(&store.settings, b"broken again").unwrap();
+        store.load().unwrap();
+        assert_eq!(
+            fs::read(store.settings.with_added_extension("bad")).unwrap(),
+            b"{bad"
+        );
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
     }
 }

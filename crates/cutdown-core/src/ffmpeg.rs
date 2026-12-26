@@ -4,7 +4,42 @@ use std::{
     env,
     ffi::OsStr,
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
+use wait_timeout::ChildExt;
+
+pub fn new_std_command(program: &Path) -> std::process::Command {
+    let cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    let cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = cmd;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd
+    };
+    cmd
+}
+
+pub fn new_tokio_command(program: &Path) -> tokio::process::Command {
+    new_std_command(program).into()
+}
+
+pub(crate) fn succeeds(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    let mut child = cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    match child.wait_timeout(timeout) {
+        Ok(Some(status)) => Ok(status.success()),
+        result => {
+            let _ = child.kill();
+            let _ = child.wait();
+            result?;
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,7 +91,13 @@ impl FfmpegPaths {
                     return None;
                 }
             }
-            std::path::absolute(path).ok()
+            let path = std::path::absolute(path).ok()?;
+            succeeds(
+                new_std_command(&path).arg("-version").stdout(Stdio::null()),
+                Duration::from_secs(3),
+            )
+            .ok()?
+            .then_some(path)
         }
         Some(Self {
             ffmpeg: executable(&self.ffmpeg)?,
@@ -71,12 +112,63 @@ pub(crate) fn command_log(program: &Path, args: &[impl AsRef<OsStr>]) -> String 
         .chain(args.iter().map(AsRef::as_ref))
         .map(|s| {
             let s = s.to_string_lossy();
-            if s.contains([' ', '"', '\'', '\n', '\t']) {
-                format!("{s:?}")
+            if s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_./:=+-".contains(&c))
+            {
+                format!("'{}'", s.replace('\'', "'\\''"))
             } else {
                 s.into_owned()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn logs_quote_shell_metacharacters() {
+        assert_eq!(
+            command_log(
+                Path::new("ffmpeg"),
+                &["-map", "[a];$x", "a'b", "#", "x_1./:=+-", ""]
+            ),
+            r#"ffmpeg -map '[a];$x' 'a'\''b' '#' x_1./:=+- ''"#
+        );
+    }
+
+    #[test]
+    fn rejects_broken_bundle_and_discovers_working_pair() {
+        let d = tempfile::tempdir().unwrap();
+        let broken = FfmpegPaths::in_dir(d.path());
+        for path in [&broken.ffmpeg, &broken.ffprobe] {
+            std::fs::write(path, b"not a program").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        assert!(broken.checked().is_none());
+        assert_ne!(
+            FfmpegPaths::discover(None, Some(d.path())).unwrap().ffmpeg,
+            broken.ffmpeg
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn nonzero_version_is_unavailable() {
+        let path = PathBuf::from("/usr/bin/false");
+        assert!(
+            FfmpegPaths {
+                ffmpeg: path.clone(),
+                ffprobe: path
+            }
+            .checked()
+            .is_none()
+        );
+    }
 }

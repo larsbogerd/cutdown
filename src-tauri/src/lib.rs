@@ -16,6 +16,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_bootstrap,
+            commands::reprobe_capabilities,
+            commands::clear_preview_cache,
             commands::probe_clip,
             commands::prepare_preview,
             commands::estimate_export_cmd,

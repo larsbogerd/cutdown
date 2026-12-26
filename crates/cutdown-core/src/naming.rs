@@ -70,24 +70,32 @@ pub fn private_part(destination: &Path) -> Result<(tempfile::TempDir, PathBuf)> 
 /// if it already exists. On filesystems without hard-link support (e.g. exFAT/FAT32),
 /// fall back to an exclusive `create_new` copy so an existing file is never clobbered.
 pub fn publish_atomic_no_overwrite(part: &Path, destination: &Path) -> io::Result<()> {
-    match fs::hard_link(part, destination) {
+    publish_with_link(part, destination, fs::hard_link(part, destination))
+}
+
+fn publish_with_link(part: &Path, destination: &Path, link: io::Result<()>) -> io::Result<()> {
+    match link {
         Ok(()) => {
             // Publication has committed. The temp directory guard also retries cleanup.
             let _ = fs::remove_file(part);
             Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::StorageFull | io::ErrorKind::NotFound
+            ) =>
+        {
             let mut src = fs::File::open(part)?;
             let mut dst = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(destination)?;
-            if let Err(copy_err) = io::copy(&mut src, &mut dst) {
+            if let Err(copy_err) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
                 drop(dst);
                 let _ = fs::remove_file(destination);
                 return Err(copy_err);
             }
-            dst.sync_all()?;
             drop(dst);
             drop(src);
             let _ = fs::remove_file(part);
@@ -112,6 +120,22 @@ mod tests {
             d.path().join("a.b_cutdown_3.mp4")
         );
     }
+    #[test]
+    fn denied_hard_link_uses_exclusive_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let part = d.path().join("part");
+        let dest = d.path().join("out");
+        fs::write(&part, b"first").unwrap();
+        let denied =
+            || publish_with_link(&part, &dest, Err(io::ErrorKind::PermissionDenied.into()));
+        denied().unwrap();
+        assert!(!part.exists());
+        fs::write(&part, b"second").unwrap();
+        assert_eq!(denied().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"first");
+        assert_eq!(fs::read(&part).unwrap(), b"second");
+    }
+
     #[test]
     fn racing_publication_cannot_clobber() {
         let d = tempfile::tempdir().unwrap();

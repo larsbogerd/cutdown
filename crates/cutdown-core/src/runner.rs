@@ -5,25 +5,65 @@ use crate::{
     *,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::Stdio,
     time::Instant,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::Command,
-};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 pub use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Log {
     commands: Vec<String>,
-    stderr: String,
+    stderr: StderrTail,
 }
+const LOG_LIMIT: usize = 256 * 1024;
+const TRUNCATED: &str = "[… earlier FFmpeg output truncated …]\n";
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+impl StderrTail {
+    fn append(&mut self, data: &[u8]) {
+        let excess = (self.bytes.len() + data.len()).saturating_sub(LOG_LIMIT);
+        self.truncated |= excess > 0;
+        self.bytes.drain(..excess.min(self.bytes.len()));
+        self.bytes
+            .extend(&data[data.len().saturating_sub(LOG_LIMIT)..]);
+    }
+    fn text(&mut self) -> String {
+        let s = String::from_utf8_lossy(self.bytes.make_contiguous());
+        if self.truncated || s.len() > LOG_LIMIT {
+            let start = s.ceil_char_boundary(s.len().saturating_sub(LOG_LIMIT - TRUNCATED.len()));
+            format!("{TRUNCATED}{}", &s[start..])
+        } else {
+            s.into_owned()
+        }
+    }
+}
+
+fn output_extension(path: &Path, extension: &str) -> PathBuf {
+    const VIDEO: &[&str] = &[
+        "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "m2ts", "flv", "wmv",
+    ];
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| VIDEO.iter().any(|v| ext.eq_ignore_ascii_case(v)))
+    {
+        path.with_extension(extension)
+    } else {
+        path.with_added_extension(extension)
+    }
+}
+
 struct Run<'a, F> {
+    rejected: &'a mut (dyn FnMut(&str) + Send),
     paths: &'a FfmpegPaths,
     token: &'a CancellationToken,
     callback: F,
@@ -41,7 +81,21 @@ pub async fn run_export(
     token: &CancellationToken,
     progress: impl FnMut(ExportProgress),
 ) -> Result<ExportResult> {
+    run_export_with_rejection(paths, plan, destination, caps, token, progress, |_| {}).await
+}
+
+/// Report driver rejection even when software fallback subsequently succeeds.
+pub async fn run_export_with_rejection(
+    paths: &FfmpegPaths,
+    plan: &ExportPlan,
+    destination: &Path,
+    caps: &HardwareCapabilities,
+    token: &CancellationToken,
+    progress: impl FnMut(ExportProgress),
+    mut rejected: impl FnMut(&str) + Send,
+) -> Result<ExportResult> {
     let mut run = Run {
+        rejected: &mut rejected,
         paths,
         token,
         callback: progress,
@@ -52,7 +106,7 @@ pub async fn run_export(
     let mut plan = plan.clone();
     let outcome = run.execute(&mut plan, destination, caps).await;
     let command = run.log.commands.join("\n");
-    let stderr = run.log.stderr;
+    let stderr = run.log.stderr.text();
     match outcome {
         Err(e) => Err(e.with_log(command, stderr)),
         Ok((output_path, size_bytes)) => Ok(ExportResult {
@@ -81,57 +135,34 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         caps: &HardwareCapabilities,
     ) -> Result<(PathBuf, u64)> {
         self.check()?;
-        let desired = std::path::absolute(destination)?.with_extension(plan.container.extension());
+        let desired = output_extension(
+            &std::path::absolute(destination)?,
+            plan.container.extension(),
+        );
         let reserved = HashSet::from([std::path::absolute(plan.input())?]);
         for attempt in 1..=3 {
             self.attempt = attempt;
             self.check()?;
             let mut output = available_path(&desired, &reserved)?;
             let (dir, part) = private_part(&output)?;
-            let mut failed = None;
-            for pass in 1..=plan.passes {
-                self.check()?;
-                if let Err(error) = self.encode(plan, &part, pass).await {
-                    failed = Some(error);
-                    break;
+            let size = match self.attempt(plan, &part, caps).await {
+                Ok(Some(size)) => size,
+                Ok(None) => continue,
+                Err(error) => {
+                    if plan.is_hardware() && error.kind == ErrorKind::HardwareRejected {
+                        (self.rejected)(&plan.estimate.encoder);
+                    }
+                    if plan.is_hardware()
+                        && attempt < 3
+                        && caps.supports(plan.codec().software_encoder())
+                        && !matches!(error.kind, ErrorKind::DiskFull | ErrorKind::Cancelled)
+                    {
+                        plan.use_software(caps)?;
+                        continue;
+                    }
+                    return Err(error);
                 }
-            }
-            self.check()?;
-            if let Some(error) = failed {
-                if plan.is_hardware()
-                    && attempt < 3
-                    && caps.supports(plan.codec().software_encoder())
-                    && error.kind == ErrorKind::HardwareRejected
-                {
-                    plan.use_software(caps)?;
-                    continue;
-                }
-                return Err(error);
-            }
-            let size = fs::metadata(&part)?.len();
-            if let Some(t) = plan.estimate.target_bytes
-                && size >= t
-            {
-                if attempt == 3 {
-                    return Err(CutdownError::infeasible());
-                }
-                let video = self.video_bytes(&part).await?;
-                if video == 0 || video > size || size - video >= t - 1 {
-                    return Err(CutdownError::infeasible());
-                }
-                let gross = u128::from(size) * 10 > u128::from(t) * 11;
-                if (gross || attempt >= 2)
-                    && (plan.is_hardware()
-                        || plan.estimate.encoder == "libx264" && plan.passes == 1)
-                    && caps.supports(plan.codec().software_encoder())
-                {
-                    plan.use_software(caps)?;
-                } else {
-                    plan.backoff(size, video)?;
-                }
-                continue;
-            }
-            self.validate(plan, &part).await?;
+            };
             loop {
                 self.check()?;
                 match publish_atomic_no_overwrite(&part, &output) {
@@ -156,11 +187,49 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         }
         Err(CutdownError::infeasible())
     }
+    // None means the output exceeded the limit and the next attempt has been replanned.
+    async fn attempt(
+        &mut self,
+        plan: &mut ExportPlan,
+        part: &Path,
+        caps: &HardwareCapabilities,
+    ) -> Result<Option<u64>> {
+        for pass in 1..=plan.passes {
+            self.check()?;
+            self.encode(plan, part, pass).await?;
+        }
+        self.check()?;
+        let size = fs::metadata(part)?.len();
+        if let Some(t) = plan.estimate.target_bytes
+            && size >= t
+        {
+            if self.attempt == 3 {
+                return Err(CutdownError::infeasible());
+            }
+            let video = self.video_bytes(part).await?;
+            if video == 0 || video > size || size - video >= t - 1 {
+                return Err(CutdownError::infeasible());
+            }
+            let gross = u128::from(size) * 10 > u128::from(t) * 11;
+            if (gross || self.attempt >= 2)
+                && (plan.is_hardware() || plan.estimate.encoder == "libx264" && plan.passes == 1)
+                && caps.supports(plan.codec().software_encoder())
+            {
+                plan.use_software(caps)?;
+            } else {
+                plan.backoff(size, video)?;
+            }
+            return Ok(None);
+        }
+        self.validate(plan, part).await?;
+        Ok(Some(size))
+    }
+
     async fn encode(&mut self, plan: &ExportPlan, part: &Path, pass: u8) -> Result<()> {
         let args = plan.ffmpeg_args(part, pass)?;
         let command = command_log(&self.paths.ffmpeg, &args);
         self.log.commands.push(command.clone());
-        let mut child = Command::new(&self.paths.ffmpeg)
+        let mut child = ffmpeg::new_tokio_command(&self.paths.ffmpeg)
             .args(args)
             .current_dir(part.parent().unwrap())
             .kill_on_drop(true)
@@ -170,8 +239,18 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
             .spawn()?;
         let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut stderr = child.stderr.take().unwrap();
-        let mut bytes = Vec::new();
-        let drain = async { stderr.read_to_end(&mut bytes).await };
+        let mut tail = StderrTail::default();
+        let drain = async {
+            let mut buf = [0; 8192];
+            loop {
+                let n = stderr.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok::<_, io::Error>(());
+                }
+                self.log.stderr.append(&buf[..n]);
+                tail.append(&buf[..n]);
+            }
+        };
         let token = self.token;
         let watch = async {
             let mut progress = ProgressParser::default();
@@ -191,13 +270,11 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
             }
         };
         let (status, read) = tokio::join!(watch, drain);
-        let text = String::from_utf8_lossy(&bytes);
-        self.log.stderr.push_str(&text);
         read?;
         if !status?.success() {
             return Err(CutdownError::from_ffmpeg(
                 command,
-                text.into_owned(),
+                tail.text(),
                 plan.is_hardware(),
             ));
         }
@@ -213,14 +290,14 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         args.push(part.into());
         let command = command_log(&self.paths.ffprobe, &args);
         self.log.commands.push(command.clone());
-        let mut cmd = Command::new(&self.paths.ffprobe);
+        let mut cmd = ffmpeg::new_tokio_command(&self.paths.ffprobe);
         cmd.args(args).kill_on_drop(true).stdin(Stdio::null());
         let result = tokio::select! {
             _=self.token.cancelled()=>return Err(CutdownError::cancelled()),
             output=cmd.output()=>output?,
         };
         let text = String::from_utf8_lossy(&result.stderr);
-        self.log.stderr.push_str(&text);
+        self.log.stderr.append(&result.stderr);
         if !result.status.success() || !text.trim().is_empty() {
             return Err(CutdownError::from_ffmpeg(command, text.into_owned(), false));
         }
@@ -343,5 +420,36 @@ impl ProgressParser {
             _ => {}
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_replaces_video_extensions() {
+        for (name, expected) in [
+            ("Match 1.2 highlights", "Match 1.2 highlights.mp4"),
+            ("test.MKV", "test.mp4"),
+            ("test", "test.mp4"),
+            ("a.b.M2TS", "a.b.mp4"),
+        ] {
+            assert_eq!(
+                output_extension(Path::new(name), "mp4"),
+                Path::new(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn stderr_preserves_bounded_unicode_tail_across_attempts() {
+        let mut tail = StderrTail::default();
+        tail.append(b"initial");
+        assert_eq!(tail.text(), "initial");
+        tail.append("é".repeat(LOG_LIMIT).as_bytes());
+        tail.append(b"final");
+        let text = tail.text();
+        assert!(text.starts_with(TRUNCATED) && text.ends_with("final"));
+        assert!(text.len() <= LOG_LIMIT && !text.contains("initial"));
     }
 }

@@ -1,15 +1,21 @@
+use crate::ffmpeg::{new_std_command, succeeds};
 use crate::{FfmpegPaths, QualityStop, Result, planner::quality_args};
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Seek},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::Duration,
 };
-use wait_timeout::ChildExt;
+const SOFTWARE_TIMEOUT: Duration = Duration::from_secs(8);
+const HARDWARE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,26 +101,16 @@ fn save(path: &Path, cache: &Cache) -> Result<()> {
     write_json(path, cache)
 }
 
-fn succeeds(cmd: &mut Command) -> bool {
-    let Ok(mut child) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn() else {
-        return false;
-    };
-    match child.wait_timeout(Duration::from_secs(3)) {
-        Ok(Some(status)) => status.success(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-    }
-}
 fn version(binary: &Path) -> Option<String> {
     let mut file = tempfile::tempfile().ok()?;
     if !succeeds(
-        Command::new(binary)
+        new_std_command(binary)
             .arg("-version")
             .stdout(file.try_clone().ok()?),
-    ) {
+        SOFTWARE_TIMEOUT,
+    )
+    .ok()?
+    {
         return None;
     }
     file.rewind().ok()?;
@@ -124,75 +120,117 @@ fn version(binary: &Path) -> Option<String> {
 }
 
 const PQ: &str = "nullsrc=s=256x256:r=24:d=0.1,format=yuv420p10le,geq=lum='64+659*X/255':cb=512:cr=512,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084";
-fn probe(binary: &Path, device: Option<&Path>, input: &str, args: &[String]) -> bool {
-    let mut cmd = Command::new(binary);
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-    if let Some(path) = device {
-        cmd.arg("-vaapi_device").arg(path);
-    }
-    succeeds(
-        cmd.args(["-f", "lavfi", "-i", input, "-frames:v", "1", "-an"])
-            .args(args)
-            .args(["-f", "null", "-"])
-            .stdout(Stdio::null()),
-    )
+struct Probes<'a> {
+    binary: &'a Path,
+    timed_out: AtomicBool,
 }
 
-fn check_encoder(binary: &Path, name: &str, device: Option<&Path>) -> Option<EncoderSupport> {
-    let test = |ten_bit: bool, extra: &[String]| {
-        let mut args = vec!["-c:v".into(), name.to_string()];
-        if name.ends_with("_videotoolbox") {
-            args.extend(["-allow_sw".into(), "0".into()]);
+impl Probes<'_> {
+    fn probe(
+        &self,
+        timeout: Duration,
+        device: Option<&Path>,
+        input: &str,
+        args: &[String],
+    ) -> bool {
+        let mut cmd = new_std_command(self.binary);
+        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        if let Some(path) = device {
+            cmd.arg("-vaapi_device").arg(path);
         }
-        if name.starts_with("prores") {
-            args.extend(["-profile:v".into(), "standard".into()]);
-        } else {
-            let pix = if ten_bit { "p010le" } else { "nv12" };
-            if device.is_some() {
-                args.extend(["-vf".into(), format!("format={pix},hwupload")]);
-            } else if name.contains('_') || ten_bit {
-                args.extend(["-pix_fmt".into(), pix.into()]);
-            }
-            if ten_bit && name.starts_with("hevc") {
-                args.extend(["-profile:v".into(), "main10".into()]);
-            }
-        }
-        args.extend_from_slice(extra);
-        probe(
-            binary,
-            device,
-            if ten_bit {
-                PQ
-            } else {
-                "color=black:s=256x256:d=0.1"
-            },
-            &args,
+        succeeds(
+            cmd.args(["-f", "lavfi", "-i", input, "-frames:v", "1", "-an"])
+                .args(args)
+                .args(["-f", "null", "-"])
+                .stdout(Stdio::null()),
+            timeout,
         )
-    };
-    if !test(false, &[]) {
-        return None;
+        .unwrap_or_else(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                self.timed_out.store(true, Ordering::Relaxed);
+            }
+            false
+        })
     }
-    let software = !name.contains('_') || name == "prores_ks";
-    let quality = software
-        || name.starts_with("prores")
-        || test(false, &quality_args(name, QualityStop::High));
-    let main10 = (name.starts_with("hevc_") || name.starts_with("av1_")) && test(true, &[]);
-    let cbr = name == "hevc_videotoolbox"
-        && test(
-            false,
-            &[
-                "-b:v".into(),
-                "1000000".into(),
-                "-constant_bit_rate".into(),
-                "1".into(),
-            ],
-        );
-    Some(EncoderSupport {
-        quality,
-        main10,
-        cbr,
-        device: device.map(Path::to_owned),
-    })
+
+    fn check_encoder(&self, name: &str, device: Option<&Path>) -> Option<EncoderSupport> {
+        let software = !name.contains('_') || name == "prores_ks";
+        let test = |ten_bit: bool, extra: &[String]| {
+            let mut args = vec!["-c:v".into(), name.to_string()];
+            if name.ends_with("_videotoolbox") {
+                args.extend(["-allow_sw".into(), "0".into()]);
+            }
+            if name.starts_with("prores") {
+                args.extend(["-profile:v".into(), "standard".into()]);
+            } else {
+                let pix = if ten_bit { "p010le" } else { "nv12" };
+                if device.is_some() {
+                    args.extend(["-vf".into(), format!("format={pix},hwupload")]);
+                } else if name.contains('_') || ten_bit {
+                    args.extend(["-pix_fmt".into(), pix.into()]);
+                }
+                if ten_bit && name.starts_with("hevc") {
+                    args.extend(["-profile:v".into(), "main10".into()]);
+                }
+            }
+            args.extend_from_slice(extra);
+            self.probe(
+                if software {
+                    SOFTWARE_TIMEOUT
+                } else {
+                    HARDWARE_TIMEOUT
+                },
+                device,
+                if ten_bit {
+                    PQ
+                } else {
+                    "color=black:s=256x256:d=0.1"
+                },
+                &args,
+            )
+        };
+        if !test(false, &[]) {
+            return None;
+        }
+
+        let quality = software
+            || name.starts_with("prores")
+            || test(false, &quality_args(name, QualityStop::High));
+        let main10 = (name.starts_with("hevc_") || name.starts_with("av1_")) && test(true, &[]);
+        let cbr = name == "hevc_videotoolbox"
+            && test(
+                false,
+                &[
+                    "-b:v".into(),
+                    "1000000".into(),
+                    "-constant_bit_rate".into(),
+                    "1".into(),
+                ],
+            );
+        Some(EncoderSupport {
+            quality,
+            main10,
+            cbr,
+            device: device.map(Path::to_owned),
+        })
+    }
+    fn tone_map(&self) -> ToneMapStrategy {
+        [
+            ToneMapStrategy::PerceptualScale,
+            ToneMapStrategy::Libplacebo,
+            ToneMapStrategy::ZscaleTonemap,
+        ]
+        .into_iter()
+        .find(|s| {
+            self.probe(
+                HARDWARE_TIMEOUT,
+                None,
+                PQ,
+                &["-vf".into(), s.filter().unwrap()],
+            )
+        })
+        .unwrap_or_default()
+    }
 }
 fn render_nodes() -> Vec<PathBuf> {
     let mut devices: Vec<_> = fs::read_dir("/dev/dri")
@@ -208,6 +246,9 @@ fn render_nodes() -> Vec<PathBuf> {
 
 /// Synchronous, bounded live checks. Pass a JSON file path for persistent caching.
 pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> HardwareCapabilities {
+    // Separate callers (including concurrent test cases) share the same probe budget.
+    static PROBE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PROBE_LOCK.lock().unwrap();
     let binary = &paths.ffmpeg;
     let version = version(binary).unwrap_or_default();
     let modified = fs::metadata(binary).and_then(|m| m.modified()).ok();
@@ -249,45 +290,55 @@ pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> Har
             names.extend(["h264_vaapi", "hevc_vaapi", "av1_vaapi"]);
         }
     }
-    let caps = thread::scope(|scope| {
-        let tone = scope.spawn(|| {
-            [
-                ToneMapStrategy::PerceptualScale,
-                ToneMapStrategy::Libplacebo,
-                ToneMapStrategy::ZscaleTonemap,
-            ]
-            .into_iter()
-            .find(|s| probe(binary, None, PQ, &["-vf".into(), s.filter().unwrap()]))
-            .unwrap_or_default()
-        });
-        let checks: Vec<_> = names
-            .into_iter()
-            .map(|name| {
-                let devices = &devices;
-                scope.spawn(move || {
-                    let support = if name.ends_with("_vaapi") {
-                        devices
-                            .iter()
-                            .find_map(|device| check_encoder(binary, name, Some(device)))
-                    } else {
-                        check_encoder(binary, name, None)
-                    };
-                    support.map(|s| (name.to_string(), s))
-                })
-            })
-            .collect();
-        let encoders = checks
-            .into_iter()
-            .filter_map(|t| t.join().ok().flatten())
-            .collect();
-        HardwareCapabilities {
-            encoders,
-            tone_map: tone.join().unwrap_or_default(),
-            version,
+    let probes = Probes {
+        binary,
+        timed_out: AtomicBool::new(false),
+    };
+    // Share the same four slots with the tone mapper. Never hold the work lock during a probe.
+    enum Task {
+        Encoder(&'static str),
+        ToneMap,
+    }
+    let pending = Mutex::new(names.into_iter().map(Task::Encoder).chain([Task::ToneMap]));
+    let caps = Mutex::new(HardwareCapabilities {
+        version,
+        ..Default::default()
+    });
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let task = pending.lock().unwrap().next();
+                    match task {
+                        Some(Task::Encoder(name)) => {
+                            let support = if name.ends_with("_vaapi") {
+                                devices
+                                    .iter()
+                                    .find_map(|device| probes.check_encoder(name, Some(device)))
+                            } else {
+                                probes.check_encoder(name, None)
+                            };
+                            if let Some(support) = support {
+                                caps.lock()
+                                    .unwrap()
+                                    .encoders
+                                    .insert(name.to_owned(), support);
+                            }
+                        }
+                        Some(Task::ToneMap) => {
+                            let tone_map = probes.tone_map();
+                            caps.lock().unwrap().tone_map = tone_map;
+                        }
+                        None => break,
+                    }
+                }
+            });
         }
     });
+    let caps = caps.into_inner().unwrap();
     if let (Some(file), Some(modified)) = (cache_file, modified)
         && !caps.version.is_empty()
+        && !probes.timed_out.load(Ordering::Relaxed)
     {
         let _ = save(
             file,
@@ -299,4 +350,33 @@ pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> Har
         );
     }
     caps
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn timed_out_hardware_does_not_cache_partial_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = FfmpegPaths::in_dir(dir.path());
+        let file = dir.path().join("capabilities.json");
+        fs::write(
+            &paths.ffmpeg,
+            br#"#!/bin/sh
+case "$*" in
+    -version) echo fake ;;
+    *h264_videotoolbox*|*h264_nvenc*) exec sleep 10 ;;
+    *libx265*) exit 0 ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&paths.ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+        let caps = probe_capabilities(&paths, Some(&file));
+        assert!(caps.supports("libx265"));
+        assert!(!caps.version.is_empty());
+        assert!(!file.exists());
+    }
 }

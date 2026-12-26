@@ -109,11 +109,11 @@ pub enum QualityStop {
     High,
     NearLossless,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RateControl {
     Quality(QualityStop),
-    FitToSize { target_mb: u64, max_quality: bool },
+    FitToSize { target_mb: f64, max_quality: bool },
     TargetBitrate { video_kbps: u32 },
 }
 impl Default for RateControl {
@@ -149,12 +149,23 @@ pub enum CropAspectPreset {
     Ratio4x3,
     Ratio4x5,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioTrackMode {
+    First,
+    All,
+    #[default]
+    Explicit,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AudioSelection {
     Mute,
     Tracks {
         audio_indices: Vec<usize>,
+        #[serde(default)]
+        track_mode: AudioTrackMode,
         mix_down: bool,
         sample_rate: MatchOr<u32>,
         channels: MatchOr<u32>,
@@ -164,7 +175,8 @@ pub enum AudioSelection {
 impl Default for AudioSelection {
     fn default() -> Self {
         Self::Tracks {
-            audio_indices: vec![0],
+            audio_indices: vec![],
+            track_mode: AudioTrackMode::First,
             mix_down: true,
             sample_rate: MatchOr::MatchSource,
             channels: MatchOr::MatchSource,

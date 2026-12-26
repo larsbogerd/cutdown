@@ -1,3 +1,4 @@
+mod cache;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -6,6 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use cache::{BUDGET, Launch};
+use cutdown_core::ffmpeg::new_tokio_command;
 use cutdown_core::{CancellationToken, CutdownError, HardwareCapabilities, MediaInfo, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +59,8 @@ pub struct PreviewSession {
     frame_base_url: String,
     filmstrip_url: String,
     audio_tracks: Vec<PreviewAudioTrackUrl>,
+    crop_width: u32,
+    crop_height: u32,
     source_width: u32,
     source_height: u32,
     preview_width: u32,
@@ -96,7 +101,13 @@ fn strategy(media: &MediaInfo) -> PreviewStrategy {
         && !v.is_hdr
         && v.bit_depth == Some(8)
         && matches!(v.pixel_format.as_str(), "yuv420p" | "yuvj420p" | "nv12");
-    let hevc = mac && v.codec == "hevc" && matches!(v.bit_depth, Some(8 | 10));
+    let hevc = mac
+        && v.codec == "hevc"
+        && matches!(v.bit_depth, Some(8 | 10))
+        && matches!(
+            v.pixel_format.as_str(),
+            "yuv420p" | "yuv420p10le" | "p010le" | "nv12"
+        );
     if !h264 && !hevc {
         return PreviewStrategy::Proxy;
     }
@@ -124,6 +135,8 @@ fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
 struct Session {
     id: String,
     dir: TempDir,
+    _launch: Arc<Launch>,
+    server: std::sync::Weak<Server>,
     media: MediaInfo,
     ffmpeg: PathBuf,
     video: PathBuf,
@@ -154,10 +167,36 @@ pub struct PreviewManager {
     origin: String,
     shutdown: CancellationToken,
     live_sessions: TaskTracker,
+    launch: Arc<Launch>,
 }
 
 impl PreviewManager {
-    pub async fn new() -> Result<Self> {
+    pub async fn new(cache_root: PathBuf) -> Result<Self> {
+        Self::new_in(&cache_root).await
+    }
+
+    async fn new_in(cache_root: &FsPath) -> Result<Self> {
+        let launch = Arc::new(Launch::new(cache_root)?);
+        let mut origins = vec![
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ];
+        if cfg!(debug_assertions) {
+            origins.extend(["http://localhost:1420", "http://127.0.0.1:1420"]);
+        }
+        let cors = CorsLayer::new()
+            .allow_origin(tower_http::cors::AllowOrigin::list(
+                origins.into_iter().map(header::HeaderValue::from_static),
+            ))
+            .allow_methods([Method::GET, Method::HEAD])
+            .allow_headers([header::RANGE])
+            .expose_headers([
+                header::CONTENT_RANGE,
+                header::ACCEPT_RANGES,
+                header::CONTENT_LENGTH,
+            ]);
+
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let origin = format!("http://{addr}");
@@ -168,7 +207,7 @@ impl PreviewManager {
         });
         let router = Router::new()
             .route("/session/{id}/{*resource}", get(serve))
-            .layer(CorsLayer::permissive())
+            .layer(cors)
             .with_state(server.clone());
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
@@ -185,7 +224,12 @@ impl PreviewManager {
             origin,
             shutdown,
             live_sessions: TaskTracker::new(),
+            launch,
         })
+    }
+
+    pub fn clear_cache(&self) -> u64 {
+        self.server.sessions.lock().unwrap().trim(0, 1)
     }
 
     pub fn shutdown(&self) {
@@ -216,13 +260,18 @@ impl PreviewManager {
         ffmpeg: PathBuf,
         media: MediaInfo,
         caps: HardwareCapabilities,
+        force_proxy: bool,
         notify: impl FnOnce(PreviewReadyEvent) + Send + 'static,
     ) -> Result<PreviewSession> {
         let lifetime = self.live_sessions.token();
         if token.is_cancelled() {
             return Err(CutdownError::cancelled());
         }
-        let mut strategy = strategy(&media);
+        let mut strategy = if force_proxy {
+            PreviewStrategy::Proxy
+        } else {
+            strategy(&media)
+        };
         // The public probe doesn't expose the sample entry tag. WKWebView
         // rejects hev1, so retag it via the same lossless remux as MKV.
         if strategy == PreviewStrategy::Direct
@@ -232,6 +281,17 @@ impl PreviewManager {
                 .is_ok_and(|m| is_hvc1(&m.bytes).unwrap_or(false))
         {
             strategy = PreviewStrategy::Remux;
+        }
+        if strategy == PreviewStrategy::Remux {
+            let root = self.launch.dir.path().to_owned();
+            let available = tokio::task::spawn_blocking(move || {
+                cache::free_space_bytes(&root).unwrap_or_default()
+            })
+            .await
+            .map_err(io::Error::other)?;
+            if !cache::can_remux(media.size_bytes, available) {
+                strategy = PreviewStrategy::Proxy;
+            }
         }
         let conversion = if media.video.is_hdr {
             match caps.tone_map.filter() {
@@ -248,7 +308,7 @@ impl PreviewManager {
         };
         let dir = tempfile::Builder::new()
             .prefix("cutdown-preview-")
-            .tempdir()?;
+            .tempdir_in(self.launch.dir.path())?;
         let id = Uuid::new_v4().simple().to_string();
         let url = |name: &str| {
             format!(
@@ -278,6 +338,8 @@ impl PreviewManager {
                     url: url(&format!("audio/{}", a.audio_index)),
                 })
                 .collect(),
+            crop_width: media.video.crop_width,
+            crop_height: media.video.crop_height,
             source_width: width,
             source_height: height,
             preview_width,
@@ -293,11 +355,9 @@ impl PreviewManager {
                 dir.path().join("video.mp4")
             },
             audio: media.audio_tracks.iter().map(|_| OnceCell::new()).collect(),
-            solo: if strategy == PreviewStrategy::Proxy {
-                Vec::new()
-            } else {
-                media.audio_tracks.iter().map(|_| OnceCell::new()).collect()
-            },
+            solo: media.audio_tracks.iter().map(|_| OnceCell::new()).collect(),
+            _launch: self.launch.clone(),
+            server: Arc::downgrade(&self.server),
             id,
             dir,
             media,
@@ -313,12 +373,8 @@ impl PreviewManager {
             if token.is_cancelled() {
                 return Err(CutdownError::cancelled());
             }
-            if sessions.recent.len() == 3
-                && let Some(old) = sessions.recent.pop_front()
-            {
-                old.evicted.cancel();
-            }
             sessions.recent.push_back(session.clone());
+            sessions.trim(BUDGET, 3);
         }
         match strategy {
             PreviewStrategy::Direct => {}
@@ -356,7 +412,7 @@ impl Drop for PreviewManager {
 
 impl Session {
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.ffmpeg);
+        let mut cmd = new_tokio_command(&self.ffmpeg);
         cmd.kill_on_drop(true)
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
         cmd
@@ -419,7 +475,7 @@ impl Session {
             "-map",
             &format!("0:{}", self.media.video.stream_index),
             "-map",
-            if size.is_some() { "0:a:0?" } else { "0:a?" },
+            "0:a?",
             "-c:v",
             encoder,
         ]);
@@ -453,22 +509,39 @@ impl Session {
                 "-color_trc",
                 "bt709",
             ]);
-            if let Some(track) = self.media.audio_tracks.first() {
-                encode_audio(&mut cmd, 0, &track.codec);
-            }
-        } else {
-            if self.media.video.codec == "hevc" {
-                cmd.args(["-tag:v", "hvc1"]);
-            }
-            for track in &self.media.audio_tracks {
-                encode_audio(&mut cmd, track.audio_index, &track.codec);
-            }
+        } else if self.media.video.codec == "hevc" {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+        for track in &self.media.audio_tracks {
+            encode_audio(&mut cmd, track.audio_index, &track.codec);
         }
         // Never expose an incomplete moov atom, including during hardware fallback.
-        let temp = self.dir.path().join("encoding.mp4");
+        let temp = self.temp_output(".mp4")?;
         cmd.args(["-movflags", "+faststart"]).arg(&temp);
         self.execute(&mut cmd, token).await?;
-        tokio::fs::rename(temp, &self.video).await?;
+        self.commit(temp, &self.video)
+    }
+
+    fn temp_output(&self, suffix: &str) -> Result<tempfile::TempPath> {
+        Ok(tempfile::Builder::new()
+            .suffix(suffix)
+            .tempfile_in(self.dir.path())?
+            .into_temp_path())
+    }
+
+    fn commit(&self, temp: tempfile::TempPath, dest: &FsPath) -> Result<()> {
+        let server = self.server.upgrade().ok_or_else(CutdownError::cancelled)?;
+        let mut sessions = server.sessions.lock().unwrap();
+        sessions.trim(BUDGET, 3);
+        if self.evicted.is_cancelled() {
+            return Err(CutdownError::cancelled());
+        }
+        if self.bytes() > BUDGET {
+            return Err(CutdownError::new(
+                "This preview exceeds the 10 GiB cache limit.",
+            ));
+        }
+        temp.persist(dest).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -481,8 +554,10 @@ impl Session {
                     .args(["-vn", "-map", &format!("0:a:{index}")]);
                 encode_audio(&mut cmd, 0, &self.media.audio_tracks[index].codec);
                 let path = self.dir.path().join(format!("track-{index}.m4a"));
-                cmd.args(["-movflags", "+faststart"]).arg(&path);
+                let temp = self.temp_output(".m4a")?;
+                cmd.args(["-movflags", "+faststart"]).arg(&temp);
                 self.execute(&mut cmd, &self.evicted).await?;
+                self.commit(temp, &path)?;
                 Ok(path)
             })
             .await
@@ -526,7 +601,7 @@ impl Session {
             frames.remove(pos).unwrap().1
         } else {
             let (w, h) = fit(video.display_width, video.display_height, 1280, 1280);
-            let graph = format!("{}scale={w}:{h}", self.conversion);
+            let graph = format!("{}scale={w}:{h},setsar=1", self.conversion);
             self.jpeg(t, &graph).await?
         };
         frames.push_front((key, bytes.clone()));
@@ -535,7 +610,13 @@ impl Session {
     }
 
     async fn tile(&self, time: f64, pixel_format: &str) -> Result<Vec<u8>> {
-        let graph = "scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2,setsar=1";
+        let (w, h) = fit(
+            self.media.video.display_width,
+            self.media.video.display_height,
+            160,
+            90,
+        );
+        let graph = format!("scale={w}:{h},setsar=1,pad=160:90:(ow-iw)/2:(oh-ih)/2");
         for fast in [true, false] {
             let mut cmd = self.command();
             if fast {
@@ -553,7 +634,7 @@ impl Session {
                     "-filter_threads",
                     "1",
                     "-vf",
-                    graph,
+                    &graph,
                     "-threads",
                     "1",
                     "-fps_mode",
@@ -673,6 +754,8 @@ fn encode_audio(cmd: &mut Command, index: usize, codec: &str) {
             "aac",
             &format!("-b:a:{index}"),
             "128k",
+            &format!("-ar:a:{index}"),
+            "48000",
             &format!("-ac:a:{index}"),
             "2",
         ]);
@@ -1024,6 +1107,19 @@ mod tests {
         method: &str,
         host: Option<&str>,
     ) -> (String, Vec<u8>) {
+        let (headers, body) =
+            request_origin(url, range, status, method, host, "tauri://localhost").await;
+        assert!(headers.contains("access-control-allow-origin: tauri://localhost"));
+        (headers, body)
+    }
+    async fn request_origin(
+        url: &str,
+        range: Option<&str>,
+        status: u16,
+        method: &str,
+        host: Option<&str>,
+        origin: &str,
+    ) -> (String, Vec<u8>) {
         let (addr, path) = url
             .strip_prefix("http://")
             .unwrap()
@@ -1036,7 +1132,7 @@ mod tests {
             .unwrap_or_default();
         let host = host.unwrap_or(addr);
         stream.write_all(format!(
-            "{method} /{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: tauri://localhost\r\n{range}Connection: close\r\n\r\n"
+            "{method} /{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{range}Connection: close\r\n\r\n"
         ).as_bytes()).await.unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
@@ -1046,14 +1142,13 @@ mod tests {
             headers.starts_with(&format!("http/1.1 {status} ")),
             "{headers}"
         );
-        assert!(headers.contains("access-control-allow-origin: *"));
         (headers, response[end + 4..].to_vec())
     }
 
     async fn fixture(dir: &TempDir, name: &str, codec: &str) -> (PathBuf, MediaInfo) {
         let paths = FfmpegPaths::discover(None, None).unwrap();
         let input = dir.path().join(name);
-        let output = Command::new(&paths.ffmpeg)
+        let output = new_tokio_command(&paths.ffmpeg)
             .args([
                 "-nostdin",
                 "-v",
@@ -1086,7 +1181,7 @@ mod tests {
 
     async fn assert_solo(paths: &FfmpegPaths, file: &FsPath, data: &[u8], hz: usize) {
         std::fs::write(file, data).unwrap();
-        let probe = Command::new(&paths.ffprobe)
+        let probe = new_tokio_command(&paths.ffprobe)
             .args([
                 "-v",
                 "error",
@@ -1109,7 +1204,7 @@ mod tests {
         assert_eq!(streams[0]["disposition"]["default"], 1);
 
         // Count positive zero crossings in the middle half-second, avoiding AAC priming.
-        let audio = Command::new(&paths.ffmpeg)
+        let audio = new_tokio_command(&paths.ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(file)
             .args([
@@ -1148,7 +1243,7 @@ mod tests {
         let paths = FfmpegPaths::discover(None, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("obs.mkv");
-        let status = Command::new(&paths.ffmpeg)
+        let status = new_tokio_command(&paths.ffmpeg)
             .args([
                 "-v",
                 "error",
@@ -1190,13 +1285,14 @@ mod tests {
             .await
             .unwrap();
         assert!(status.success());
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         let open = |path: &FsPath| {
             server.prepare_preview(
                 server.begin(),
                 paths.ffmpeg.clone(),
                 probe_media(&paths, path).unwrap(),
                 Default::default(),
+                false,
                 |_| unreachable!(),
             )
         };
@@ -1254,7 +1350,7 @@ mod tests {
         // Original QuickTime files can have their moov after the samples.
         let mov = dir.path().join("direct.mov");
         assert!(
-            Command::new(&paths.ffmpeg)
+            new_tokio_command(&paths.ffmpeg)
                 .args(["-v", "error", "-i"])
                 .arg(&session.video)
                 .args(["-map", "0", "-c", "copy"])
@@ -1322,14 +1418,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("mixed.mkv");
         assert!(
-            Command::new(&paths.ffmpeg)
+            new_tokio_command(&paths.ffmpeg)
                 .args([
                     "-v",
                     "error",
                     "-f",
                     "lavfi",
                     "-i",
-                    "testsrc2=s=160x90:d=1",
+                    "testsrc2=s=160x90:d=1,setsar=3/2",
                     "-f",
                     "lavfi",
                     "-i",
@@ -1353,7 +1449,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         let mut media = probe_media(&paths, &source).unwrap();
         let view = server
             .prepare_preview(
@@ -1361,6 +1457,7 @@ mod tests {
                 paths.ffmpeg.clone(),
                 media.clone(),
                 Default::default(),
+                false,
                 |_| unreachable!(),
             )
             .await
@@ -1373,6 +1470,53 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert!(tracks.iter().all(|track| track.codec == "aac"));
         assert_eq!((tracks[0].channels, tracks[1].channels), (1, 2));
+
+        let (tx, rx) = oneshot::channel();
+        let proxy = server
+            .prepare_preview(
+                server.begin(),
+                paths.ffmpeg.clone(),
+                media.clone(),
+                Default::default(),
+                true,
+                move |event| {
+                    tx.send(event).ok();
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy.strategy, PreviewStrategy::Proxy);
+        assert!(rx.await.unwrap().ready);
+        let proxy_path = server
+            .server
+            .sessions
+            .lock()
+            .unwrap()
+            .recent
+            .back()
+            .unwrap()
+            .video
+            .clone();
+        let info = probe_media(&paths, &proxy_path).unwrap();
+        assert_eq!((proxy.crop_width, proxy.crop_height), (160, 90));
+        assert_eq!((proxy.source_width, proxy.source_height), (240, 90));
+        assert_eq!((info.video.crop_width, info.video.crop_height), (240, 90));
+        assert_eq!(
+            (info.video.display_width, info.video.display_height),
+            (240, 90)
+        );
+        assert_eq!(info.audio_tracks.len(), 2);
+        assert!(info.audio_tracks.iter().all(|t| t.codec == "aac"));
+        let (_, body) = get_url(&format!("{}&a=1", proxy.video_url), None, 200).await;
+        let solo = dir.path().join("proxy-solo.mp4");
+        std::fs::write(&solo, body).unwrap();
+        let solo = probe_media(&paths, &solo).unwrap();
+        assert_eq!(solo.audio_tracks.len(), 1);
+        assert_eq!(solo.audio_tracks[0].channels, 2);
+        let size = remux.metadata().unwrap().len();
+        assert_eq!(server.clear_cache(), size);
+        assert!(!remux.exists() && proxy_path.exists() && source.exists());
+        assert_eq!(server.clear_cache(), 0);
 
         media.path.set_extension("MOV");
         media.format = "mov,mp4".into();
@@ -1398,19 +1542,22 @@ mod tests {
                 }
             );
         }
+        media.video.pixel_format = "yuv444p10le".into();
+        assert_eq!(strategy(&media), PreviewStrategy::Proxy);
     }
 
     #[tokio::test]
     async fn direct_ranges_auth_and_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let (exe, media) = fixture(&dir, "direct.mp4", "libx264").await;
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         let open = || {
             server.prepare_preview(
                 server.begin(),
                 exe.clone(),
                 media.clone(),
                 Default::default(),
+                false,
                 |_| unreachable!(),
             )
         };
@@ -1418,6 +1565,18 @@ mod tests {
         assert_eq!(view.strategy, PreviewStrategy::Direct);
         let data = std::fs::read(&media.path).unwrap();
         let url = &view.video_url;
+        for origin in [
+            "https://evil.example",
+            "https://tauri.localhost",
+            "http://tauri.localhost",
+            "http://127.0.0.1:1420",
+            "http://localhost:1420",
+        ] {
+            let (headers, _) = request_origin(url, None, 200, "HEAD", None, origin).await;
+            let allowed = origin.ends_with("tauri.localhost")
+                || (cfg!(debug_assertions) && origin.ends_with(":1420"));
+            assert_eq!(headers.contains("access-control-allow-origin:"), allowed);
+        }
         let bare = url.split_once('?').unwrap().0;
         request_url(url, None, 403, "GET", Some("evil.example")).await;
         request_url(url, None, 403, "GET", Some("127.0.0.1:0")).await;
@@ -1441,20 +1600,30 @@ mod tests {
             open().await.unwrap();
         }
         get_url(url, None, 404).await;
-        assert_eq!(server.server.sessions.lock().unwrap().recent.len(), 3);
+        let mut sessions = server.server.sessions.lock().unwrap();
+        assert_eq!(sessions.recent.len(), 3);
+        for session in &sessions.recent {
+            std::fs::write(session.dir.path().join("cached"), [0; 100]).unwrap();
+        }
+        let oldest = sessions.recent.front().unwrap().dir.path().to_owned();
+        assert_eq!(sessions.trim(200, 3), 100);
+        assert_eq!(sessions.recent.len(), 2);
+        assert!(!oldest.exists());
+        assert!(media.path.exists());
     }
 
     #[tokio::test]
     async fn real_mkv_remux_jpegs_and_solo_audio() {
         let dir = tempfile::tempdir().unwrap();
         let (exe, media) = fixture(&dir, "OBS #1 — café.mkv", "libx264").await;
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         let view = server
             .prepare_preview(
                 server.begin(),
                 exe,
                 media,
                 Default::default(),
+                false,
                 |_| unreachable!(),
             )
             .await
@@ -1495,13 +1664,20 @@ mod tests {
     async fn replacing_a_proxy_cancels_the_old_task_without_a_stale_event() {
         let dir = tempfile::tempdir().unwrap();
         let (exe, media) = fixture(&dir, "old.mkv", "mpeg4").await;
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         let (tx, rx) = oneshot::channel();
         let old = server.begin();
         server
-            .prepare_preview(old.clone(), exe, media, Default::default(), move |event| {
-                tx.send(event).ok();
-            })
+            .prepare_preview(
+                old.clone(),
+                exe,
+                media,
+                Default::default(),
+                false,
+                move |event| {
+                    tx.send(event).ok();
+                },
+            )
             .await
             .unwrap();
         let new = server.begin();
@@ -1516,7 +1692,7 @@ mod tests {
         let paths = FfmpegPaths::discover(None, None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("hdr.mkv");
-        let status = Command::new(&paths.ffmpeg)
+        let status = new_tokio_command(&paths.ffmpeg)
             .args([
                 "-nostdin",
                 "-v",
@@ -1546,7 +1722,7 @@ mod tests {
         let mut media = probe_media(&paths, &input).unwrap();
         assert!(media.video.is_hdr);
         let caps = cutdown_core::probe_capabilities(&paths, None);
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         if cfg!(target_os = "macos") {
             let remux = server
                 .prepare_preview(
@@ -1554,6 +1730,7 @@ mod tests {
                     paths.ffmpeg.clone(),
                     media.clone(),
                     Default::default(),
+                    false,
                     |_| unreachable!(),
                 )
                 .await
@@ -1571,6 +1748,7 @@ mod tests {
                     paths.ffmpeg.clone(),
                     native,
                     Default::default(),
+                    false,
                     |_| unreachable!(),
                 )
                 .await
@@ -1578,7 +1756,7 @@ mod tests {
             assert_eq!(direct.strategy, PreviewStrategy::Direct);
             let hev1 = dir.path().join("hev1.mov");
             assert!(
-                Command::new(&paths.ffmpeg)
+                new_tokio_command(&paths.ffmpeg)
                     .args(["-v", "error", "-i"])
                     .arg(&video)
                     .args(["-c", "copy", "-tag:v", "hev1"])
@@ -1594,6 +1772,7 @@ mod tests {
                     paths.ffmpeg.clone(),
                     probe_media(&paths, &hev1).unwrap(),
                     Default::default(),
+                    false,
                     |_| unreachable!(),
                 )
                 .await
@@ -1609,6 +1788,7 @@ mod tests {
                 paths.ffmpeg.clone(),
                 media,
                 caps,
+                false,
                 move |event| {
                     tx.send(event).ok();
                 },
@@ -1620,7 +1800,7 @@ mod tests {
         let (_, strip) = get_url(&view.filmstrip_url, None, 200).await;
         let jpg = dir.path().join("strip.jpg");
         std::fs::write(&jpg, strip).unwrap();
-        let size = Command::new(&paths.ffprobe)
+        let size = new_tokio_command(&paths.ffprobe)
             .args([
                 "-v",
                 "error",
@@ -1656,13 +1836,13 @@ mod tests {
     async fn proxy_falls_back_and_signals_ready() {
         let dir = tempfile::tempdir().unwrap();
         let (exe, media) = fixture(&dir, "proxy.mkv", "mpeg4").await;
-        let server = PreviewManager::new().await.unwrap();
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
         let (tx, rx) = oneshot::channel();
         let mut caps = HardwareCapabilities::default();
         caps.encoders
             .insert("h264_vaapi".into(), Default::default()); // no upload device
         let view = server
-            .prepare_preview(server.begin(), exe, media, caps, move |event| {
+            .prepare_preview(server.begin(), exe, media, caps, false, move |event| {
                 tx.send(event).ok();
             })
             .await
