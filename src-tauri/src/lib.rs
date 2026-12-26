@@ -1,4 +1,5 @@
 mod commands;
+mod menu;
 mod preview;
 mod settings;
 mod state;
@@ -10,10 +11,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            menu::install(app.handle())?;
             app.manage(AppState::new(app.handle())?);
             app.state::<AppState>().probe(app.handle());
             Ok(())
         })
+        .on_menu_event(|app, event| menu::forward(app, event.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
             commands::get_app_bootstrap,
             commands::reprobe_capabilities,

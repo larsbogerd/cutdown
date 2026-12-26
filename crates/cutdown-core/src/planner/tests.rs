@@ -204,10 +204,101 @@ fn prores_bypasses_size_and_hdr_is_never_relabelled() {
     c.tone_map = ToneMapStrategy::Unavailable;
     assert!(plan_export(&m, &Default::default(), &c).is_err());
 }
+const STOPS: [QualityStop; 4] = [
+    QualityStop::Low,
+    QualityStop::Balanced,
+    QualityStop::High,
+    QualityStop::NearLossless,
+];
+fn quality(codec: VideoCodec, stop: QualityStop) -> ExportSettings {
+    ExportSettings {
+        codec,
+        rate_control: RateControl::Quality(stop),
+        ..settings(10.0, 10, codec)
+    }
+}
+#[test]
+fn quality_estimates_are_ranges_scaled_by_codec() {
+    let pixels = 1920.0 * 1080.0 * 60.0;
+    for (codec, efficiency) in [
+        (VideoCodec::H264, 1.0),
+        (VideoCodec::Hevc, 0.75),
+        (VideoCodec::Av1, 0.58),
+    ] {
+        for (stop, bpp) in STOPS.into_iter().zip([0.045, 0.095, 0.145, 0.27]) {
+            let e = estimate_export(&media(), &quality(codec, stop), &caps()).unwrap();
+            assert_eq!(e.video_bps, None);
+            let video = pixels * bpp * efficiency * 10.0 / 8.0;
+            let fixed = (e.overhead_bytes + 160_000) as f64; // 10 s of 128 kbps audio
+            for (actual, scale) in [
+                (e.estimated_bytes, 1.0),
+                (e.estimated_bytes_min.unwrap(), 0.65),
+                (e.estimated_bytes_max.unwrap(), 1.45),
+            ] {
+                assert!((actual as f64 - (fixed + video * scale)).abs() < 4.0);
+            }
+        }
+    }
+}
+#[test]
+fn fixed_rate_estimates_have_no_range() {
+    let bitrate = ExportSettings {
+        rate_control: RateControl::TargetBitrate { video_kbps: 90_000 },
+        ..settings(10.0, 10, VideoCodec::H264)
+    };
+    let mut m = media();
+    m.bitrate = Some(1_000_000);
+    for s in [
+        settings(10.0, 10, VideoCodec::H264),
+        bitrate,
+        quality(VideoCodec::ProRes, QualityStop::High),
+    ] {
+        let e = estimate_export(&m, &s, &caps()).unwrap();
+        assert!(e.estimated_bytes > 0);
+        assert_eq!((e.estimated_bytes_min, e.estimated_bytes_max), (None, None));
+        assert!(e.notes.is_empty());
+    }
+}
+#[test]
+fn quality_warns_when_it_would_outgrow_the_source() {
+    let notes = |m: &MediaInfo, s: &ExportSettings| estimate_export(m, s, &caps()).unwrap().notes;
+    let high = quality(VideoCodec::H264, QualityStop::High); // about 18 Mbps
+    let mut m = media();
+    assert_eq!(m.bitrate, None);
+    assert!(notes(&m, &high).is_empty());
+    m.bitrate = Some(9_900_000);
+    assert_eq!(
+        notes(&m, &high),
+        [
+            "This quality level may produce a larger file than your 9.9 Mbps source. Try Balanced or Fit to size to shrink it."
+        ]
+    );
+    // Downscaling lowers the output rate below the source rate.
+    let mut s = high.clone();
+    s.resolution = Resolution::Custom(Dimensions {
+        width: 1280,
+        height: 720,
+    });
+    assert!(notes(&m, &s).is_empty());
+    // A larger file is expected when upscaling.
+    s.resolution = Resolution::Custom(Dimensions {
+        width: 3840,
+        height: 2160,
+    });
+    assert!(notes(&m, &s).is_empty());
+    m.bitrate = Some(40_000_000);
+    assert!(notes(&m, &high).is_empty());
+    // Source audio doesn't count towards the video budget.
+    m.bitrate = Some(17_000_000);
+    assert!(notes(&m, &high).is_empty());
+    m.audio_tracks[0].bitrate = Some(4_000_000);
+    assert_eq!(notes(&m, &high).len(), 1);
+}
 #[test]
 fn quality_controls_and_bitrate_are_separate() {
     for (name, expected) in [
-        ("h264_videotoolbox", "-q:v 75"),
+        ("h264_videotoolbox", "-q:v 58"),
+        ("hevc_videotoolbox", "-q:v 58"),
         ("libx264", "-crf 18"),
         ("libx265", "-crf 22"),
         ("libsvtav1", "-crf 26"),
@@ -220,6 +311,11 @@ fn quality_controls_and_bitrate_are_separate() {
         ("hevc_vaapi", "-rc_mode:v CQP -qp:v 19"),
     ] {
         assert_eq!(quality_args(name, QualityStop::High).join(" "), expected);
+    }
+    for name in ["h264_videotoolbox", "hevc_videotoolbox"] {
+        for (stop, q) in STOPS.into_iter().zip([35, 48, 58, 70]) {
+            assert_eq!(quality_args(name, stop), ["-q:v", &q.to_string()]);
+        }
     }
     let p = plan_export(
         &media(),

@@ -14,6 +14,8 @@ pub struct AppSettings {
     pub custom_ffprobe_path: Option<String>,
     pub remember_last_output_folder: bool,
     pub last_output_folder: Option<String>,
+    #[serde(default)]
+    pub skip_split_confirmation: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -186,10 +188,17 @@ mod tests {
         };
         assert!(!store.load().unwrap().remember_last_output_folder);
         let pair = FfmpegPaths::discover(None, None).unwrap();
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "customFfmpegPath": pair.ffmpeg, "customFfprobePath": pair.ffprobe,
             "rememberLastOutputFolder": true, "lastOutputFolder": "folder #1"
         });
+        // Settings saved before v0.2 lack this field.
+        fs::create_dir_all(store.settings.parent().unwrap()).unwrap();
+        fs::write(&store.settings, json.to_string()).unwrap();
+        let old = store.load().unwrap();
+        assert!(old.remember_last_output_folder && !old.skip_split_confirmation);
+        assert!(store.warning().is_none());
+        json["skipSplitConfirmation"] = true.into();
         store
             .save(&serde_json::from_value(json.clone()).unwrap())
             .unwrap();

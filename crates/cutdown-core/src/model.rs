@@ -248,6 +248,9 @@ pub struct ExportEstimate {
     pub audio_bps: Vec<u64>,
     pub overhead_bytes: u64,
     pub estimated_bytes: u64,
+    /// Likely size range. Only set when quality, not bitrate, drives the export.
+    pub estimated_bytes_min: Option<u64>,
+    pub estimated_bytes_max: Option<u64>,
     pub target_bytes: Option<u64>,
     pub bits_per_pixel: Option<f64>,
     pub viability: ViabilityLevel,

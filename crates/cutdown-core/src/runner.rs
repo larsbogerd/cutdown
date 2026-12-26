@@ -49,7 +49,7 @@ impl StderrTail {
 
 fn output_extension(path: &Path, extension: &str) -> PathBuf {
     const VIDEO: &[&str] = &[
-        "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "m2ts", "flv", "wmv",
+        "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "m2ts", "flv", "wmv", "mxf",
     ];
     if path
         .extension()
@@ -433,6 +433,7 @@ mod tests {
             ("test.MKV", "test.mp4"),
             ("test", "test.mp4"),
             ("a.b.M2TS", "a.b.mp4"),
+            ("XDCAM.MXF", "XDCAM.mp4"),
         ] {
             assert_eq!(
                 output_extension(Path::new(name), "mp4"),
