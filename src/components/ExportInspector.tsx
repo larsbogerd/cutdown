@@ -38,7 +38,9 @@ import type {
 } from "../types/ipc";
 import {
   applyCodecChange,
+  buildOutputFileName,
   codecDisplayName,
+  cropToDisplayDimensions,
   fileNameFromPath,
   formatBitrate,
   formatBytes,
@@ -317,7 +319,7 @@ export function ExportInspector({
     ffmpegAvailable &&
     !exporting &&
     !isRedBlocked &&
-    outputFileStem.trim().length > 0;
+    Boolean(buildOutputFileName(outputFileStem, settings.container));
 
   const fitTargetMb =
     "fitToSize" in settings.rateControl
@@ -329,8 +331,11 @@ export function ExportInspector({
     estimate.estimatedBytesMin != null &&
     estimate.estimatedBytesMax != null;
 
-  const activeSourceW = settings.crop?.width ?? media?.video.displayWidth ?? 1920;
-  const activeSourceH = settings.crop?.height ?? media?.video.displayHeight ?? 1080;
+  const activeSourceDisplay = media
+    ? cropToDisplayDimensions(settings.crop, media)
+    : { width: 1920, height: 1080 };
+  const activeSourceW = activeSourceDisplay.width;
+  const activeSourceH = activeSourceDisplay.height;
   const activeAspectRatio =
     activeSourceH > 0 ? activeSourceW / activeSourceH : 16 / 9;
 
@@ -776,7 +781,7 @@ export function ExportInspector({
                     onClick={onToggleAspectRatioLock}
                     title={
                       aspectRatioLocked
-                        ? "Aspect ratio locked — click to unlock"
+                        ? "Aspect ratio locked (constrains resolution & free crop) — click to unlock"
                         : "Aspect ratio unlocked — click to lock"
                     }
                     aria-label={

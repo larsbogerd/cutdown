@@ -3,10 +3,12 @@ import type {
   ContainerFormat,
   CropAspectPreset,
   CropRect,
+  Dimensions,
   ExportSettings,
   MediaInfo,
   PreviewSession,
   Rational,
+  Resolution,
   ViabilitySuggestion,
   VideoCodec,
 } from "../types/ipc";
@@ -345,26 +347,107 @@ export function normalizeTemplateAudio(
 
 export function createBatchTemplate(
   settings: ExportSettings,
-  media: MediaInfo | null
+  media: MediaInfo | null,
+  baseResolution?: Resolution
 ): ExportSettings {
   return {
     ...settings,
     trimIn: 0,
     trimOut: null,
     crop: null,
+    resolution: baseResolution ?? settings.resolution,
     audio: normalizeTemplateAudio(settings.audio, media),
+  };
+}
+
+/**
+ * Pixel-aspect-ratio factors mapping crop pixel space (`cropWidth x cropHeight`)
+ * into display space (`displayWidth x displayHeight`). Square pixels yield `{ parX: 1, parY: 1 }`.
+ */
+export function getDisplayToCropScale(
+  media: MediaInfo | null,
+  preview?: PreviewSession | null
+): { parX: number; parY: number } {
+  const bounds = getCropBounds(media, preview);
+  const displayW = media?.video.displayWidth ?? bounds.width;
+  const displayH = media?.video.displayHeight ?? bounds.height;
+  return {
+    parX: bounds.width > 0 && displayW > 0 ? displayW / bounds.width : 1,
+    parY: bounds.height > 0 && displayH > 0 ? displayH / bounds.height : 1,
+  };
+}
+
+/**
+ * Convert a crop rectangle (or full frame if null) from coded/crop pixel space
+ * into SAR-corrected display dimensions.
+ */
+export function cropToDisplayDimensions(
+  crop: CropRect | null,
+  media: MediaInfo | null,
+  preview?: PreviewSession | null
+): Dimensions {
+  const bounds = getCropBounds(media, preview);
+  const { parX, parY } = getDisplayToCropScale(media, preview);
+  if (!crop) {
+    return {
+      width: Math.max(2, snapEvenRound(media?.video.displayWidth ?? bounds.width)),
+      height: Math.max(2, snapEvenRound(media?.video.displayHeight ?? bounds.height)),
+    };
+  }
+  return {
+    width: Math.max(2, snapEvenRound(crop.width * parX)),
+    height: Math.max(2, snapEvenRound(crop.height * parY)),
+  };
+}
+
+/**
+ * Compute the cropped output resolution by applying the scale of the user's chosen
+ * `baseResolution` relative to the uncropped display frame. Keeps `"matchSource"` untouched.
+ */
+export function computeCroppedOutputResolution(
+  crop: CropRect,
+  baseResolution: Resolution,
+  media: MediaInfo | null,
+  preview?: PreviewSession | null
+): Resolution {
+  if (baseResolution === "matchSource" || !media) {
+    return baseResolution;
+  }
+  const fullDisplay = cropToDisplayDimensions(null, media, preview);
+  const croppedDisplay = cropToDisplayDimensions(crop, media, preview);
+  if (fullDisplay.width <= 0 || fullDisplay.height <= 0) {
+    return {
+      custom: {
+        width: Math.max(16, snapEvenFloor(croppedDisplay.width)),
+        height: Math.max(16, snapEvenFloor(croppedDisplay.height)),
+      },
+    };
+  }
+  const scale = Math.min(
+    baseResolution.custom.width / fullDisplay.width,
+    baseResolution.custom.height / fullDisplay.height
+  );
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  return {
+    custom: {
+      width: Math.max(16, snapEvenRound(croppedDisplay.width * safeScale)),
+      height: Math.max(16, snapEvenRound(croppedDisplay.height * safeScale)),
+    },
   };
 }
 
 /**
  * Constrain a crop rectangle to an aspect ratio preset, snap all coordinates
  * and dimensions to even pixels (`& ~1`), and keep strictly within `[0, sourceW] x [0, sourceH]`.
+ * Optional `parX`/`parY` convert display aspect ratios accurately for anamorphic clips.
  */
 export function applyCropAspect(
   rect: CropRect,
   preset: CropAspectPreset,
   sourceW: number,
-  sourceH: number
+  sourceH: number,
+  parX = 1,
+  parY = 1
 ): CropRect {
   const maxW = Math.max(2, snapEvenFloor(sourceW));
   const maxH = Math.max(2, snapEvenFloor(sourceH));
@@ -374,7 +457,15 @@ export function applyCropAspect(
   const cx = Math.max(0, Math.min(maxW, rect.x + clampedInW / 2));
   const cy = Math.max(0, Math.min(maxH, rect.y + clampedInH / 2));
 
-  const ratio = aspectRatioValue(preset, maxW, maxH);
+  const safeParX = parX > 0 ? parX : 1;
+  const safeParY = parY > 0 ? parY : 1;
+  const displayRatio = aspectRatioValue(
+    preset,
+    maxW * safeParX,
+    maxH * safeParY
+  );
+  const ratio =
+    displayRatio === null ? null : displayRatio * (safeParY / safeParX);
 
   if (ratio === null) {
     let x = snapEvenFloor(Math.max(0, Math.min(maxW - 2, rect.x)));
@@ -451,13 +542,16 @@ export function isAspectRatioMismatch(
 
 /**
  * Compute the largest centered, even-pixel crop rectangle inside `[0, sourceW] x [0, sourceH]`
- * matching the exact target aspect ratio `targetWidth / targetHeight`.
+ * matching the exact target display aspect ratio `targetWidth / targetHeight`.
+ * Optional `parX`/`parY` convert display aspect ratio to crop pixel ratio for anamorphic clips.
  */
 export function computeAspectMatchedCrop(
   targetWidth: number,
   targetHeight: number,
   sourceW: number,
-  sourceH: number
+  sourceH: number,
+  parX = 1,
+  parY = 1
 ): CropRect {
   const maxW = Math.max(2, snapEvenFloor(sourceW));
   const maxH = Math.max(2, snapEvenFloor(sourceH));
@@ -465,7 +559,9 @@ export function computeAspectMatchedCrop(
     return { x: 0, y: 0, width: maxW, height: maxH };
   }
 
-  const ratio = targetWidth / targetHeight;
+  const safeParX = parX > 0 ? parX : 1;
+  const safeParY = parY > 0 ? parY : 1;
+  const ratio = (targetWidth / targetHeight) * (safeParY / safeParX);
   let width: number;
   let height: number;
   if (maxW / maxH > ratio) {

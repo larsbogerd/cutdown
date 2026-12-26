@@ -133,20 +133,36 @@ export function TrimTimeline({
     }, 220);
   }, [zoom, filmstripUrl, duration]);
 
-  // Keep pointer time anchored smoothly across zoom changes
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const prevZoomRef = useRef(zoom);
+
+  // Keep pointer time (wheel zoom) or playhead (keyboard/slider zoom) anchored across zoom changes
   useLayoutEffect(() => {
     const anchor = pendingAnchorRef.current;
     const scrollEl = scrollRef.current;
     const trackEl = trackRef.current;
-    if (anchor && scrollEl && trackEl && duration > 0) {
-      pendingAnchorRef.current = null;
-      const trackWidth = trackEl.offsetWidth;
-      const trackOffsetLeft = trackEl.offsetLeft;
-      const desiredScrollLeft =
-        trackOffsetLeft +
-        (anchor.anchorTime / duration) * trackWidth -
-        anchor.pointerOffsetPx;
-      scrollEl.scrollLeft = Math.max(0, desiredScrollLeft);
+    const zoomChanged = prevZoomRef.current !== zoom;
+    prevZoomRef.current = zoom;
+
+    if (scrollEl && trackEl && duration > 0) {
+      if (anchor) {
+        pendingAnchorRef.current = null;
+        const trackWidth = trackEl.offsetWidth;
+        const trackOffsetLeft = trackEl.offsetLeft;
+        const desiredScrollLeft =
+          trackOffsetLeft +
+          (anchor.anchorTime / duration) * trackWidth -
+          anchor.pointerOffsetPx;
+        scrollEl.scrollLeft = Math.max(0, desiredScrollLeft);
+      } else if (zoomChanged) {
+        const trackWidth = trackEl.offsetWidth;
+        const trackOffsetLeft = trackEl.offsetLeft;
+        const playheadX =
+          trackOffsetLeft + (currentTimeRef.current / duration) * trackWidth;
+        const desiredScrollLeft = playheadX - scrollEl.clientWidth / 2;
+        scrollEl.scrollLeft = Math.max(0, desiredScrollLeft);
+      }
     }
     scheduleZoomedStripUpdate();
   }, [zoom, duration, scheduleZoomedStripUpdate]);
@@ -189,10 +205,18 @@ export function TrimTimeline({
       const pointerOffsetPx = e.clientX - scrollRect.left;
       const anchorTime = timeFromClientX(e.clientX);
 
-      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      const deltaPx =
+        e.deltaMode === 1
+          ? e.deltaY * 16
+          : e.deltaMode === 2
+            ? e.deltaY * 100
+            : e.deltaY;
+      const clampedDelta = Math.max(-160, Math.min(160, deltaPx));
+      const factor = Math.exp(-clampedDelta * 0.0045);
       const rawNext = zoomRef.current * factor;
       const clamped = Math.max(1, Math.min(20, Number(rawNext.toFixed(2))));
-      const nextZoom = clamped < 1.03 ? 1 : clamped;
+      const nextZoom =
+        clamped < 1.02 && clampedDelta > 0 ? 1 : clamped;
 
       if (nextZoom !== zoomRef.current) {
         pendingAnchorRef.current = { anchorTime, pointerOffsetPx };
