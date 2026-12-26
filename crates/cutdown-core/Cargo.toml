@@ -1,0 +1,16 @@
+[package]
+name = "cutdown-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["process", "io-util", "macros", "rt-multi-thread", "time"] }
+tokio-util = "0.7"
+wait-timeout = "0.2"
+
+[dev-dependencies]
+sha2 = "0.10"

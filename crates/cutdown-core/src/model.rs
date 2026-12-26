@@ -1,0 +1,267 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MatchOr<T> {
+    #[default]
+    MatchSource,
+    Custom(T),
+}
+impl<T: Copy> MatchOr<T> {
+    pub fn resolve(&self, source: T) -> T {
+        match self {
+            Self::MatchSource => source,
+            Self::Custom(value) => *value,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dimensions {
+    pub width: u32,
+    pub height: u32,
+}
+pub type Resolution = MatchOr<Dimensions>;
+pub type Fps = MatchOr<Rational>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rational {
+    pub num: u32,
+    pub den: u32,
+}
+impl Rational {
+    pub fn as_f64(self) -> f64 {
+        if self.den == 0 {
+            0.0
+        } else {
+            self.num as f64 / self.den as f64
+        }
+    }
+}
+impl std::fmt::Display for Rational {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.num, self.den)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+    ProRes,
+}
+impl VideoCodec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+            Self::ProRes => "prores",
+        }
+    }
+    pub fn software_encoder(self) -> &'static str {
+        match self {
+            Self::H264 => "libx264",
+            Self::Hevc => "libx265",
+            Self::Av1 => "libsvtav1",
+            Self::ProRes => "prores_ks",
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContainerFormat {
+    #[default]
+    Mp4,
+    Mkv,
+    Mov,
+}
+impl ContainerFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProResProfile {
+    Proxy,
+    Lt,
+    #[default]
+    Standard,
+    Hq,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QualityStop {
+    Low,
+    Balanced,
+    #[default]
+    High,
+    NearLossless,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum RateControl {
+    Quality(QualityStop),
+    FitToSize { target_mb: u64, max_quality: bool },
+    TargetBitrate { video_kbps: u32 },
+}
+impl Default for RateControl {
+    fn default() -> Self {
+        Self::Quality(QualityStop::High)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HdrHandling {
+    #[default]
+    MatchSource,
+    ToneMapSdr,
+    PreserveHdr,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CropAspectPreset {
+    #[default]
+    Free,
+    Original,
+    Ratio16x9,
+    Ratio9x16,
+    Ratio1x1,
+    Ratio4x3,
+    Ratio4x5,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum AudioSelection {
+    Mute,
+    Tracks {
+        audio_indices: Vec<usize>,
+        mix_down: bool,
+        sample_rate: MatchOr<u32>,
+        channels: MatchOr<u32>,
+        bitrate_kbps: Option<u32>,
+    },
+}
+impl Default for AudioSelection {
+    fn default() -> Self {
+        Self::Tracks {
+            audio_indices: vec![0],
+            mix_down: true,
+            sample_rate: MatchOr::MatchSource,
+            channels: MatchOr::MatchSource,
+            bitrate_kbps: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportSettings {
+    pub trim_in: f64,
+    pub trim_out: Option<f64>,
+    pub crop: Option<CropRect>,
+    pub resolution: Resolution,
+    pub fps: Fps,
+    pub codec: VideoCodec,
+    pub container: ContainerFormat,
+    pub pro_res_profile: ProResProfile,
+    pub rate_control: RateControl,
+    pub hdr_handling: HdrHandling,
+    pub audio: AudioSelection,
+    pub hardware_acceleration: bool,
+}
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            trim_in: 0.0,
+            trim_out: None,
+            crop: None,
+            resolution: Resolution::MatchSource,
+            fps: Fps::MatchSource,
+            codec: VideoCodec::H264,
+            container: ContainerFormat::Mp4,
+            pro_res_profile: ProResProfile::Standard,
+            rate_control: RateControl::default(),
+            hdr_handling: HdrHandling::MatchSource,
+            audio: AudioSelection::default(),
+            hardware_acceleration: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ViabilityLevel {
+    Green,
+    Amber,
+    Red,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ViabilitySuggestion {
+    DropResolution(Dimensions),
+    DropFps(Rational),
+    SwitchCodec(VideoCodec),
+    TrimUnderSeconds(f64),
+    RaiseLimitMb(u64),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportEstimate {
+    pub dimensions: Dimensions,
+    pub fps: Rational,
+    pub duration_seconds: f64,
+    pub encoder: String,
+    pub video_bps: Option<u64>,
+    pub audio_bps: Vec<u64>,
+    pub overhead_bytes: u64,
+    pub estimated_bytes: u64,
+    pub target_bytes: Option<u64>,
+    pub bits_per_pixel: Option<f64>,
+    pub viability: ViabilityLevel,
+    pub max_recommended_seconds: Option<f64>,
+    pub suggestions: Vec<ViabilitySuggestion>,
+    pub notes: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProgress {
+    pub percent: f64,
+    pub elapsed_seconds: f64,
+    pub eta_seconds: Option<f64>,
+    pub speed: Option<f64>,
+    pub pass: u8,
+    pub passes: u8,
+    pub attempt: u8,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub output_path: PathBuf,
+    pub size_bytes: u64,
+    pub encoder: String,
+    pub attempts: u8,
+    pub elapsed_seconds: f64,
+    pub ffmpeg_command: String,
+    pub ffmpeg_stderr: String,
+}

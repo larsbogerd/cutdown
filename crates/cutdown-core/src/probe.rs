@@ -1,0 +1,321 @@
+use crate::{CutdownError, FfmpegPaths, Rational, Result, ffmpeg::command_log};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    str::FromStr,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HdrFormat {
+    Pq,
+    Hlg,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoStream {
+    pub stream_index: usize,
+    pub codec: String,
+    pub profile: Option<String>,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub rotation: i32,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub r_frame_rate: Rational,
+    pub avg_frame_rate: Rational,
+    pub is_vfr: bool,
+    pub pixel_format: String,
+    pub bit_depth: Option<u32>,
+    pub color_space: Option<String>,
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
+    pub color_range: Option<String>,
+    pub is_hdr: bool,
+    pub hdr_format: Option<HdrFormat>,
+    pub duration_seconds: Option<f64>,
+}
+impl VideoStream {
+    pub fn nominal_fps(&self) -> Rational {
+        if self.r_frame_rate.as_f64() > 0.0 {
+            self.r_frame_rate
+        } else {
+            self.avg_frame_rate
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrack {
+    pub stream_index: usize,
+    pub audio_index: usize,
+    pub codec: String,
+    pub channels: u32,
+    pub channel_layout: Option<String>,
+    pub sample_rate: u32,
+    pub bitrate: Option<u64>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub display_label: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    pub path: PathBuf,
+    pub duration_seconds: f64,
+    pub size_bytes: u64,
+    pub format: String,
+    pub bitrate: Option<u64>,
+    pub video: VideoStream,
+    pub audio_tracks: Vec<AudioTrack>,
+}
+
+pub fn probe_media(paths: &FfmpegPaths, path: &Path) -> Result<MediaInfo> {
+    let path = std::path::absolute(path)?;
+    let mut cmd = Command::new(&paths.ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(&path);
+    let output = cmd.output()?;
+    let log = command_log(&paths.ffprobe, &cmd.get_args().collect::<Vec<_>>());
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(CutdownError::from_ffmpeg(log, stderr, false));
+    }
+    let mut info = parse_probe_json(&path, &output.stdout).map_err(|e| e.with_log(log, stderr))?;
+    if info.size_bytes == 0 {
+        info.size_bytes = path.metadata()?.len();
+    }
+    Ok(info)
+}
+
+fn field<T: FromStr>(v: &Value, key: &str) -> Option<T> {
+    let value = v.get(key)?;
+    if value.is_number() {
+        value.to_string().parse().ok()
+    } else {
+        value.as_str()?.parse().ok()
+    }
+}
+fn rate(v: &Value) -> Rational {
+    let Some((n, d)) = v.as_str().and_then(|s| s.split_once('/')) else {
+        return Rational::default();
+    };
+    Rational {
+        num: n.parse().unwrap_or_default(),
+        den: d.parse().unwrap_or_default(),
+    }
+}
+fn depth(fmt: &str) -> Option<u32> {
+    if fmt.is_empty() {
+        return None;
+    }
+    let base = fmt
+        .strip_suffix("le")
+        .or_else(|| fmt.strip_suffix("be"))
+        .unwrap_or(fmt);
+    // NV12 and NV16 name their packing, not the number of bits per component.
+    match base {
+        "nv12" | "nv16" | "nv21" | "nv24" | "nv42" => return Some(8),
+        "rgb48" | "bgr48" | "rgba64" | "bgra64" => return Some(16),
+        "x2rgb10" | "x2bgr10" => return Some(10),
+        _ => {}
+    }
+    for bits in [9, 10, 12, 14, 16, 32] {
+        if base.ends_with(&bits.to_string()) {
+            return Some(bits);
+        }
+    }
+    Some(8)
+}
+fn duration(v: &Value) -> Option<f64> {
+    field::<f64>(v, "duration").filter(|d| d.is_finite() && *d > 0.0)
+}
+
+// Matroska often stores stream end times only in DURATION tags.
+fn stream_duration(v: &Value) -> Option<f64> {
+    duration(v).or_else(|| {
+        let mut fields = v["tags"]["DURATION"].as_str()?.split(':');
+        let mut next = || fields.next()?.parse::<f64>().ok();
+        let end = next()? * 3600.0 + next()? * 60.0 + next()?;
+        let length = end - field::<f64>(v, "start_time").unwrap_or_default();
+        (length.is_finite() && length > 0.0).then_some(length)
+    })
+}
+pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
+    let root: Value = serde_json::from_slice(json)?;
+    let format = &root["format"];
+    let streams = root["streams"]
+        .as_array()
+        .ok_or_else(|| CutdownError::new("This file has no readable streams."))?;
+    let (index, v) = streams
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+        .ok_or_else(|| CutdownError::new("No video track was found in this file."))?;
+    let rotation = v["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|s| field(s, "rotation")))
+        .or_else(|| field(&v["tags"], "rotate"))
+        .unwrap_or(0i32);
+    let w = field(v, "width")
+        .or_else(|| field(v, "coded_width"))
+        .unwrap_or(0);
+    let h = field(v, "height")
+        .or_else(|| field(v, "coded_height"))
+        .unwrap_or(0);
+    if w == 0 || h == 0 {
+        return Err(CutdownError::new("The video dimensions are missing."));
+    }
+    let (display_width, display_height) = if rotation.rem_euclid(180) == 90 {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let r = rate(&v["r_frame_rate"]);
+    let avg = rate(&v["avg_frame_rate"]);
+    let color_transfer: Option<String> = field(v, "color_transfer");
+    let hdr_format = match color_transfer.as_deref() {
+        Some("smpte2084") => Some(HdrFormat::Pq),
+        Some("arib-std-b67") => Some(HdrFormat::Hlg),
+        _ => None,
+    };
+    let pixel_format: String = field(v, "pix_fmt").unwrap_or_default();
+    let video = VideoStream {
+        stream_index: field(v, "index").unwrap_or(index),
+        codec: field(v, "codec_name").unwrap_or_default(),
+        profile: field(v, "profile"),
+        coded_width: field(v, "coded_width").filter(|&x| x > 0).unwrap_or(w),
+        coded_height: field(v, "coded_height").filter(|&x| x > 0).unwrap_or(h),
+        rotation,
+        display_width,
+        display_height,
+        r_frame_rate: r,
+        avg_frame_rate: avg,
+        is_vfr: avg.as_f64() > 0.0
+            && r.as_f64() > 0.0
+            && (r.as_f64() - avg.as_f64()).abs() > r.as_f64() * 0.001,
+        bit_depth: field(v, "bits_per_raw_sample")
+            .filter(|&n| n > 0)
+            .or_else(|| depth(&pixel_format)),
+        pixel_format,
+        color_space: field(v, "color_space"),
+        color_primaries: field(v, "color_primaries"),
+        color_transfer,
+        color_range: field(v, "color_range"),
+        is_hdr: hdr_format.is_some(),
+        hdr_format,
+        duration_seconds: stream_duration(v),
+    };
+    let mut audio_tracks = Vec::new();
+    for (i, s) in streams
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s["codec_type"] == "audio")
+    {
+        let audio_index = audio_tracks.len();
+        let title: Option<String> =
+            field(&s["tags"], "title").or_else(|| field(&s["tags"], "TITLE"));
+        let codec: String = field(s, "codec_name").unwrap_or_else(|| "unknown".into());
+        let channels = field(s, "channels").unwrap_or_default();
+        let display_label = format!(
+            "Track {}{} · {} · {} ch",
+            audio_index + 1,
+            title
+                .as_ref()
+                .map(|t| format!(" — {t}"))
+                .unwrap_or_default(),
+            codec.to_uppercase(),
+            channels
+        );
+        audio_tracks.push(AudioTrack {
+            stream_index: field(s, "index").unwrap_or(i),
+            audio_index,
+            title,
+            codec,
+            channels,
+            display_label,
+            channel_layout: field(s, "channel_layout"),
+            sample_rate: field(s, "sample_rate").unwrap_or_default(),
+            bitrate: field(s, "bit_rate")
+                .or_else(|| field(&s["tags"], "BPS"))
+                .filter(|&b| b > 0),
+            language: field(&s["tags"], "language"),
+        });
+    }
+    let duration_seconds = duration(format)
+        .or(video.duration_seconds)
+        .ok_or_else(|| CutdownError::new("Could not determine the clip length."))?;
+    let size_bytes = field(format, "size").unwrap_or_default();
+    Ok(MediaInfo {
+        path: path.to_path_buf(),
+        duration_seconds,
+        size_bytes,
+        format: field(format, "format_name").unwrap_or_default(),
+        bitrate: field(format, "bit_rate").or_else(|| {
+            (size_bytes > 0).then_some((size_bytes as f64 * 8.0 / duration_seconds) as u64)
+        }),
+        video,
+        audio_tracks,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bit_depth_distinguishes_packing_from_precision() {
+        for (fmt, bits) in [
+            ("nv12", 8),
+            ("p010le", 10),
+            ("yuv422p12le", 12),
+            ("rgb48be", 16),
+            ("yuv420p", 8),
+        ] {
+            assert_eq!(depth(fmt), Some(bits));
+        }
+    }
+    #[test]
+    fn rotated_hdr_with_interleaved_streams() {
+        let m=parse_probe_json(Path::new("movie"),br#"{"format":{"size":"500","duration":"2"},"streams":[
+            {"codec_type":"video","disposition":{"attached_pic":1}},{"codec_type":"audio","index":1,"tags":{"title":"Game","language":"eng"},"channels":2,"sample_rate":"48000","bit_rate":"96000"},
+            {"codec_type":"video","index":2,"width":1920,"height":1080,"coded_height":1088,"side_data_list":[{"rotation":-90}],"color_transfer":"smpte2084","pix_fmt":"yuv420p10le","r_frame_rate":"60/1","avg_frame_rate":"45000/1001"},
+            {"codec_type":"subtitle"},{"codec_type":"audio","index":4} ]}"#).unwrap();
+        assert_eq!(m.bitrate, Some(2000));
+        assert_eq!(m.video.bit_depth, Some(10));
+        assert_eq!(m.video.hdr_format, Some(HdrFormat::Pq));
+        assert!(m.video.is_vfr);
+        assert_eq!(
+            (
+                m.video.display_width,
+                m.video.display_height,
+                m.video.coded_height
+            ),
+            (1080, 1920, 1088)
+        );
+        assert!(m.audio_tracks[0].display_label.contains("Game"));
+        assert_eq!(
+            (
+                m.audio_tracks[1].stream_index,
+                m.audio_tracks[1].audio_index
+            ),
+            (4, 1)
+        );
+    }
+    #[test]
+    fn tolerates_small_cadence_error_and_missing_fields() {
+        let m=parse_probe_json(Path::new("v"),br#"{"streams":[{"codec_type":"video","width":4,"height":4,"duration":"2.2","r_frame_rate":"60000/1001","avg_frame_rate":"5994/100","color_transfer":"arib-std-b67"}]}"#).unwrap();
+        assert_eq!(m.video.hdr_format, Some(HdrFormat::Hlg));
+        assert!(!m.video.is_vfr);
+        assert!(parse_probe_json(Path::new("v"), br#"{"streams":[]}"#).is_err());
+    }
+}

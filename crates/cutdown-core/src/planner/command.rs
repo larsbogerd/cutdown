@@ -1,0 +1,295 @@
+use super::*;
+use std::{ffi::OsString, path::Path};
+
+pub(crate) fn quality_args(name: &str, stop: QualityStop) -> Vec<String> {
+    let i = stop as usize;
+    let qp = [30, 24, 19, 13][i];
+    let av1 = [160, 128, 96, 64][i];
+    let flags = match name {
+        "libx264" => format!("-crf {}", [28, 23, 18, 12][i]),
+        "libx265" => format!("-crf {}", [32, 27, 22, 16][i]),
+        "libsvtav1" => format!("-crf {}", [42, 34, 26, 16][i]),
+        "hevc_amf" => format!("-rc:v cqp -qp_i {qp} -qp_p {qp}"),
+        "av1_vaapi" => format!("-rc_mode:v CQP -global_quality:v {av1}"),
+        _ if name.ends_with("_videotoolbox") => format!("-q:v {}", [35, 55, 75, 95][i]),
+        _ if name.ends_with("_nvenc") => {
+            let cq = if name == "av1_nvenc" {
+                [40, 32, 24, 16][i]
+            } else {
+                qp
+            };
+            format!("-rc:v vbr -cq:v {cq} -b:v 0")
+        }
+        _ if name.ends_with("_amf") => {
+            let q = if name == "av1_amf" { av1 } else { qp };
+            format!("-rc:v cqp -qp_i {q} -qp_p {q} -qp_b {q}")
+        }
+        _ if name.ends_with("_qsv") => format!("-global_quality:v {qp}"),
+        _ if name.ends_with("_vaapi") => format!("-rc_mode:v CQP -qp:v {qp}"),
+        _ => return vec![],
+    };
+    flags.split_ascii_whitespace().map(str::to_owned).collect()
+}
+
+fn seconds(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+fn add(args: &mut Vec<OsString>, items: &[&str]) {
+    args.extend(items.iter().map(OsString::from));
+}
+
+impl ExportPlan {
+    /// One-based pass number. The runner supplies a private absolute destination.
+    pub fn ffmpeg_args(&self, part: &Path, pass: u8) -> Result<Vec<OsString>> {
+        if pass == 0 || pass > self.passes {
+            return Err(CutdownError::new("Invalid export pass."));
+        }
+        let mut a = vec![];
+        add(
+            &mut a,
+            &[
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-nostats",
+                "-progress",
+                "pipe:1",
+                "-n",
+            ],
+        );
+        if let Some(device) = &self.device {
+            a.push("-vaapi_device".into());
+            a.push(device.into());
+        }
+        add(&mut a, &["-ss", &seconds(self.start_us), "-i"]);
+        a.push(self.input.as_os_str().into());
+        let video = if self.video_index == 0 {
+            "0:v:0".to_string()
+        } else {
+            format!("0:{}", self.video_index)
+        };
+        add(
+            &mut a,
+            &[
+                "-t",
+                &seconds(self.duration_us),
+                "-map",
+                &video,
+                "-fps_mode",
+                "cfr",
+                "-r",
+                &self.estimate.fps.to_string(),
+            ],
+        );
+        self.video_args(&mut a, pass);
+        if pass < self.passes {
+            add(&mut a, &["-an", "-f", "null", "-"]);
+            return Ok(a);
+        }
+        self.audio_args(&mut a);
+        if self.container == ContainerFormat::Mp4 {
+            add(&mut a, &["-movflags", "+faststart"]);
+        }
+        let mux = if self.container == ContainerFormat::Mkv {
+            "matroska"
+        } else {
+            self.container.extension()
+        };
+        add(&mut a, &["-f", mux]);
+        a.push(part.as_os_str().into());
+        Ok(a)
+    }
+
+    fn video_args(&self, a: &mut Vec<OsString>, pass: u8) {
+        let e = self.estimate.encoder.as_str();
+        let vt = e.ends_with("_videotoolbox");
+        let prores = self.codec == VideoCodec::ProRes;
+        add(a, &["-c:v", e]);
+        if vt {
+            add(a, &["-allow_sw", "0"]);
+        }
+        if let Some(preset) = match e {
+            "libx264" => Some("veryfast"),
+            "libx265" => Some("superfast"),
+            "libsvtav1" => Some("8"),
+            _ => None,
+        } {
+            add(a, &["-preset", preset]);
+        }
+        if self.codec == VideoCodec::Hevc && self.container != ContainerFormat::Mkv {
+            add(a, &["-tag:v", "hvc1"]);
+        }
+        if prores {
+            add(
+                a,
+                &[
+                    "-profile:v",
+                    ["proxy", "lt", "standard", "hq"][self.profile as usize],
+                ],
+            );
+        } else if let Some(b) = self.estimate.video_bps {
+            add(a, &["-b:v", &b.to_string()]);
+            if self.constant_bit_rate {
+                add(a, &["-constant_bit_rate", "1"]);
+            }
+            if self.passes == 2 {
+                if e == "libx265" {
+                    add(
+                        a,
+                        &["-x265-params", &format!("pass={pass}:stats=job.stats")],
+                    );
+                } else {
+                    add(a, &["-pass", &pass.to_string(), "-passlogfile", "job"]);
+                }
+            }
+        } else if let RateControl::Quality(stop) = self.rate_control {
+            a.extend(quality_args(e, stop).into_iter().map(OsString::from));
+        }
+        let mut filters = Vec::new();
+        if let Some(r) = self.crop {
+            filters.push(format!("crop={}:{}:{}:{}", r.width, r.height, r.x, r.y));
+        }
+        let d = self.estimate.dimensions;
+        if self.needs_scale {
+            filters.push(format!("scale={}:{}:flags=lanczos", d.width, d.height));
+        }
+        let (space, primaries, trc) = if self.preserve_hdr {
+            (
+                "bt2020nc",
+                "bt2020",
+                if self.hdr == Some(HdrFormat::Hlg) {
+                    "arib-std-b67"
+                } else {
+                    "smpte2084"
+                },
+            )
+        } else {
+            if self.hdr.is_some() {
+                filters.push(self.tone_map.filter().expect("verified by planner"));
+            } else if self.convert_sdr {
+                filters.push("colorspace=all=bt709:range=tv".into());
+            } else if self.full_range {
+                filters.push("scale=in_range=pc:out_range=tv".into());
+            }
+            ("bt709", "bt709", "bt709")
+        };
+        let pix = if prores {
+            "yuv422p10le"
+        } else if self.preserve_hdr {
+            if self.codec == VideoCodec::Hevc {
+                add(a, &["-profile:v", "main10"]);
+            }
+            if self.is_hardware() {
+                "p010le"
+            } else {
+                "yuv420p10le"
+            }
+        } else {
+            "yuv420p"
+        };
+        filters.push(format!("setparams=range=tv:colorspace={space}:color_primaries={primaries}:color_trc={trc},format={pix}"));
+        if self.device.is_some() {
+            filters.push(
+                if self.preserve_hdr {
+                    "format=p010le,hwupload"
+                } else {
+                    "format=nv12,hwupload"
+                }
+                .into(),
+            );
+        } else {
+            let output = if self.is_hardware() && !vt && !self.preserve_hdr {
+                "nv12"
+            } else {
+                pix
+            };
+            add(a, &["-pix_fmt", output]);
+        }
+        add(
+            a,
+            &[
+                "-vf",
+                &filters.join(","),
+                "-color_range",
+                "tv",
+                "-colorspace",
+                space,
+                "-color_primaries",
+                primaries,
+                "-color_trc",
+                trc,
+            ],
+        );
+    }
+    // Matroska includes the AAC encoder's 1024-sample delay in its stream end
+    // timestamp. Trim the tail only, keeping intentional start offsets intact.
+    fn audio_end(&self, rate: u32) -> String {
+        let delay = if self.container == ContainerFormat::Mkv {
+            1_024_000_000_u64.div_ceil(u64::from(rate))
+        } else {
+            0
+        };
+        seconds(self.duration_us.saturating_sub(delay))
+    }
+    fn audio_args(&self, a: &mut Vec<OsString>) {
+        if self.audio.is_empty() {
+            add(a, &["-an"]);
+            return;
+        }
+        for output in &self.audio {
+            if output.indices.len() == 1 {
+                add(a, &["-map", &format!("0:a:{}", output.indices[0])]);
+            } else {
+                let inputs: String = output
+                    .indices
+                    .iter()
+                    .map(|i| format!("[0:a:{i}]"))
+                    .collect();
+                let graph = format!(
+                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.80:level=0:latency=1[a]",
+                    output.indices.len()
+                );
+                // The latency-compensated limiter can flush a partial AAC block past -t.
+                let graph = format!(
+                    "{graph};[a]atrim=end={}[trimmed]",
+                    self.audio_end(output.rate)
+                );
+                add(a, &["-filter_complex", &graph, "-map", "[trimmed]"]);
+            }
+        }
+        add(a, &["-c:a", "aac"]);
+        for (i, o) in self.audio.iter().enumerate() {
+            let suffix = if self.audio.len() == 1 {
+                String::new()
+            } else {
+                format!(":a:{i}")
+            };
+            if o.indices.len() == 1 {
+                add(
+                    a,
+                    &[
+                        &format!("-filter:a:{i}"),
+                        &format!("atrim=end={}", self.audio_end(o.rate)),
+                    ],
+                );
+            }
+            let bitrate = if suffix.is_empty() {
+                "-b:a".into()
+            } else {
+                format!("-b{suffix}")
+            };
+            add(
+                a,
+                &[
+                    &format!("-ac{suffix}"),
+                    &o.channels.to_string(),
+                    &format!("-ar{suffix}"),
+                    &o.rate.to_string(),
+                    &bitrate,
+                    &o.bps.to_string(),
+                ],
+            );
+        }
+    }
+}

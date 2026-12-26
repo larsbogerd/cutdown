@@ -1,0 +1,612 @@
+use cutdown_core::{naming::output_path, *};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, process::Command, sync::OnceLock};
+use tempfile::tempdir;
+
+fn paths() -> &'static FfmpegPaths {
+    static PATHS: OnceLock<FfmpegPaths> = OnceLock::new();
+    PATHS.get_or_init(|| FfmpegPaths::discover(None, None).unwrap())
+}
+fn caps() -> &'static HardwareCapabilities {
+    static CAPS: OnceLock<HardwareCapabilities> = OnceLock::new();
+    CAPS.get_or_init(|| probe_capabilities(paths(), None))
+}
+fn checked(cmd: &mut Command) -> Vec<u8> {
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{cmd:?}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+fn ffmpeg() -> Command {
+    let mut cmd = Command::new(&paths().ffmpeg);
+    cmd.args(["-nostdin", "-v", "error", "-xerror"]);
+    cmd
+}
+fn obs(path: &Path, big: bool) {
+    let input = if big {
+        "testsrc2=size=1920x1080:rate=60:duration=45,noise=alls=14:allf=t+u:all_seed=11:enable='lt(mod(t,5),2)'"
+    } else {
+        "testsrc2=size=640x360:rate=60:duration=4"
+    };
+    let mut cmd = ffmpeg();
+    cmd.args(["-f", "lavfi", "-i", input]);
+    for hz in [440, 880, 660] {
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=f={hz}:r=48000:d={}", if big { 45 } else { 4 }),
+        ]);
+    }
+    checked(
+        cmd.args([
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "9",
+            "-g",
+            "240",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "160k",
+            "-metadata:s:a:0",
+            "title=Game",
+            "-metadata:s:a:1",
+            "title=Mic",
+            "-metadata:s:a:2",
+            "title=Discord",
+        ])
+        .arg(path),
+    );
+}
+fn fit(target_mb: u64, max_quality: bool) -> ExportSettings {
+    ExportSettings {
+        rate_control: RateControl::FitToSize {
+            target_mb,
+            max_quality,
+        },
+        ..Default::default()
+    }
+}
+async fn export(path: &Path, s: ExportSettings) -> ExportResult {
+    let m = probe_media(paths(), path).unwrap();
+    let plan = plan_export(&m, &s, caps()).unwrap();
+    let dest = output_path(path, None, plan.container, &Default::default()).unwrap();
+    let mut events = vec![];
+    let result = run_export(
+        paths(),
+        &plan,
+        &dest,
+        caps(),
+        &CancellationToken::new(),
+        |p| events.push(p),
+    )
+    .await
+    .unwrap();
+    assert!(events.len() > 1);
+    assert_eq!(events.last().unwrap().percent, 100.0);
+    assert!(result.ffmpeg_command.contains("-progress pipe:1"));
+    result
+}
+fn inspect(path: &Path) -> Value {
+    let data = checked(
+        Command::new(&paths().ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(path),
+    );
+    serde_json::from_slice(&data).unwrap()
+}
+fn faststart(path: &Path) {
+    let data = fs::read(path).unwrap();
+    let mut offset = 0;
+    let mut moov = false;
+    while offset + 8 <= data.len() {
+        let mut size = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let kind = &data[offset + 4..offset + 8];
+        if kind == b"mdat" {
+            assert!(moov);
+            return;
+        }
+        if kind == b"moov" {
+            moov = true;
+        }
+        if size == 1 {
+            size = u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap()) as usize;
+        }
+        assert!(size >= 8);
+        offset += size;
+    }
+    panic!("No mdat");
+}
+fn verify_sdr(path: &Path, seconds: f64, fps: f64) {
+    checked(
+        ffmpeg()
+            .arg("-i")
+            .arg(path)
+            .args(["-map", "0", "-f", "null", "-"]),
+    );
+    faststart(path);
+    let doc = inspect(path);
+    let v = &doc["streams"][0];
+    assert_eq!(v["pix_fmt"], "yuv420p");
+    for key in ["color_space", "color_transfer", "color_primaries"] {
+        assert_eq!(v[key], "bt709");
+    }
+    assert_eq!(v["r_frame_rate"], v["avg_frame_rate"]);
+    assert!(
+        (v["nb_read_frames"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            - seconds * fps)
+            .abs()
+            <= 1.0
+    );
+    for stream in [v, &doc["format"]] {
+        assert!(
+            (stream["duration"].as_str().unwrap().parse::<f64>().unwrap() - seconds).abs()
+                <= 1.0 / fps + 1e-6
+        );
+    }
+}
+
+#[test]
+fn live_capabilities() {
+    let c = caps();
+    eprintln!("{c:#?}");
+    assert!(c.supports("libx264"));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        for encoder in [
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "prores_videotoolbox",
+        ] {
+            assert!(c.supports(encoder));
+        }
+        assert!(c.encoders["hevc_videotoolbox"].main10);
+        assert!(c.encoders["h264_videotoolbox"].quality);
+        if c.version.starts_with("ffmpeg version 9") {
+            assert_eq!(c.tone_map, ToneMapStrategy::PerceptualScale);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "generates a real 1.1 GB OBS-style input and decodes the final MP4"]
+async fn test_done_when_1gb_obs_clip_to_50mb() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("obs.mkv");
+    obs(&path, true);
+    let size = fs::metadata(&path).unwrap().len();
+    eprintln!("OBS input {size} bytes");
+    assert!(size >= 1_000_000_000);
+    let result = export(
+        &path,
+        ExportSettings {
+            trim_in: 1.5,
+            trim_out: Some(43.5),
+            ..fit(50, false)
+        },
+    )
+    .await;
+    eprintln!(
+        "{} output {} bytes in {} attempt(s)",
+        result.encoder, result.size_bytes, result.attempts
+    );
+    assert!(fs::metadata(&result.output_path).unwrap().len() < 50_000_000);
+    verify_sdr(&result.output_path, 42.0, 60.0);
+}
+
+#[tokio::test]
+async fn fit_both_paths_and_accurate_trim() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    for max_quality in [false, true] {
+        let r = export(
+            &path,
+            ExportSettings {
+                trim_in: 0.35,
+                trim_out: Some(3.85),
+                ..fit(10, max_quality)
+            },
+        )
+        .await;
+        assert!(fs::metadata(&r.output_path).unwrap().len() < 10_000_000);
+        if max_quality {
+            assert_eq!(r.encoder, "libx264");
+            assert!(r.ffmpeg_command.contains("-pass 2 -passlogfile job"));
+        } else if caps().supports("h264_videotoolbox") {
+            assert_eq!(r.encoder, "h264_videotoolbox");
+        }
+        verify_sdr(&r.output_path, 3.5, 60.0);
+    }
+}
+#[tokio::test]
+async fn vfr_to_cfr() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vfr.mp4");
+    checked(
+        ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=480x270:rate=60:duration=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=1000:r=48000:d=5",
+                "-vf",
+                "select='lt(mod(t,2),1)+not(mod(n,2))'",
+                "-fps_mode",
+                "vfr",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "210",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&path),
+    );
+    assert!(probe_media(paths(), &path).unwrap().video.is_vfr);
+    let r = export(
+        &path,
+        ExportSettings {
+            trim_in: 0.35,
+            trim_out: Some(3.85),
+            ..Default::default()
+        },
+    )
+    .await;
+    verify_sdr(&r.output_path, 3.5, 60.0);
+}
+#[tokio::test]
+async fn odd_crop_before_scale() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    let r = export(
+        &path,
+        ExportSettings {
+            trim_out: Some(1.0),
+            crop: Some(CropRect {
+                x: 11,
+                y: 7,
+                width: 535,
+                height: 303,
+            }),
+            resolution: Resolution::Custom(Dimensions {
+                width: 321,
+                height: 181,
+            }),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(r.ffmpeg_command.contains("crop=534:302:10:6,scale=320:180"));
+    let v = probe_media(paths(), &r.output_path).unwrap().video;
+    assert_eq!((v.display_width, v.display_height), (320, 180));
+}
+fn tracks(mix_down: bool) -> AudioSelection {
+    AudioSelection::Tracks {
+        audio_indices: vec![0, 1],
+        mix_down,
+        sample_rate: MatchOr::MatchSource,
+        channels: MatchOr::MatchSource,
+        bitrate_kbps: None,
+    }
+}
+fn spectrum(path: &Path, index: usize) -> [f64; 3] {
+    let samples = checked(ffmpeg().arg("-i").arg(path).args([
+        "-ss",
+        "0.25",
+        "-t",
+        "1",
+        "-map",
+        &format!("0:a:{index}"),
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-f",
+        "f32le",
+        "-",
+    ]));
+    assert_eq!(samples.len(), 48000 * 4);
+    [440.0, 880.0, 660.0].map(|freq| {
+        let mut x = 0.0;
+        let mut y = 0.0;
+        for (i, s) in samples.as_chunks::<4>().0.iter().enumerate() {
+            let sample = f32::from_le_bytes(*s) as f64;
+            let (sin, cos) = (std::f64::consts::TAU * freq * i as f64 / 48000.0).sin_cos();
+            x += sample * sin;
+            y += sample * cos;
+        }
+        20.0 * (x.hypot(y) / 48000.0).log10()
+    })
+}
+#[tokio::test]
+async fn audio_routing_and_levels() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("audio.mkv");
+    obs(&path, false);
+    let m = probe_media(paths(), &path).unwrap();
+    assert_eq!(
+        m.audio_tracks
+            .iter()
+            .map(|t| t.title.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["Game", "Mic", "Discord"]
+    );
+    let mut game = 0.0;
+    for (i, audio) in [
+        AudioSelection::default(),
+        tracks(true),
+        tracks(false),
+        AudioSelection::Mute,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = export(
+            &path,
+            ExportSettings {
+                audio,
+                trim_out: Some(1.5),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            probe_media(paths(), &r.output_path)
+                .unwrap()
+                .audio_tracks
+                .len(),
+            [1, 1, 2, 0][i]
+        );
+        if i == 3 {
+            continue;
+        }
+        let [a, b, c] = spectrum(&r.output_path, 0);
+        assert!(a > -40.0 && c < -65.0);
+        if i == 0 {
+            game = a;
+        }
+        if i == 1 {
+            assert!(
+                b > -40.0 && (a - game).abs() < 1.0,
+                "Game {game} dB, mixed {a} dB"
+            );
+        } else {
+            assert!(b < -65.0);
+        }
+        if i == 2 {
+            let [a, b, c] = spectrum(&r.output_path, 1);
+            assert!(a < -65.0 && b > -40.0 && c < -65.0);
+        }
+    }
+}
+#[tokio::test]
+async fn codecs_and_containers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::ProRes] {
+        let r = export(
+            &path,
+            ExportSettings {
+                trim_out: Some(1.0),
+                codec,
+                hardware_acceleration: codec != VideoCodec::Av1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let doc = inspect(&r.output_path);
+        let v = &doc["streams"][0];
+        assert_eq!(v["codec_name"], codec.name());
+        match codec {
+            VideoCodec::Hevc => assert_eq!(v["codec_tag_string"], "hvc1"),
+            VideoCodec::Av1 => assert_eq!(r.encoder, "libsvtav1"),
+            VideoCodec::ProRes => {
+                assert_eq!(r.output_path.extension().unwrap(), "mov");
+                assert_eq!(v["codec_tag_string"], "apcn");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+#[tokio::test]
+async fn hdr_preserve_and_tonemap() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hdr.mkv");
+    checked(ffmpeg().args(["-f","lavfi","-i","nullsrc=s=640x360:r=24:d=1,format=yuv420p10le,geq=lum='64+659*X/639':cb=512:cr=512,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084",
+        "-c:v","libx265","-preset","ultrafast","-pix_fmt","yuv420p10le","-colorspace","bt2020nc","-color_primaries","bt2020","-color_trc","smpte2084","-color_range","tv","-x265-params","log-level=error:lossless=1:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400"]).arg(&path));
+    let source = probe_media(paths(), &path).unwrap();
+    assert!(source.video.is_hdr);
+    let sdr = export(&path, ExportSettings::default()).await;
+    verify_sdr(&sdr.output_path, 1.0, 24.0);
+    let side = checked(
+        Command::new(&paths().ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-of",
+                "json",
+            ])
+            .arg(&sdr.output_path),
+    );
+    let side = String::from_utf8_lossy(&side).to_lowercase();
+    assert!(!side.contains("mastering display") && !side.contains("content light"));
+    let hdr = export(
+        &path,
+        ExportSettings {
+            codec: VideoCodec::Hevc,
+            hdr_handling: HdrHandling::PreserveHdr,
+            ..Default::default()
+        },
+    )
+    .await;
+    let v = probe_media(paths(), &hdr.output_path).unwrap().video;
+    assert_eq!(v.color_transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(v.color_space.as_deref(), Some("bt2020nc"));
+    assert_eq!(v.bit_depth, Some(10));
+}
+#[tokio::test]
+async fn paths_collisions_and_cancellation() {
+    let dir = tempdir().unwrap();
+    let name = if cfg!(windows) {
+        "clip test #1 — café [OBS].mkv"
+    } else {
+        r#"clip "test" #1 — café [OBS].mkv"#
+    };
+    let path = dir.path().join(name);
+    obs(&path, false);
+    let sha = |p: &Path| Sha256::digest(fs::read(p).unwrap());
+    let original = sha(&path);
+    let first = export(&path, ExportSettings::default()).await.output_path;
+    let first_hash = sha(&first);
+    let second = export(&path, ExportSettings::default()).await.output_path;
+    assert!(second.to_string_lossy().ends_with("_cutdown_2.mp4"));
+    assert_eq!(sha(&path), original);
+    assert_eq!(sha(&first), first_hash);
+    let plan = plan_export(
+        &probe_media(paths(), &path).unwrap(),
+        &fit(10, true),
+        caps(),
+    )
+    .unwrap();
+    let token = CancellationToken::new();
+    let result = run_export(paths(), &plan, &first, caps(), &token, |_| token.cancel()).await;
+    assert_eq!(
+        result.unwrap_err().summary,
+        CutdownError::cancelled().summary
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn retry_overshoot_and_hardware_rejection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    let media = probe_media(paths(), &path).unwrap();
+    for failure in ["rejection", "overshoot"] {
+        let mut plan = plan_export(&media, &fit(1, true), caps()).unwrap();
+        if failure == "rejection" {
+            // Simulate a driver disappearing after the capability probe.
+            plan.estimate.encoder = "h264_unavailable".into();
+            plan.passes = 1;
+        } else {
+            // Force an oversize real file, retaining the original cap for verification.
+            plan.estimate.video_bps = Some(4_000_000);
+        }
+        let result = run_export(
+            paths(),
+            &plan,
+            &dir.path().join(failure),
+            caps(),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.encoder, "libx264");
+        assert!(result.attempts > 1 && result.attempts <= 3);
+        assert!(result.size_bytes < 1_000_000);
+        if failure == "overshoot" {
+            assert!(result.ffmpeg_command.contains("packet=size"));
+        } else {
+            assert!(result.ffmpeg_stderr.contains("h264_unavailable"));
+        }
+        verify_sdr(&result.output_path, 4.0, 60.0);
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn software_hevc_two_pass_and_matroska() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    let r = export(
+        &path,
+        ExportSettings {
+            codec: VideoCodec::Hevc,
+            trim_out: Some(2.0),
+            ..fit(1, true)
+        },
+    )
+    .await;
+    assert!(r.ffmpeg_command.contains("pass=2:stats=job.stats"));
+    assert!(r.size_bytes < 1_000_000);
+    let r = export(
+        &path,
+        ExportSettings {
+            container: ContainerFormat::Mkv,
+            trim_out: Some(2.0),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(r.output_path.extension().unwrap(), "mkv");
+    checked(
+        ffmpeg()
+            .arg("-i")
+            .arg(r.output_path)
+            .args(["-map", "0", "-f", "null", "-"]),
+    );
+}
+
+#[test]
+fn capability_cache_round_trip_and_invalidation() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("caps.json");
+    let mut c = probe_capabilities(paths(), Some(&file));
+    assert!(c.supports("libx264"));
+    assert!(file.is_file());
+    c.invalidate_encoder("libx264", Some(&file)).unwrap();
+    assert!(!probe_capabilities(paths(), Some(&file)).supports("libx264"));
+}
