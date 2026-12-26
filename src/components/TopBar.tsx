@@ -1,22 +1,24 @@
 import {
-  FileVideo,
+  AlertTriangle,
   FolderOpen,
+  Layers,
+  Loader2,
   Settings,
   Terminal,
-  AlertTriangle,
+  X,
 } from "lucide-react";
 import type { FfmpegStatus, MediaInfo } from "../types/ipc";
-import {
-  fileNameFromPath,
-  formatBitrate,
-  formatBytes,
-  formatFps,
-} from "../lib/format";
 
 interface TopBarProps {
   media: MediaInfo | null;
   ffmpegStatus: FfmpegStatus | null;
   hasLogError: boolean;
+  exporting: boolean;
+  queueExpanded: boolean;
+  queueCount: number;
+  queueRunning: boolean;
+  onToggleQueue: () => void;
+  onCloseClip: () => void;
   onOpenClip: () => void;
   onOpenLog: () => void;
   onOpenSettings: () => void;
@@ -26,6 +28,12 @@ export function TopBar({
   media,
   ffmpegStatus,
   hasLogError,
+  exporting,
+  queueExpanded,
+  queueCount,
+  queueRunning,
+  onToggleQueue,
+  onCloseClip,
   onOpenClip,
   onOpenLog,
   onOpenSettings,
@@ -34,130 +42,93 @@ export function TopBar({
     typeof navigator !== "undefined" &&
     navigator.platform.toUpperCase().includes("MAC");
 
-  const hdrLabel = media?.video.isHdr
-    ? media.video.hdrFormat === "pq"
-      ? "HDR10"
-      : media.video.hdrFormat === "hlg"
-        ? "HLG"
-        : "HDR"
-    : null;
-
-  const audioCount = media?.audioTracks.length ?? 0;
-
   return (
     <header className="shrink-0 flex flex-col border-b border-[#34343B] bg-[#202023]">
       <div className="h-11 px-3 flex items-center justify-between gap-3">
-        {/* Left: Studio mark + title */}
+        {/* Left: Studio mark + title + Batch Queue toggle */}
         <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-6 h-6 rounded bg-[#2D8CFF]/15 border border-[#2D8CFF]/40 flex items-center justify-center">
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
-            >
-              <rect
-                x="1.5"
-                y="2.5"
-                width="13"
-                height="11"
-                rx="1.5"
-                stroke="#2D8CFF"
-                strokeWidth="1.4"
-              />
-              <path
-                d="M5 2.5V13.5M11 2.5V13.5"
-                stroke="#2D8CFF"
-                strokeWidth="1.3"
-                strokeLinecap="round"
-              />
-              <rect x="6.5" y="5.5" width="3" height="5" rx="0.5" fill="#2D8CFF" />
-            </svg>
-          </div>
-          <span className="font-semibold text-[13.5px] tracking-[-0.01em] text-[#ECECEF]">
-            Cutdown
-          </span>
-        </div>
-
-        {/* Center: Loaded clip metadata strip */}
-        <div className="flex-1 min-w-0 flex items-center justify-center">
-          {media ? (
-            <div className="flex items-center gap-2 min-w-0 max-w-full px-2.5 py-1 rounded bg-[#18181A] border border-[#34343B] text-[12px]">
-              <FileVideo className="w-3.5 h-3.5 text-[#9C9CA6] shrink-0" />
-              <span
-                className="font-medium text-[#ECECEF] truncate max-w-[240px]"
-                title={media.path}
+          <div className="flex items-center gap-2">
+            <div className="w-6 h-6 rounded bg-[#2D8CFF]/15 border border-[#2D8CFF]/40 flex items-center justify-center">
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
               >
-                {fileNameFromPath(media.path)}
-              </span>
-
-              <span className="text-[#34343B] select-none">|</span>
-
-              <span className="font-mono tabular-nums text-[#9C9CA6] shrink-0">
-                {media.video.displayWidth}×{media.video.displayHeight}
-              </span>
-
-              <span className="text-[#34343B] select-none">·</span>
-
-              <span className="font-mono tabular-nums text-[#9C9CA6] shrink-0 flex items-center gap-1">
-                {formatFps(media.video.rFrameRate)}
-                {media.video.isVfr && (
-                  <span
-                    className="px-1 py-0.2 rounded text-[10px] font-sans font-medium bg-[#E5A024]/15 text-[#E5A024] border border-[#E5A024]/30"
-                    title="Variable frame rate source — normalized to constant frame rate on export"
-                  >
-                    VFR
-                  </span>
-                )}
-              </span>
-
-              <span className="text-[#34343B] select-none hidden md:inline">·</span>
-
-              <span className="text-[#9C9CA6] uppercase font-mono text-[11px] shrink-0 hidden md:inline">
-                {media.video.codec}
-              </span>
-
-              {hdrLabel && (
-                <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-[#2D8CFF]/15 text-[#7AB8FF] border border-[#2D8CFF]/35 shrink-0">
-                  {hdrLabel}
-                </span>
-              )}
-
-              {media.bitrate != null && media.bitrate > 0 && (
-                <>
-                  <span className="text-[#34343B] select-none hidden lg:inline">·</span>
-                  <span className="font-mono tabular-nums text-[#9C9CA6] shrink-0 hidden lg:inline">
-                    {formatBitrate(media.bitrate)}
-                  </span>
-                </>
-              )}
-
-              <span className="text-[#34343B] select-none hidden sm:inline">·</span>
-
-              <span className="font-mono tabular-nums text-[#9C9CA6] shrink-0 hidden sm:inline">
-                {formatBytes(media.sizeBytes)}
-              </span>
-
-              <span className="text-[#34343B] select-none hidden xl:inline">·</span>
-
-              <span className="text-[#9C9CA6] shrink-0 hidden xl:inline">
-                {audioCount === 0
-                  ? "No audio"
-                  : audioCount === 1
-                    ? "1 audio track"
-                    : `${audioCount} audio tracks`}
-              </span>
+                <rect
+                  x="1.5"
+                  y="2.5"
+                  width="13"
+                  height="11"
+                  rx="1.5"
+                  stroke="#2D8CFF"
+                  strokeWidth="1.4"
+                />
+                <path
+                  d="M5 2.5V13.5M11 2.5V13.5"
+                  stroke="#2D8CFF"
+                  strokeWidth="1.3"
+                  strokeLinecap="round"
+                />
+                <rect x="6.5" y="5.5" width="3" height="5" rx="0.5" fill="#2D8CFF" />
+              </svg>
             </div>
-          ) : (
-            <span className="text-[12px] text-[#6C6C76]">
-              No clip loaded
+            <span className="font-semibold text-[13.5px] tracking-[-0.01em] text-[#ECECEF]">
+              Cutdown
             </span>
-          )}
+          </div>
+
+          <span className="h-4 w-px bg-[#34343B]" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={onToggleQueue}
+            className={`h-7 px-2.5 rounded border text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+              queueExpanded
+                ? "bg-[#2D8CFF]/18 border-[#2D8CFF]/60 text-[#ECECEF]"
+                : "bg-[#2A2A2F] hover:bg-[#33333A] border-[#34343B] text-[#ECECEF]"
+            }`}
+            title={`Toggle batch queue (${isMac ? "⌘B" : "Ctrl+B"})`}
+          >
+            {queueRunning ? (
+              <Loader2 className="w-3.5 h-3.5 text-[#2D8CFF] animate-spin" />
+            ) : (
+              <Layers className="w-3.5 h-3.5 text-[#9C9CA6]" />
+            )}
+            <span>Queue</span>
+            {queueCount > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded font-mono tabular-nums text-[10.5px] ${
+                  queueRunning
+                    ? "bg-[#2D8CFF] text-white"
+                    : "bg-[#18181A] border border-[#34343B] text-[#9C9CA6]"
+                }`}
+              >
+                {queueCount}
+              </span>
+            )}
+          </button>
         </div>
+
+        {/* Center: intentionally clean */}
+        <div className="flex-1 min-w-0" />
 
         {/* Right: Primary studio actions */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {media && (
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={onCloseClip}
+              className="h-7 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] text-[12px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title={`Close clip (${isMac ? "⌘N" : "Ctrl+N"})`}
+            >
+              <X className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Close clip</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenClip}
@@ -175,7 +146,7 @@ export function TopBar({
             type="button"
             onClick={onOpenLog}
             className="relative h-7 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="View FFmpeg command and log"
+            title={`View FFmpeg command and log (${isMac ? "⌘L" : "Ctrl+L"})`}
           >
             <Terminal className="w-3.5 h-3.5 text-[#9C9CA6]" />
             <span className="hidden sm:inline">FFmpeg log</span>

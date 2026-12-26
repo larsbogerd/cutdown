@@ -15,6 +15,7 @@ interface CropOverlayProps {
   displayWidth: number;
   displayHeight: number;
   aspectPreset: CropAspectPreset;
+  customAspectRatio?: number | null;
   interactive: boolean;
   onChange: (next: CropRect) => void;
 }
@@ -35,6 +36,7 @@ export function CropOverlay({
   displayWidth,
   displayHeight,
   aspectPreset,
+  customAspectRatio = null,
   interactive,
   onChange,
 }: CropOverlayProps) {
@@ -55,7 +57,10 @@ export function CropOverlay({
   const boxW = crop.width * scaleX;
   const boxH = crop.height * scaleY;
 
-  const ratio = aspectRatioValue(aspectPreset, maxW, maxH);
+  const ratio =
+    customAspectRatio != null && Number.isFinite(customAspectRatio) && customAspectRatio > 0
+      ? customAspectRatio
+      : aspectRatioValue(aspectPreset, maxW, maxH);
 
   const handlePointerDown = (
     e: React.PointerEvent<HTMLDivElement>,

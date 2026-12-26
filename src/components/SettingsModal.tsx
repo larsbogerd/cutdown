@@ -53,6 +53,9 @@ export function SettingsModal({
   const [rememberFolder, setRememberFolder] = useState(
     settings.rememberLastOutputFolder
   );
+  const [askBeforeSplit, setAskBeforeSplit] = useState(
+    !settings.skipSplitConfirmation
+  );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [reprobing, setReprobing] = useState(false);
@@ -64,6 +67,7 @@ export function SettingsModal({
       setFfmpegPath(settings.customFfmpegPath ?? "");
       setFfprobePath(settings.customFfprobePath ?? "");
       setRememberFolder(settings.rememberLastOutputFolder);
+      setAskBeforeSplit(!settings.skipSplitConfirmation);
       setSaveError(null);
       setCacheMessage(null);
     }
@@ -88,6 +92,7 @@ export function SettingsModal({
         customFfprobePath: ffprobePath.trim() || null,
         rememberLastOutputFolder: rememberFolder,
         lastOutputFolder: rememberFolder ? settings.lastOutputFolder : null,
+        skipSplitConfirmation: !askBeforeSplit,
       });
       onClose();
     } catch (err) {
@@ -179,6 +184,23 @@ export function SettingsModal({
                 </div>
                 <div className="text-[11px] text-[#6C6C76]">
                   When off, exports default to the same folder as the source clip.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-2.5 p-2.5 rounded bg-[#18181A] border border-[#34343B] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={askBeforeSplit}
+                onChange={(e) => setAskBeforeSplit(e.target.checked)}
+                className="mt-0.5 w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
+              />
+              <div>
+                <div className="text-[12px] text-[#ECECEF]">
+                  Ask before splitting clip into queue
+                </div>
+                <div className="text-[11px] text-[#6C6C76]">
+                  Show a confirmation dialog when pressing S or clicking Split at the playhead.
                 </div>
               </div>
             </label>

@@ -108,6 +108,39 @@ export function formatBytes(bytes: number): string {
   return `${(safe / 1_000_000_000).toFixed(2)} GB`;
 }
 
+/**
+ * Format an honest min–max byte range for variable Quality-mode estimates
+ * (e.g. "~45–95 MB", "~1.8–3.6 MB", "~800 KB–1.6 MB").
+ */
+export function formatBytesRange(minBytes: number, maxBytes: number): string {
+  const lo = Math.max(0, Number.isFinite(minBytes) ? minBytes : 0);
+  const hi = Math.max(lo, Number.isFinite(maxBytes) ? maxBytes : lo);
+
+  if (hi < 1_000) {
+    return `~${Math.round(lo)}–${Math.round(hi)} B`;
+  }
+  if (lo >= 1_000 && hi < 1_000_000) {
+    const loKb = lo / 1_000;
+    const hiKb = hi / 1_000;
+    if (loKb < 10) {
+      return `~${loKb.toFixed(1)}–${hiKb.toFixed(1)} KB`;
+    }
+    return `~${Math.round(loKb)}–${Math.round(hiKb)} KB`;
+  }
+  if (lo >= 1_000_000 && hi < 1_000_000_000) {
+    const loMb = lo / 1_000_000;
+    const hiMb = hi / 1_000_000;
+    if (loMb < 10) {
+      return `~${loMb.toFixed(1)}–${hiMb.toFixed(1)} MB`;
+    }
+    return `~${Math.round(loMb)}–${Math.round(hiMb)} MB`;
+  }
+  if (lo >= 1_000_000_000) {
+    return `~${(lo / 1_000_000_000).toFixed(2)}–${(hi / 1_000_000_000).toFixed(2)} GB`;
+  }
+  return `~${formatBytes(lo)}–${formatBytes(hi)}`;
+}
+
 export function formatBitrate(bps: number): string {
   const safe = Number.isFinite(bps) && bps > 0 ? bps : 0;
   if (safe < 1_000) {
@@ -392,6 +425,102 @@ export function applyCropAspect(
   return { x, y, width, height };
 }
 
+/**
+ * Check whether a target output W×H diverges from the active frame aspect ratio
+ * by more than `tolerance` (default 2%).
+ */
+export function isAspectRatioMismatch(
+  targetWidth: number,
+  targetHeight: number,
+  currentWidth: number,
+  currentHeight: number,
+  tolerance = 0.02
+): boolean {
+  if (
+    targetWidth <= 0 ||
+    targetHeight <= 0 ||
+    currentWidth <= 0 ||
+    currentHeight <= 0
+  ) {
+    return false;
+  }
+  const targetRatio = targetWidth / targetHeight;
+  const currentRatio = currentWidth / currentHeight;
+  return Math.abs(targetRatio - currentRatio) / currentRatio > tolerance;
+}
+
+/**
+ * Compute the largest centered, even-pixel crop rectangle inside `[0, sourceW] x [0, sourceH]`
+ * matching the exact target aspect ratio `targetWidth / targetHeight`.
+ */
+export function computeAspectMatchedCrop(
+  targetWidth: number,
+  targetHeight: number,
+  sourceW: number,
+  sourceH: number
+): CropRect {
+  const maxW = Math.max(2, snapEvenFloor(sourceW));
+  const maxH = Math.max(2, snapEvenFloor(sourceH));
+  if (targetWidth <= 0 || targetHeight <= 0) {
+    return { x: 0, y: 0, width: maxW, height: maxH };
+  }
+
+  const ratio = targetWidth / targetHeight;
+  let width: number;
+  let height: number;
+  if (maxW / maxH > ratio) {
+    height = maxH;
+    width = Math.max(2, Math.min(maxW, snapEvenRound(height * ratio)));
+  } else {
+    width = maxW;
+    height = Math.max(2, Math.min(maxH, snapEvenRound(width / ratio)));
+  }
+
+  if (width > maxW) width = maxW;
+  if (height > maxH) height = maxH;
+
+  const x = snapEvenFloor(Math.max(0, (maxW - width) / 2));
+  const y = snapEvenFloor(Math.max(0, (maxH - height) / 2));
+
+  return { x, y, width, height };
+}
+
+/**
+ * Evaluate whether the playhead can cleanly split the active trim range into
+ * two non-empty parts, snapping to exact frame start.
+ */
+export function computeSplitPoint(
+  currentTime: number,
+  trimIn: number,
+  trimOut: number,
+  fps: number
+): {
+  valid: boolean;
+  splitTime: number;
+  part1Duration: number;
+  part2Duration: number;
+} {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 60;
+  const minGap = Math.max(1 / safeFps, 0.04);
+  const splitTime = snapToFrameStart(currentTime, safeFps);
+  const valid =
+    Number.isFinite(currentTime) &&
+    Number.isFinite(trimIn) &&
+    Number.isFinite(trimOut) &&
+    trimOut > trimIn + minGap * 2 &&
+    currentTime > trimIn + minGap &&
+    currentTime < trimOut - minGap &&
+    splitTime > trimIn &&
+    splitTime < trimOut;
+
+  return {
+    valid,
+    splitTime,
+    part1Duration: valid ? Math.max(0, splitTime - trimIn) : 0,
+    part2Duration: valid ? Math.max(0, trimOut - splitTime) : 0,
+  };
+}
+
 export function applyCodecChange(
   settings: ExportSettings,
   codec: VideoCodec
@@ -519,6 +648,14 @@ export function friendlyEncoderLabel(encoder: string): string {
   return ENCODER_LABELS[encoder] ?? encoder;
 }
 
+export function shortEncoderLabel(encoder: string): string {
+  const full = friendlyEncoderLabel(encoder);
+  if (isHardwareEncoder(encoder)) {
+    return full.replace(/\s*\([^)]+\)$/, "");
+  }
+  return full;
+}
+
 export function isHardwareEncoder(encoder: string): boolean {
   return (
     encoder.includes("videotoolbox") ||
@@ -559,10 +696,36 @@ export function joinPath(folder: string, fileName: string): string {
   return `${cleanFolder}${sep}${cleanFile}`;
 }
 
-const KNOWN_VIDEO_EXT_RE = /\.(mp4|mkv|mov|webm|avi|m4v|ts|m2ts|flv|wmv)$/i;
+export const KNOWN_VIDEO_EXTENSIONS = [
+  "mkv",
+  "mp4",
+  "mov",
+  "webm",
+  "avi",
+  "m4v",
+  "ts",
+  "m2ts",
+  "flv",
+  "wmv",
+  "mxf",
+] as const;
+
+const KNOWN_VIDEO_EXT_RE = new RegExp(
+  `\\.(${KNOWN_VIDEO_EXTENSIONS.join("|")})$`,
+  "i"
+);
 
 export function stripKnownVideoExtension(fileName: string): string {
   return fileName.trim().replace(KNOWN_VIDEO_EXT_RE, "");
+}
+
+export function buildOutputFileName(
+  stem: string,
+  container: ContainerFormat
+): string {
+  const clean = stripKnownVideoExtension(stem).trim();
+  if (!clean) return "";
+  return `${clean}.${container}`;
 }
 
 export function replaceFileExtension(

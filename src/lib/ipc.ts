@@ -13,6 +13,7 @@ import type {
   ExportSettings,
   HardwareCapabilities,
   MediaInfo,
+  MenuAction,
   Preset,
   PreviewReadyEvent,
   PreviewSession,
@@ -91,6 +92,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
     customFfprobePath: null,
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
+    skipSplitConfirmation: false,
   },
   builtInPresets: [
     {
@@ -370,6 +372,15 @@ export async function onQueueUpdated(
   });
 }
 
+export async function onMenuAction(
+  handler: (action: MenuAction) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<MenuAction>("menu-action", (event) => {
+    handler(event.payload);
+  });
+}
+
 // File & folder pickers
 
 const VIDEO_EXTENSIONS = [
@@ -383,6 +394,7 @@ const VIDEO_EXTENSIONS = [
   "m2ts",
   "flv",
   "wmv",
+  "mxf",
 ];
 
 export async function pickVideoFile(): Promise<string | null> {

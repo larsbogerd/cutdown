@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Repeat,
   RotateCcw,
+  Scissors,
   SkipBack,
   SkipForward,
   Upload,
@@ -47,7 +48,10 @@ interface VideoMonitorProps {
   crop: CropRect | null;
   cropMode: boolean;
   cropAspect: CropAspectPreset;
+  customCropAspectRatio?: number | null;
+  matchedOutputLabel?: string | null;
   soloAudioTrackIndex: number | null;
+  canSplit: boolean;
   isDragOver: boolean;
   onOpenClip: () => void;
   onTimeUpdate: (t: number) => void;
@@ -57,6 +61,7 @@ interface VideoMonitorProps {
   onJumpSeconds: (deltaSec: number) => void;
   onSetIn: () => void;
   onSetOut: () => void;
+  onSplitAtPlayhead: () => void;
   onToggleLoop: () => void;
   onToggleCropMode: () => void;
   onCropChange: (crop: CropRect | null) => void;
@@ -90,7 +95,10 @@ export function VideoMonitor({
   crop,
   cropMode,
   cropAspect,
+  customCropAspectRatio = null,
+  matchedOutputLabel = null,
   soloAudioTrackIndex,
+  canSplit,
   isDragOver,
   onOpenClip,
   onTimeUpdate,
@@ -100,6 +108,7 @@ export function VideoMonitor({
   onJumpSeconds,
   onSetIn,
   onSetOut,
+  onSplitAtPlayhead,
   onToggleLoop,
   onToggleCropMode,
   onCropChange,
@@ -454,7 +463,7 @@ export function VideoMonitor({
   };
 
   return (
-    <section className="flex-1 min-h-0 flex flex-col bg-[#18181A]">
+    <section className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#18181A]">
       {/* Recessed Monitor Well */}
       <div
         ref={wellRef}
@@ -480,7 +489,7 @@ export function VideoMonitor({
                 Drop a video clip here or click Open
               </p>
               <p className="mt-1 text-[12px] text-[#6C6C76]">
-                MKV, MP4, MOV, WebM — hardware-accelerated trim, crop &amp; fit-to-size
+                MKV, MP4, MOV, MXF, WebM — hardware-accelerated trim, crop &amp; fit-to-size
               </p>
             </div>
           </button>
@@ -601,6 +610,7 @@ export function VideoMonitor({
                 displayWidth={fittedRect.width}
                 displayHeight={fittedRect.height}
                 aspectPreset={cropAspect}
+                customAspectRatio={customCropAspectRatio}
                 interactive={cropMode}
                 onChange={(next) => onCropChange(next)}
               />
@@ -653,7 +663,7 @@ export function VideoMonitor({
           <div className="flex items-center gap-1 flex-wrap">
             <span className="text-[#9C9CA6] mr-1">Aspect</span>
             {ASPECT_OPTIONS.map((opt) => {
-              const active = cropAspect === opt.id;
+              const active = !matchedOutputLabel && cropAspect === opt.id;
               return (
                 <button
                   key={opt.id}
@@ -669,6 +679,14 @@ export function VideoMonitor({
                 </button>
               );
             })}
+            {matchedOutputLabel && (
+              <span
+                className="ml-1 h-6 px-2 rounded bg-[#2D8CFF]/15 border border-[#2D8CFF]/40 text-[#7AB8FF] text-[11px] font-medium inline-flex items-center font-mono tabular-nums"
+                title="Crop box aspect ratio is locked to your custom output resolution"
+              >
+                Matched to output ({matchedOutputLabel})
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -747,6 +765,18 @@ export function VideoMonitor({
             title="Set trim Out point (O)"
           >
             Set out <span className="ml-1 font-mono text-[10px] text-[#6C6C76]">O</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!media || !canSplit}
+            onClick={onSplitAtPlayhead}
+            className="h-7 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Split clip at playhead into batch queue (S)"
+          >
+            <Scissors className="w-3 h-3 text-[#9C9CA6]" />
+            <span>Split</span>
+            <span className="ml-0.5 font-mono text-[10px] text-[#6C6C76]">S</span>
           </button>
         </div>
 
