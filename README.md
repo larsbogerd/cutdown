@@ -11,7 +11,7 @@ Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It 
 
 | System | File |
 |---|---|
-| Windows (x64) | `-setup.exe` or portable `.zip` when available |
+| Windows (x64) | `-setup.exe` or portable `.zip` |
 | macOS (Apple Silicon) | `.dmg` |
 | Linux (x64) | `.AppImage` or `.deb` |
 
