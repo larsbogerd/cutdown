@@ -1,0 +1,506 @@
+use crate::{
+    preview::PreviewSession,
+    settings::AppSettings,
+    state::{AppBootstrap, AppState, Installation, Jobs, QueueStateEvent},
+};
+use cutdown_core::{
+    CancellationToken, ContainerFormat, CutdownError, ExportEstimate, ExportProgress, ExportResult,
+    ExportSettings, MediaInfo, Result, estimate_export,
+    naming::{available_path, output_path},
+    plan_export,
+    presets::{self, Preset},
+    probe_media,
+    queue::{QueueItem, QueueItemStatus},
+    run_export,
+};
+use serde::Serialize;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
+use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
+
+#[tauri::command]
+pub fn get_app_bootstrap(state: State<'_, AppState>) -> Result<AppBootstrap> {
+    state.bootstrap()
+}
+
+async fn inspect(installation: &Installation, path: PathBuf) -> Result<MediaInfo> {
+    let paths = installation.paths.clone();
+    tokio::task::spawn_blocking(move || probe_media(&paths, &path))
+        .await
+        .map_err(|e| CutdownError::new(format!("Could not inspect the clip. {e}")))?
+}
+
+#[tauri::command]
+pub async fn probe_clip(state: State<'_, AppState>, path: String) -> Result<MediaInfo> {
+    inspect(&state.installation()?, path.into()).await
+}
+
+#[tauri::command]
+pub async fn prepare_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<PreviewSession> {
+    let token = state.preview.begin();
+    let installation = state.installation()?;
+    let media = inspect(&installation, path.into()).await?;
+    let caps = if media.video.is_hdr || crate::preview::needs_proxy(&media) {
+        installation.capabilities().await?
+    } else {
+        Default::default()
+    };
+    state
+        .preview
+        .prepare_preview(
+            token,
+            installation.paths.ffmpeg,
+            media,
+            caps,
+            move |event| {
+                let _ = app.emit("preview-ready", event);
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn estimate_export_cmd(
+    state: State<'_, AppState>,
+    media: MediaInfo,
+    settings: ExportSettings,
+) -> Result<ExportEstimate> {
+    let caps = state.installation()?.capabilities().await?;
+    estimate_export(&media, &settings, &caps)
+}
+
+fn reserved_destinations(jobs: &Jobs) -> HashSet<PathBuf> {
+    jobs.queue
+        .items()
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.status,
+                QueueItemStatus::Pending | QueueItemStatus::Running
+            )
+        })
+        .filter_map(|item| item.destination.clone())
+        .collect()
+}
+
+#[tauri::command]
+pub fn suggest_output_path(
+    state: State<'_, AppState>,
+    source: String,
+    folder: Option<String>,
+    container: ContainerFormat,
+) -> Result<String> {
+    let folder = folder.or_else(|| state.output_folder());
+    let reserved = reserved_destinations(&state.jobs.lock().unwrap());
+    let path = output_path(
+        Path::new(&source),
+        folder.as_deref().map(Path::new),
+        container,
+        &reserved,
+    )?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportProgressEvent {
+    job_id: String,
+    queue_item_id: Option<u64>,
+    progress: ExportProgress,
+}
+
+struct Job {
+    id: String,
+    queue_item_id: Option<u64>,
+    token: CancellationToken,
+    destination: Option<PathBuf>,
+}
+
+impl Job {
+    async fn run(
+        self,
+        app: &AppHandle,
+        installation: Installation,
+        media: MediaInfo,
+        settings: ExportSettings,
+    ) -> Result<ExportResult> {
+        let state = app.state::<AppState>();
+        let caps = tokio::select! {
+            _ = self.token.cancelled() => return Err(CutdownError::cancelled()),
+            caps = installation.capabilities() => caps?,
+        };
+        let plan = plan_export(&media, &settings, &caps)?;
+        if let Some(id) = self.queue_item_id {
+            let mut jobs = state.jobs.lock().unwrap();
+            jobs.estimates.insert(id, plan.estimate.clone());
+            jobs.publish(app);
+        }
+        let destination = match &self.destination {
+            Some(path) => path.clone(),
+            None => {
+                let folder = state.output_folder();
+                let reserved = reserved_destinations(&state.jobs.lock().unwrap());
+                output_path(
+                    &media.path,
+                    folder.as_deref().map(Path::new),
+                    plan.container,
+                    &reserved,
+                )?
+            }
+        };
+        let result = run_export(
+            &installation.paths,
+            &plan,
+            &destination,
+            &caps,
+            &self.token,
+            |progress| {
+                if let Some(id) = self.queue_item_id {
+                    state.jobs.lock().unwrap().progress = Some((id, progress.clone()));
+                }
+                let _ = app.emit(
+                    "export-progress",
+                    ExportProgressEvent {
+                        job_id: self.id.clone(),
+                        queue_item_id: self.queue_item_id,
+                        progress,
+                    },
+                );
+            },
+        )
+        .await?;
+        if self.destination.is_some() {
+            state.remember_folder(&result.output_path);
+        }
+        Ok(result)
+    }
+}
+
+#[tauri::command]
+pub async fn start_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    media: MediaInfo,
+    settings: ExportSettings,
+    destination: String,
+    job_id: Option<String>,
+) -> Result<ExportResult> {
+    let installation = state.installation()?;
+    let job = Job {
+        id: job_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+        queue_item_id: None,
+        token: CancellationToken::new(),
+        destination: Some(destination.into()),
+    };
+    {
+        let mut jobs = state.jobs.lock().unwrap();
+        jobs.ensure_idle()?;
+        jobs.single = Some((job.id.clone(), job.token.clone()));
+    }
+    let outcome = job.run(&app, installation, media, settings).await;
+    state.jobs.lock().unwrap().single = None;
+    state.idle.notify_one();
+    outcome
+}
+
+#[tauri::command]
+pub fn cancel_export(state: State<'_, AppState>, job_id: Option<String>) -> Result<()> {
+    let jobs = state.jobs.lock().unwrap();
+    if let Some((id, token)) = &jobs.single
+        && job_id.as_ref().is_none_or(|target| target == id)
+    {
+        token.cancel();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_custom_preset(state: State<'_, AppState>, preset: Preset) -> Result<Vec<Preset>> {
+    state.change_presets(|path| presets::save_preset(path, preset))
+}
+
+#[tauri::command]
+pub fn delete_custom_preset(state: State<'_, AppState>, name: String) -> Result<Vec<Preset>> {
+    state.change_presets(|path| presets::delete_preset(path, &name).map(|_| ()))
+}
+
+#[tauri::command]
+pub fn update_app_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppBootstrap> {
+    state.configure(&app, settings)
+}
+
+#[tauri::command]
+pub async fn reveal_in_folder(path: String) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    if !path.try_exists()? {
+        return Err(CutdownError::new("This file no longer exists."));
+    }
+    #[cfg(target_os = "macos")]
+    let status = tokio::process::Command::new("open")
+        .arg("-R")
+        .arg(&path)
+        .status()
+        .await?;
+    #[cfg(target_os = "windows")]
+    let status = tokio::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(&path)
+        .status()
+        .await?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let status = tokio::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(&path))
+        .status()
+        .await?;
+    if !status.success() && !cfg!(target_os = "windows") {
+        return Err(CutdownError::new("Could not open the containing folder."));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn queue_list(state: State<'_, AppState>) -> Result<QueueStateEvent> {
+    Ok(state.jobs.lock().unwrap().snapshot())
+}
+
+fn modify(
+    app: &AppHandle,
+    change: impl FnOnce(&mut Jobs) -> Result<()>,
+) -> Result<QueueStateEvent> {
+    let state = app.state::<AppState>();
+    let mut jobs = state.jobs.lock().unwrap();
+    change(&mut jobs)?;
+    Ok(jobs.publish(app))
+}
+
+#[tauri::command]
+pub fn queue_add(
+    app: AppHandle,
+    source: String,
+    settings: ExportSettings,
+    destination: Option<String>,
+) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| {
+        add_item(
+            jobs,
+            source.into(),
+            settings,
+            destination.map(PathBuf::from),
+        )
+    })
+}
+
+fn add_item(
+    jobs: &mut Jobs,
+    source: PathBuf,
+    settings: ExportSettings,
+    mut destination: Option<PathBuf>,
+) -> Result<()> {
+    // Two clicks on Add can reuse the same suggestion before the UI refreshes.
+    if let Some(path) = &mut destination {
+        let reserved = reserved_destinations(jobs);
+        if reserved.contains(path) {
+            *path = available_path(path, &reserved)?;
+        }
+    }
+    let id = jobs.queue.add(source, settings.clone());
+    if destination.is_some() {
+        jobs.queue.update(id, settings, destination)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn queue_bulk_add(
+    app: AppHandle,
+    sources: Vec<String>,
+    settings: ExportSettings,
+) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| {
+        jobs.queue
+            .bulk_add(sources.into_iter().map(PathBuf::from), &settings);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn queue_update(
+    app: AppHandle,
+    id: u64,
+    settings: ExportSettings,
+    destination: Option<String>,
+) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| {
+        jobs.queue
+            .update(id, settings, destination.map(PathBuf::from))?;
+        jobs.estimates.remove(&id);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn queue_remove(app: AppHandle, id: u64) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| {
+        jobs.queue.remove(id)?;
+        jobs.estimates.remove(&id);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn queue_reorder(app: AppHandle, id: u64, to: usize) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| jobs.queue.reorder(id, to))
+}
+
+#[tauri::command]
+pub fn queue_clear_finished(app: AppHandle) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| {
+        let finished: Vec<_> = jobs
+            .queue
+            .items()
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item.status,
+                    QueueItemStatus::Pending | QueueItemStatus::Running
+                )
+            })
+            .map(|item| item.id)
+            .collect();
+        for id in finished {
+            jobs.queue.remove(id)?;
+            jobs.estimates.remove(&id);
+        }
+        Ok(())
+    })
+}
+
+async fn run_item(
+    app: &AppHandle,
+    item: QueueItem,
+    token: &CancellationToken,
+) -> Result<ExportResult> {
+    let installation = app.state::<AppState>().installation()?;
+    let media = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(CutdownError::cancelled()),
+        media = inspect(&installation, item.source) => media?,
+    };
+    Job {
+        id: Uuid::new_v4().to_string(),
+        queue_item_id: Some(item.id),
+        token: token.clone(),
+        destination: item.destination,
+    }
+    .run(app, installation, media, item.settings)
+    .await
+}
+
+async fn run_queue(app: AppHandle, token: CancellationToken) {
+    let state = app.state::<AppState>();
+    loop {
+        let item = {
+            let mut jobs = state.jobs.lock().unwrap();
+            let next = if token.is_cancelled() {
+                None
+            } else {
+                jobs.queue.start_next()
+            };
+            let Some(item) = next else {
+                jobs.runner = None;
+                jobs.publish(&app);
+                state.idle.notify_one();
+                return;
+            };
+            jobs.publish(&app);
+            item
+        };
+        let id = item.id;
+        let outcome = run_item(&app, item, &token).await;
+        let mut jobs = state.jobs.lock().unwrap();
+        jobs.progress = None;
+        // BatchQueue disallows editing or removing a claimed item.
+        jobs.queue
+            .finish(id, outcome)
+            .expect("queue runner owns the claimed item");
+        jobs.publish(&app);
+    }
+}
+
+#[tauri::command]
+pub fn queue_start(app: AppHandle) -> Result<QueueStateEvent> {
+    let token = CancellationToken::new();
+    let event = modify(&app, |jobs| {
+        jobs.ensure_idle()?;
+        jobs.runner = Some(token.clone());
+        Ok(())
+    })?;
+    tauri::async_runtime::spawn(run_queue(app, token));
+    Ok(event)
+}
+
+#[tauri::command]
+pub fn queue_stop(app: AppHandle) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| {
+        if let Some(token) = &jobs.runner {
+            token.cancel();
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_active_queue_items_reserve_explicit_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("game.mkv");
+        let first = dir.path().join("game_cutdown.mp4");
+        let second = dir.path().join("game_cutdown_2.mp4");
+        let mut jobs = Jobs::default();
+        let suggest = |jobs: &Jobs| {
+            output_path(
+                &source,
+                None,
+                ContainerFormat::Mp4,
+                &reserved_destinations(jobs),
+            )
+            .unwrap()
+        };
+        assert_eq!(suggest(&jobs), first);
+        add_item(
+            &mut jobs,
+            source.clone(),
+            Default::default(),
+            Some(first.clone()),
+        )
+        .unwrap();
+        assert_eq!(suggest(&jobs), second);
+        let running = jobs.queue.start_next().unwrap();
+        add_item(
+            &mut jobs,
+            source.clone(),
+            Default::default(),
+            Some(first.clone()),
+        )
+        .unwrap();
+        assert_eq!(jobs.queue.items()[1].destination.as_ref(), Some(&second));
+        jobs.queue.add(source.clone(), Default::default());
+        assert_eq!(suggest(&jobs), dir.path().join("game_cutdown_3.mp4"));
+        jobs.queue.cancel(running.id).unwrap();
+        assert_eq!(suggest(&jobs), first);
+    }
+}

@@ -268,9 +268,9 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         let packets = raw["streams"]
             .as_array()
             .and_then(|streams| {
-                streams.iter().find(|s| {
-                    s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1
-                })
+                streams
+                    .iter()
+                    .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
             })
             .and_then(|s| s["nb_read_packets"].as_str())
             .and_then(|s| s.parse::<u64>().ok())
