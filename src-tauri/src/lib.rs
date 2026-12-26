@@ -24,6 +24,7 @@ pub fn run() {
             commands::reprobe_capabilities,
             commands::clear_preview_cache,
             commands::probe_clip,
+            commands::clip_thumbnail,
             commands::prepare_preview,
             commands::estimate_export_cmd,
             commands::suggest_output_path,

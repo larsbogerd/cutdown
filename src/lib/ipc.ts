@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppBootstrap,
   AppSettings,
+  CropRect,
   ContainerFormat,
   CutdownError,
   ExportEstimate,
@@ -165,6 +166,19 @@ export async function probeClip(path: string): Promise<MediaInfo> {
     throw normalizeCutdownError("Video probing requires the Cutdown desktop app.");
   }
   return invoke<MediaInfo>("probe_clip", { path });
+}
+
+/** One small JPEG frame of a clip, cropped like the export. */
+export async function clipThumbnail(
+  source: string,
+  at: number,
+  crop: CropRect | null
+): Promise<Blob> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Thumbnails require the Cutdown desktop app.");
+  }
+  const jpeg = await invoke<ArrayBuffer>("clip_thumbnail", { source, at, crop });
+  return new Blob([jpeg], { type: "image/jpeg" });
 }
 
 export async function preparePreview(

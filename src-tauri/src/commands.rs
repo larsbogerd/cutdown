@@ -4,8 +4,9 @@ use crate::{
     state::{AppBootstrap, AppState, Installation, Jobs, QueueStateEvent},
 };
 use cutdown_core::{
-    CancellationToken, ContainerFormat, CutdownError, ExportEstimate, ExportProgress, ExportResult,
-    ExportSettings, MediaInfo, Result, estimate_export,
+    CancellationToken, ContainerFormat, CropRect, CutdownError, ExportEstimate, ExportProgress,
+    ExportResult, ExportSettings, MediaInfo, Result, estimate_export,
+    ffmpeg::new_tokio_command,
     naming::{available_path, output_path},
     plan_export,
     presets::{self, Preset},
@@ -17,6 +18,7 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
@@ -59,6 +61,36 @@ async fn inspect(installation: &Installation, path: PathBuf) -> Result<MediaInfo
 #[tauri::command]
 pub async fn probe_clip(state: State<'_, AppState>, path: String) -> Result<MediaInfo> {
     inspect(&state.installation()?, path.into()).await
+}
+
+/// One small JPEG frame for a queue row, cropped like the export.
+#[tauri::command]
+pub async fn clip_thumbnail(
+    state: State<'_, AppState>,
+    source: PathBuf,
+    at: f64,
+    crop: Option<CropRect>,
+) -> Result<tauri::ipc::Response> {
+    let mut filter = String::new();
+    if let Some(c) = crop {
+        filter = format!("crop={}:{}:{}:{},", c.width, c.height, c.x, c.y);
+    }
+    // Twice the size it is shown at, for high-density displays.
+    filter += "scale=144:96:force_original_aspect_ratio=decrease,setsar=1";
+    let mut cmd = new_tokio_command(&state.installation()?.paths.ffmpeg);
+    cmd.kill_on_drop(true)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(["-ss", &format!("{:.3}", at.max(0.0)), "-i"])
+        .arg(&source)
+        .args(["-map", "0:V:0", "-frames:v", "1", "-vf", &filter])
+        .args(["-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]);
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| CutdownError::new("Creating the thumbnail took too long."))??;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(CutdownError::new("No thumbnail is available."));
+    }
+    Ok(tauri::ipc::Response::new(output.stdout))
 }
 
 #[tauri::command]
