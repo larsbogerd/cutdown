@@ -4,9 +4,11 @@ import {
   applyViabilitySuggestion,
   buildOutputFileName,
   computeAspectMatchedCrop,
+  computeCroppedOutputResolution,
   computeSplitPoint,
   createBatchTemplate,
   createDefaultSettings,
+  cropToDisplayDimensions,
   folderFromPath,
   formatBitrate,
   formatBytes,
@@ -16,6 +18,7 @@ import {
   friendlyEncoderLabel,
   getClipDuration,
   getCropBounds,
+  getDisplayToCropScale,
   isAspectRatioMismatch,
   joinPath,
   KNOWN_VIDEO_EXTENSIONS,
@@ -575,5 +578,84 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
 
     // Trim range too short to split: invalid
     expect(computeSplitPoint(5.02, 5.0, 5.05, 60).valid).toBe(false);
+  });
+
+  it("scales cropped output resolution from base resolution and restores base in batch templates (Review P1 #2)", () => {
+    const clip4k: MediaInfo = {
+      ...mockMedia,
+      video: {
+        ...mockMedia.video,
+        codedWidth: 3840,
+        codedHeight: 2160,
+        cropWidth: 3840,
+        cropHeight: 2160,
+        displayWidth: 3840,
+        displayHeight: 2160,
+      },
+    };
+    const base1080p = { custom: { width: 1920, height: 1080 } };
+    const crop9x16 = { x: 1312, y: 0, width: 1216, height: 2160 };
+
+    // 4K -> Web 1080p (0.5x scale) + 9:16 crop => 608x1080 (NOT 1216x2160)
+    expect(computeCroppedOutputResolution(crop9x16, base1080p, clip4k)).toEqual({
+      custom: { width: 608, height: 1080 },
+    });
+    expect(computeCroppedOutputResolution(crop9x16, "matchSource", clip4k)).toBe(
+      "matchSource"
+    );
+
+    // Batch template restores baseResolution instead of leaking cropped 608x1080
+    const croppedSettings = {
+      ...createDefaultSettings(),
+      crop: crop9x16,
+      resolution: { custom: { width: 608, height: 1080 } },
+    };
+    const template = createBatchTemplate(croppedSettings, clip4k, base1080p);
+    expect(template.crop).toBeNull();
+    expect(template.resolution).toEqual(base1080p);
+  });
+
+  it("handles anamorphic SAR display space vs crop pixel space accurately (Review P2 #3)", () => {
+    const anamorphic: MediaInfo = {
+      ...mockMedia,
+      video: {
+        ...mockMedia.video,
+        codedWidth: 720,
+        codedHeight: 576,
+        cropWidth: 720,
+        cropHeight: 576,
+        displayWidth: 1048,
+        displayHeight: 576,
+      },
+    };
+    const { parX, parY } = getDisplayToCropScale(anamorphic);
+    expect(parX).toBeCloseTo(1048 / 720, 6);
+    expect(parY).toBe(1);
+
+    // Entering full display dims (1048x576) must NOT trigger a crop mismatch
+    const fullDisplay = cropToDisplayDimensions(null, anamorphic);
+    expect(fullDisplay).toEqual({ width: 1048, height: 576 });
+    expect(
+      isAspectRatioMismatch(1048, 576, fullDisplay.width, fullDisplay.height)
+    ).toBe(false);
+
+    // Targeting 1:1 display (576x576) crops coded 720x576 to 396x576 so SAR output is 576x576
+    const squareCrop = computeAspectMatchedCrop(576, 576, 720, 576, parX, parY);
+    expect(squareCrop).toEqual({ x: 162, y: 0, width: 396, height: 576 });
+    expect(cropToDisplayDimensions(squareCrop, anamorphic)).toEqual({
+      width: 576,
+      height: 576,
+    });
+
+    // applyCropAspect with 1:1 on anamorphic also yields 396x576
+    const presetSquare = applyCropAspect(
+      { x: 0, y: 0, width: 720, height: 576 },
+      "ratio1x1",
+      720,
+      576,
+      parX,
+      parY
+    );
+    expect(presetSquare).toEqual({ x: 162, y: 0, width: 396, height: 576 });
   });
 });

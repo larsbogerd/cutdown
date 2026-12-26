@@ -29,6 +29,7 @@ import {
   formatTimecode,
   getClipDuration,
   getCropBounds,
+  getDisplayToCropScale,
   snapEvenFloor,
 } from "../lib/format";
 import { CropOverlay } from "./CropOverlay";
@@ -49,6 +50,8 @@ interface VideoMonitorProps {
   cropMode: boolean;
   cropAspect: CropAspectPreset;
   customCropAspectRatio?: number | null;
+  aspectRatioLocked?: boolean;
+  lockedAspectRatio?: number | null;
   matchedOutputLabel?: string | null;
   soloAudioTrackIndex: number | null;
   canSplit: boolean;
@@ -64,7 +67,13 @@ interface VideoMonitorProps {
   onSplitAtPlayhead: () => void;
   onToggleLoop: () => void;
   onToggleCropMode: () => void;
-  onCropChange: (crop: CropRect | null) => void;
+  onCropChange: (
+    crop: CropRect | null,
+    options?: {
+      clearMatchedAspect?: boolean;
+      nextAspectPreset?: CropAspectPreset;
+    }
+  ) => void;
   onCropAspectChange: (preset: CropAspectPreset) => void;
   onClearSoloAudio: () => void;
   onRequestProxyFallback: () => void;
@@ -96,6 +105,8 @@ export function VideoMonitor({
   cropMode,
   cropAspect,
   customCropAspectRatio = null,
+  aspectRatioLocked = false,
+  lockedAspectRatio = null,
   matchedOutputLabel = null,
   soloAudioTrackIndex,
   canSplit,
@@ -436,20 +447,47 @@ export function VideoMonitor({
     height: Math.max(2, snapEvenFloor(cropHeight)),
   };
 
+  const { parX, parY } = getDisplayToCropScale(media, preview);
+  const effectiveOverlayAspectRatio =
+    customCropAspectRatio != null
+      ? customCropAspectRatio
+      : cropAspect === "free" && aspectRatioLocked && lockedAspectRatio
+        ? lockedAspectRatio
+        : null;
+
   const handleCropNumericChange = (field: keyof CropRect, parsed: number) => {
     if (!Number.isFinite(parsed)) return;
     const next: CropRect = { ...effectiveCrop, [field]: Math.max(0, parsed) };
-    const constrained = applyCropAspect(next, "free", cropWidth, cropHeight);
-    onCropAspectChange("free");
-    onCropChange(constrained);
+    const constrained = applyCropAspect(
+      next,
+      "free",
+      cropWidth,
+      cropHeight,
+      parX,
+      parY
+    );
+    onCropChange(constrained, {
+      clearMatchedAspect: true,
+      nextAspectPreset: "free",
+    });
   };
 
   const handleAspectSelect = (preset: CropAspectPreset) => {
-    onCropAspectChange(preset);
     if (preset === "free") {
+      onCropAspectChange("free");
       if (!crop) return;
-      const next = applyCropAspect(crop, "free", cropWidth, cropHeight);
-      onCropChange(next);
+      const next = applyCropAspect(
+        crop,
+        "free",
+        cropWidth,
+        cropHeight,
+        parX,
+        parY
+      );
+      onCropChange(next, {
+        clearMatchedAspect: true,
+        nextAspectPreset: "free",
+      });
       return;
     }
     const fullFrame: CropRect = {
@@ -458,8 +496,18 @@ export function VideoMonitor({
       width: cropWidth,
       height: cropHeight,
     };
-    const next = applyCropAspect(fullFrame, preset, cropWidth, cropHeight);
-    onCropChange(next);
+    const next = applyCropAspect(
+      fullFrame,
+      preset,
+      cropWidth,
+      cropHeight,
+      parX,
+      parY
+    );
+    onCropChange(next, {
+      clearMatchedAspect: true,
+      nextAspectPreset: preset,
+    });
   };
 
   return (
@@ -609,8 +657,10 @@ export function VideoMonitor({
                 sourceHeight={cropHeight}
                 displayWidth={fittedRect.width}
                 displayHeight={fittedRect.height}
+                parX={parX}
+                parY={parY}
                 aspectPreset={cropAspect}
-                customAspectRatio={customCropAspectRatio}
+                customAspectRatio={effectiveOverlayAspectRatio}
                 interactive={cropMode}
                 onChange={(next) => onCropChange(next)}
               />
@@ -713,8 +763,10 @@ export function VideoMonitor({
             <button
               type="button"
               onClick={() => {
-                onCropChange(null);
-                onCropAspectChange("free");
+                onCropChange(null, {
+                  clearMatchedAspect: true,
+                  nextAspectPreset: "free",
+                });
               }}
               className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-1 transition-colors cursor-pointer"
               title="Reset crop to full frame"
@@ -726,10 +778,10 @@ export function VideoMonitor({
         </div>
       )}
 
-      {/* Transport Bar */}
-      <div className="shrink-0 h-10 px-3 bg-[#202023] border-t border-[#34343B] flex items-center justify-between gap-3">
+      {/* Transport Bar (wraps cleanly at narrow monitor widths when Batch Queue is open) */}
+      <div className="shrink-0 min-h-10 px-2.5 py-1.5 bg-[#202023] border-t border-[#34343B] flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
         {/* Left: Crop toggle & Trim quick set */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={!media}

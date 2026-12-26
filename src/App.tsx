@@ -16,23 +16,28 @@ import type {
   Preset,
   PreviewSession,
   QueueItemView,
+  Resolution,
   ViabilitySuggestion,
 } from "./types/ipc";
 import {
   applyViabilitySuggestion,
   buildOutputFileName,
   computeAspectMatchedCrop,
+  computeCroppedOutputResolution,
   computeSplitPoint,
   createBatchTemplate,
   createDefaultSettings,
+  cropToDisplayDimensions,
   fileNameFromPath,
   folderFromPath,
   getClipDuration,
   getCropBounds,
+  getDisplayToCropScale,
   isAspectRatioMismatch,
   joinPath,
   rationalToNumber,
   snapEvenFloor,
+  snapEvenRound,
   snapToFrameStart,
   stripKnownVideoExtension,
 } from "./lib/format";
@@ -151,6 +156,13 @@ export default function App() {
   // Export settings, estimate & output path
   const [settings, setSettings] = useState<ExportSettings>(
     createDefaultSettings
+  );
+  // Tracks the user's chosen uncropped base resolution so clip-specific crops
+  // never overwrite presets, subsequent clips, or batch templates.
+  const baseResolutionRef = useRef<Resolution>("matchSource");
+  const splitInFlightRef = useRef(false);
+  const lastShortcutDispatchRef = useRef<{ action: MenuAction; at: number } | null>(
+    null
   );
   const [estimate, setEstimate] = useState<ExportEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
@@ -325,6 +337,7 @@ export default function App() {
         if (boot.builtInPresets.length > 0) {
           setActivePresetName(boot.builtInPresets[0].name);
           setSettings(boot.builtInPresets[0].settings);
+          baseResolutionRef.current = boot.builtInPresets[0].settings.resolution;
         }
         if (boot.settings.checkUpdatesOnLaunch) {
           void checkForUpdates({ silent: true }).then((result) => {
@@ -407,6 +420,12 @@ export default function App() {
         setMedia(probed);
         setEditingQueueItemId(queueItemId);
 
+        if (overrideSettings) {
+          baseResolutionRef.current = overrideSettings.crop
+            ? "matchSource"
+            : overrideSettings.resolution;
+        }
+
         const nextSettings: ExportSettings = overrideSettings
           ? {
               ...overrideSettings,
@@ -416,6 +435,7 @@ export default function App() {
               trimIn: 0,
               trimOut: null,
               crop: null,
+              resolution: baseResolutionRef.current,
               audio:
                 settings.audio === "mute"
                   ? "mute"
@@ -552,6 +572,7 @@ export default function App() {
       trimIn: 0,
       trimOut: null,
       crop: null,
+      resolution: baseResolutionRef.current,
       audio:
         prev.audio === "mute"
           ? "mute"
@@ -672,7 +693,8 @@ export default function App() {
           if (overQueue) {
             const batchTemplate = createBatchTemplate(
               settingsRef.current,
-              mediaRef.current
+              mediaRef.current,
+              baseResolutionRef.current
             );
             void queueBulkAdd(paths, batchTemplate)
               .then((res) => {
@@ -685,7 +707,8 @@ export default function App() {
           } else if (paths.length > 1) {
             const batchTemplate = createBatchTemplate(
               settingsRef.current,
-              mediaRef.current
+              mediaRef.current,
+              baseResolutionRef.current
             );
             setQueueExpanded(true);
             void queueBulkAdd(paths, batchTemplate)
@@ -724,6 +747,9 @@ export default function App() {
   }, [loadClip]);
 
   const handleSettingsChange = useCallback((next: ExportSettings) => {
+    if (next.resolution !== settingsRef.current.resolution) {
+      baseResolutionRef.current = next.resolution;
+    }
     if (next.resolution === "matchSource") {
       setCustomCropAspectRatio(null);
     }
@@ -737,7 +763,41 @@ export default function App() {
       const evenH = Math.max(16, snapEvenFloor(height));
       setActivePresetName(null);
 
+      const updateBaseForResolution = () => {
+        if (!media || !settings.crop) {
+          baseResolutionRef.current = {
+            custom: { width: evenW, height: evenH },
+          };
+          return;
+        }
+        const fullDisplay = cropToDisplayDimensions(null, media, preview);
+        const croppedDisplay = cropToDisplayDimensions(
+          settings.crop,
+          media,
+          preview
+        );
+        if (croppedDisplay.width > 0 && croppedDisplay.height > 0) {
+          const scale = Math.min(
+            evenW / croppedDisplay.width,
+            evenH / croppedDisplay.height
+          );
+          if (Number.isFinite(scale) && scale > 0) {
+            baseResolutionRef.current = {
+              custom: {
+                width: Math.max(16, snapEvenRound(fullDisplay.width * scale)),
+                height: Math.max(16, snapEvenRound(fullDisplay.height * scale)),
+              },
+            };
+            return;
+          }
+        }
+        baseResolutionRef.current = {
+          custom: { width: evenW, height: evenH },
+        };
+      };
+
       if (!checkCropMismatch || !media) {
+        updateBaseForResolution();
         setCustomCropAspectRatio(null);
         setSettings((prev) => ({
           ...prev,
@@ -747,15 +807,25 @@ export default function App() {
       }
 
       const cropBounds = getCropBounds(media, preview);
-      const curFrameW = settings.crop?.width ?? cropBounds.width;
-      const curFrameH = settings.crop?.height ?? cropBounds.height;
+      const { parX, parY } = getDisplayToCropScale(media, preview);
+      const curDisplay = cropToDisplayDimensions(settings.crop, media, preview);
 
-      if (isAspectRatioMismatch(evenW, evenH, curFrameW, curFrameH, 0.02)) {
+      if (
+        isAspectRatioMismatch(
+          evenW,
+          evenH,
+          curDisplay.width,
+          curDisplay.height,
+          0.02
+        )
+      ) {
         const matchedCrop = computeAspectMatchedCrop(
           evenW,
           evenH,
           cropBounds.width,
-          cropBounds.height
+          cropBounds.height,
+          parX,
+          parY
         );
         const isFullFrame =
           matchedCrop.x === 0 &&
@@ -764,6 +834,9 @@ export default function App() {
           matchedCrop.height >= (cropBounds.height & ~1);
 
         if (isFullFrame) {
+          baseResolutionRef.current = {
+            custom: { width: evenW, height: evenH },
+          };
           setCustomCropAspectRatio(null);
           setSettings((prev) => ({
             ...prev,
@@ -771,6 +844,8 @@ export default function App() {
             resolution: { custom: { width: evenW, height: evenH } },
           }));
         } else {
+          // Keep baseResolutionRef unchanged so Reset/1:1/later clips never inherit
+          // a mismatched aspect-locked target box.
           setCropMode(true);
           setCropAspect("free");
           setCustomCropAspectRatio(evenW / evenH);
@@ -783,6 +858,7 @@ export default function App() {
         return;
       }
 
+      updateBaseForResolution();
       setSettings((prev) => ({
         ...prev,
         resolution: { custom: { width: evenW, height: evenH } },
@@ -973,7 +1049,8 @@ export default function App() {
 
   const executeSplit = useCallback(
     async (splitTime: number, dontAskAgain: boolean) => {
-      if (!media) return;
+      if (!media || splitInFlightRef.current) return;
+      splitInFlightRef.current = true;
       const folder = outputFolder || folderFromPath(media.path);
       const baseStem =
         stripKnownVideoExtension(outputFileStem).trim() ||
@@ -1013,6 +1090,8 @@ export default function App() {
         }
       } catch (err) {
         setAppError(normalizeCutdownError(err).summary);
+      } finally {
+        splitInFlightRef.current = false;
       }
     },
     [media, outputFolder, outputFileStem, settings, trimIn, appSettings]
@@ -1048,40 +1127,69 @@ export default function App() {
         }
       }
 
-      // Inside Tauri, native menu accelerators own Cmd/Ctrl + O/Shift+O/N/B/L/E/,
-      // and emit "menu-action" — skip JS duplicates so dialogs never double-fire.
-      if (!isTauriEnvironment()) {
+      // On macOS inside Tauri, Cocoa NSMenu owns Cmd+O/Shift+O/N/B/L/E/, natively.
+      // On Windows/Linux, WebView2/WebKitGTK may keep focus instead of forwarding
+      // accelerators, so allow JS shortcuts deduplicated against menu-action events.
+      const isMac =
+        typeof navigator !== "undefined" &&
+        /mac/i.test(navigator.platform || navigator.userAgent);
+      const claimShortcut = (action: MenuAction): boolean => {
+        const now = Date.now();
+        const prev = lastShortcutDispatchRef.current;
+        if (prev && prev.action === action && now - prev.at < 250) {
+          return false;
+        }
+        lastShortcutDispatchRef.current = { action, at: now };
+        return true;
+      };
+
+      if (!(isTauriEnvironment() && isMac)) {
         if (mod && !e.shiftKey && e.key.toLowerCase() === "o") {
           e.preventDefault();
-          if (settingsOpen || splitModalOpen) return;
+          if (settingsOpen || splitModalOpen || !claimShortcut("open-clip")) return;
           void handleOpenClip();
+          return;
+        }
+
+        if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          if (settingsOpen || splitModalOpen || !claimShortcut("add-to-queue")) return;
+          const active = document.activeElement;
+          if (active instanceof HTMLElement) active.blur();
+          window.setTimeout(() => {
+            if (mediaRef.current) {
+              void handleAddCurrentToQueueRef.current();
+            } else {
+              void handleAddMultipleFilesToQueueRef.current();
+            }
+          }, 0);
           return;
         }
 
         if (mod && !e.shiftKey && e.key.toLowerCase() === "n") {
           e.preventDefault();
-          if (settingsOpen || splitModalOpen) return;
+          if (settingsOpen || splitModalOpen || !claimShortcut("close-clip")) return;
           handleCloseClip();
           return;
         }
 
         if (mod && !e.shiftKey && e.key.toLowerCase() === "b") {
           e.preventDefault();
-          if (settingsOpen || splitModalOpen) return;
+          if (settingsOpen || splitModalOpen || !claimShortcut("toggle-queue")) return;
           setQueueExpanded((v) => !v);
           return;
         }
 
         if (mod && !e.shiftKey && e.key.toLowerCase() === "l") {
           e.preventDefault();
-          if (settingsOpen || splitModalOpen) return;
+          if (settingsOpen || splitModalOpen || !claimShortcut("toggle-log")) return;
           setLogOpen((v) => !v);
           return;
         }
 
         if (mod && !e.shiftKey && e.key.toLowerCase() === "e") {
           e.preventDefault();
-          if (settingsOpen || splitModalOpen) return;
+          if (settingsOpen || splitModalOpen || !claimShortcut("export")) return;
           const active = document.activeElement;
           if (active instanceof HTMLElement) {
             active.blur();
@@ -1117,6 +1225,7 @@ export default function App() {
         case "s":
         case "S":
           e.preventDefault();
+          if (e.repeat) break;
           handleRequestSplit();
           break;
         case "=":
@@ -1199,12 +1308,23 @@ export default function App() {
   ]);
 
   const handleSelectPreset = (preset: Preset) => {
+    baseResolutionRef.current = preset.settings.resolution;
+    setCustomCropAspectRatio(null);
     setActivePresetName(preset.name);
     setSettings((prev) => ({
       ...preset.settings,
       trimIn: prev.trimIn,
       trimOut: prev.trimOut,
       crop: prev.crop,
+      resolution:
+        prev.crop && media
+          ? computeCroppedOutputResolution(
+              prev.crop,
+              preset.settings.resolution,
+              media,
+              preview
+            )
+          : preset.settings.resolution,
       audio: preset.settings.audio,
     }));
   };
@@ -1212,7 +1332,7 @@ export default function App() {
   const handleSavePreset = async (name: string) => {
     const cleanPreset: Preset = {
       name,
-      settings: createBatchTemplate(settings, media),
+      settings: createBatchTemplate(settings, media, baseResolutionRef.current),
     };
     try {
       const updated = await saveCustomPreset(cleanPreset);
@@ -1248,7 +1368,13 @@ export default function App() {
 
   const handleApplySuggestion = (suggestion: ViabilitySuggestion) => {
     if (!media) return;
-    setSettings((prev) => applyViabilitySuggestion(prev, media, suggestion));
+    setSettings((prev) => {
+      const next = applyViabilitySuggestion(prev, media, suggestion);
+      if (next.resolution !== prev.resolution) {
+        baseResolutionRef.current = next.resolution;
+      }
+      return next;
+    });
     setActivePresetName(null);
   };
 
@@ -1349,7 +1475,11 @@ export default function App() {
   const handleAddMultipleFilesToQueue = async () => {
     const files = await pickMultipleVideoFiles();
     if (files.length === 0) return;
-    const template = createBatchTemplate(settings, media);
+    const template = createBatchTemplate(
+      settings,
+      media,
+      baseResolutionRef.current
+    );
     try {
       const res = await queueBulkAdd(files, template);
       if (res) {
@@ -1361,6 +1491,11 @@ export default function App() {
       setAppError(normalizeCutdownError(err).summary);
     }
   };
+
+  const handleAddCurrentToQueueRef = useRef(handleAddCurrentToQueue);
+  handleAddCurrentToQueueRef.current = handleAddCurrentToQueue;
+  const handleAddMultipleFilesToQueueRef = useRef(handleAddMultipleFilesToQueue);
+  handleAddMultipleFilesToQueueRef.current = handleAddMultipleFilesToQueue;
 
   const handleStartQueue = async () => {
     if (getUpdaterState().status === "downloading") {
@@ -1387,6 +1522,18 @@ export default function App() {
 
   // Wire native desktop menu bar actions to latest React handlers
   menuActionHandlerRef.current = (action: MenuAction) => {
+    const now = Date.now();
+    const prev = lastShortcutDispatchRef.current;
+    if (prev && prev.action === action && now - prev.at < 250) {
+      return;
+    }
+    lastShortcutDispatchRef.current = { action, at: now };
+
+    const modalOpen = settingsOpen || splitModalOpen;
+    if (modalOpen && action !== "open-settings" && action !== "check-updates") {
+      return;
+    }
+
     switch (action) {
       case "open-clip":
         void handleOpenClip();
@@ -1394,16 +1541,26 @@ export default function App() {
       case "close-clip":
         handleCloseClip();
         break;
-      case "add-to-queue":
-        if (media) {
-          void handleAddCurrentToQueue();
-        } else {
-          void handleAddMultipleFilesToQueue();
-        }
+      case "add-to-queue": {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement) active.blur();
+        window.setTimeout(() => {
+          if (mediaRef.current) {
+            void handleAddCurrentToQueueRef.current();
+          } else {
+            void handleAddMultipleFilesToQueueRef.current();
+          }
+        }, 0);
         break;
-      case "export":
-        void handleStartExport();
+      }
+      case "export": {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement) active.blur();
+        window.setTimeout(() => {
+          void handleStartExportRef.current();
+        }, 0);
         break;
+      }
       case "open-settings":
         openSettings();
         break;
@@ -1434,7 +1591,13 @@ export default function App() {
     setCropAspect(preset);
   };
 
-  const handleCropChange = (nextCrop: CropRect | null) => {
+  const handleCropChange = (
+    nextCrop: CropRect | null,
+    options?: {
+      clearMatchedAspect?: boolean;
+      nextAspectPreset?: CropAspectPreset;
+    }
+  ) => {
     const { width: cropW, height: cropH } = getCropBounds(media, preview);
     const maxW = Math.max(2, snapEvenFloor(cropW));
     const maxH = Math.max(2, snapEvenFloor(cropH));
@@ -1449,36 +1612,81 @@ export default function App() {
         ? null
         : nextCrop;
 
-    if (normalizedCrop === null) {
+    if (options?.nextAspectPreset !== undefined) {
+      setCropAspect(options.nextAspectPreset);
+    }
+
+    const clearingMatched =
+      options?.clearMatchedAspect || normalizedCrop === null;
+    if (clearingMatched) {
       setCustomCropAspectRatio(null);
+    }
+    const isMatchedOutput = !clearingMatched && customCropAspectRatio !== null;
+
+    const curSettings = settingsRef.current;
+    const prevW = curSettings.crop?.width ?? maxW;
+    const prevH = curSettings.crop?.height ?? maxH;
+    const willChangeResolution =
+      normalizedCrop === null
+        ? curSettings.resolution !== baseResolutionRef.current
+        : !isMatchedOutput &&
+          (baseResolutionRef.current === "matchSource"
+            ? curSettings.resolution !== "matchSource"
+            : prevW !== normalizedCrop.width ||
+              prevH !== normalizedCrop.height ||
+              Boolean(options?.clearMatchedAspect));
+
+    if (willChangeResolution) {
+      setActivePresetName(null);
     }
 
     setSettings((prev) => {
-      if (prev.resolution === "matchSource" || customCropAspectRatio !== null) {
+      if (normalizedCrop === null) {
+        return { ...prev, crop: null, resolution: baseResolutionRef.current };
+      }
+
+      if (isMatchedOutput) {
         return { ...prev, crop: normalizedCrop };
       }
 
-      const prevW = prev.crop?.width ?? maxW;
-      const prevH = prev.crop?.height ?? maxH;
-      const nextW = normalizedCrop?.width ?? maxW;
-      const nextH = normalizedCrop?.height ?? maxH;
+      if (baseResolutionRef.current === "matchSource") {
+        return { ...prev, crop: normalizedCrop, resolution: "matchSource" };
+      }
 
-      // Only update custom output resolution when crop dimensions change (not on pure pan)
-      if (prevW !== nextW || prevH !== nextH) {
+      const pW = prev.crop?.width ?? maxW;
+      const pH = prev.crop?.height ?? maxH;
+      const nextW = normalizedCrop.width;
+      const nextH = normalizedCrop.height;
+
+      // Update custom output resolution when crop dimensions change or exiting matched-output mode
+      if (pW !== nextW || pH !== nextH || options?.clearMatchedAspect) {
+        const nextResolution = computeCroppedOutputResolution(
+          normalizedCrop,
+          baseResolutionRef.current,
+          media,
+          preview
+        );
         return {
           ...prev,
           crop: normalizedCrop,
-          resolution: {
-            custom: {
-              width: Math.max(16, snapEvenFloor(nextW)),
-              height: Math.max(16, snapEvenFloor(nextH)),
-            },
-          },
+          resolution: nextResolution,
         };
       }
       return { ...prev, crop: normalizedCrop };
     });
   };
+
+  const lockedCropAspectRatio = useMemo(() => {
+    if (!aspectRatioLocked) return null;
+    if (settings.resolution !== "matchSource") {
+      const { width, height } = settings.resolution.custom;
+      return height > 0 ? width / height : null;
+    }
+    if (media && media.video.displayHeight > 0) {
+      return media.video.displayWidth / media.video.displayHeight;
+    }
+    return null;
+  }, [aspectRatioLocked, settings.resolution, media]);
 
   const matchedOutputLabel =
     customCropAspectRatio !== null && settings.resolution !== "matchSource"
@@ -1674,6 +1882,8 @@ export default function App() {
               cropMode={cropMode}
               cropAspect={cropAspect}
               customCropAspectRatio={customCropAspectRatio}
+              aspectRatioLocked={aspectRatioLocked}
+              lockedAspectRatio={lockedCropAspectRatio}
               matchedOutputLabel={matchedOutputLabel}
               soloAudioTrackIndex={soloAudioTrackIndex}
               canSplit={splitInfo.valid}
