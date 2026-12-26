@@ -469,3 +469,29 @@ fn suggestions_preserve_portrait_orientation_and_ntsc_cadence() {
             }))
     );
 }
+
+#[test]
+fn low_target_bitrate_warns_without_blocking() {
+    for (video_kbps, level) in [
+        (300, ViabilityLevel::Amber),
+        (50_000, ViabilityLevel::Green),
+    ] {
+        let plan = plan_export(
+            &media(),
+            &ExportSettings {
+                rate_control: RateControl::TargetBitrate { video_kbps },
+                ..Default::default()
+            },
+            &caps(),
+        )
+        .unwrap();
+        assert_eq!(plan.estimate.viability, level);
+        assert_eq!(
+            plan.estimate
+                .notes
+                .iter()
+                .any(|note| note.contains("looks sharp")),
+            level == ViabilityLevel::Amber
+        );
+    }
+}

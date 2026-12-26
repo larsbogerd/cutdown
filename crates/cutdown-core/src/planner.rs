@@ -548,7 +548,16 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         plan.estimate.video_bps = Some(plan.fit_bitrate());
         classify(&mut plan, pixels, t, overhead);
     } else if let RateControl::TargetBitrate { video_kbps } = mode {
-        plan.estimate.video_bps = Some(u64::from(video_kbps) * 1000);
+        let bps = u64::from(video_kbps) * 1000;
+        plan.estimate.video_bps = Some(bps);
+        let (_, sharp) = bitrate_bounds(s.codec, pixels);
+        if (bps as f64) < sharp {
+            plan.estimate.viability = ViabilityLevel::Amber;
+            plan.estimate.notes.push(format!(
+                "About {:.1} Mbps or more looks sharp at this resolution and frame rate.",
+                sharp / 1e6
+            ));
+        }
     }
     // Quality has no fixed rate. Provide a rough estimate scaled by pixel throughput.
     let video_rate = plan.estimate.video_bps.unwrap_or_else(|| {
@@ -603,15 +612,23 @@ fn bloat_note(m: &MediaInfo, pixels: f64, video_rate: u64, stop: QualityStop) ->
     })
 }
 
-fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
-    // Product heuristics, separate from the measured 0.020 bpp routing cutoff.
-    let (min_bpp, sharp_bpp, minimum) = match plan.codec {
+/// Lowest usable and lowest sharp video bitrate for a pixel rate.
+/// Product heuristics, separate from the measured 0.020 bpp routing cutoff.
+fn bitrate_bounds(codec: VideoCodec, pixels: f64) -> (f64, f64) {
+    let (min_bpp, sharp_bpp, minimum) = match codec {
         VideoCodec::H264 => (0.008, 0.06, 180000.0_f64),
         VideoCodec::Hevc => (0.005, 0.04, 120000.0),
         _ => (0.004, 0.03, 96000.0),
     };
-    plan.floor = minimum.max(pixels * min_bpp).ceil() as u64;
-    let sharp = (pixels * sharp_bpp).max(minimum * 2.0);
+    (
+        minimum.max(pixels * min_bpp),
+        (pixels * sharp_bpp).max(minimum * 2.0),
+    )
+}
+
+fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
+    let (floor, sharp) = bitrate_bounds(plan.codec, pixels);
+    plan.floor = floor.ceil() as u64;
     let rate = sharp * 1000.0 / plan.retained_per_mille() as f64
         + overhead as f64 * 8.0
         + plan.estimate.audio_bps.iter().sum::<u64>() as f64;
