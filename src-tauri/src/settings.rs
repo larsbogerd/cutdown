@@ -7,7 +7,11 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
     pub custom_ffmpeg_path: Option<String>,
@@ -16,9 +20,23 @@ pub struct AppSettings {
     pub last_output_folder: Option<String>,
     #[serde(default)]
     pub skip_split_confirmation: bool,
-    /// Opt-in. Cutdown makes no network request on launch while this is off.
-    #[serde(default)]
+    /// Enabled by default (can be turned off in Settings for strict offline use).
+    /// Unsigned builds never make network requests regardless of this setting.
+    #[serde(default = "default_true")]
     pub check_updates_on_launch: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            custom_ffmpeg_path: None,
+            custom_ffprobe_path: None,
+            remember_last_output_folder: false,
+            last_output_folder: None,
+            skip_split_confirmation: false,
+            check_updates_on_launch: true,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -189,7 +207,8 @@ mod tests {
             capabilities: temp.path().join("cache/capabilities.json"),
             binaries: temp.path().join("binaries"),
         };
-        assert!(!store.load().unwrap().remember_last_output_folder);
+        let fresh = store.load().unwrap();
+        assert!(!fresh.remember_last_output_folder && fresh.check_updates_on_launch);
         let pair = FfmpegPaths::discover(None, None).unwrap();
         let mut json = serde_json::json!({
             "customFfmpegPath": pair.ffmpeg, "customFfprobePath": pair.ffprobe,
@@ -200,14 +219,15 @@ mod tests {
         fs::write(&store.settings, json.to_string()).unwrap();
         let old = store.load().unwrap();
         assert!(old.remember_last_output_folder && !old.skip_split_confirmation);
-        assert!(!old.check_updates_on_launch);
+        assert!(old.check_updates_on_launch);
         assert!(store.warning().is_none());
         json["skipSplitConfirmation"] = true.into();
-        json["checkUpdatesOnLaunch"] = true.into();
+        json["checkUpdatesOnLaunch"] = false.into();
         store
             .save(&serde_json::from_value(json.clone()).unwrap())
             .unwrap();
         let mut settings = store.load().unwrap();
+        assert!(!settings.check_updates_on_launch);
         assert_eq!(serde_json::to_value(&settings).unwrap(), json);
         assert_eq!(store.discover(&settings).unwrap().ffmpeg, pair.ffmpeg);
         settings.custom_ffprobe_path = Some("missing-ffprobe".into());

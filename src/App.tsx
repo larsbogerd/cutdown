@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Download } from "lucide-react";
+import { AlertTriangle } from "lucide-react";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -76,7 +76,13 @@ import {
   suggestOutputPath,
   updateAppSettings,
 } from "./lib/ipc";
-import { checkForUpdates, getUpdaterState, useUpdaterState } from "./lib/updater";
+import {
+  checkForUpdates,
+  downloadAndInstallUpdate,
+  getUpdaterState,
+  restartToUpdate,
+  useUpdaterState,
+} from "./lib/updater";
 import { TopBar } from "./components/TopBar";
 import { VideoMonitor } from "./components/VideoMonitor";
 import { TrimTimeline } from "./components/TrimTimeline";
@@ -122,7 +128,7 @@ export default function App() {
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
     skipSplitConfirmation: false,
-    checkUpdatesOnLaunch: false,
+    checkUpdatesOnLaunch: true,
   });
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
   const [customPresets, setCustomPresets] = useState<Preset[]>([]);
@@ -195,8 +201,9 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 0 opens Settings at the top. Any other value scrolls to the Updates section.
   const [updatesFocusRequest, setUpdatesFocusRequest] = useState(0);
-  const [launchUpdateFound, setLaunchUpdateFound] = useState(false);
   const updater = useUpdaterState();
+  const exportRunningRef = useRef(false);
+  exportRunningRef.current = exporting || queueRunning;
   const [splitModalOpen, setSplitModalOpen] = useState(false);
   const [pendingSplitTime, setPendingSplitTime] = useState(0);
   const [logOpen, setLogOpen] = useState(false);
@@ -340,11 +347,7 @@ export default function App() {
           baseResolutionRef.current = boot.builtInPresets[0].settings.resolution;
         }
         if (boot.settings.checkUpdatesOnLaunch) {
-          void checkForUpdates({ silent: true }).then((result) => {
-            if (!disposed && result.status === "available") {
-              setLaunchUpdateFound(true);
-            }
-          });
+          void checkForUpdates({ silent: true });
         }
       } catch (err) {
         if (disposed) return;
@@ -941,7 +944,8 @@ export default function App() {
   const handleStartExport = useCallback(async () => {
     const fullFileName = buildOutputFileName(outputFileStem, settings.container);
     if (!media || exporting || !fullFileName) return;
-    if (getUpdaterState().status === "downloading") {
+    const updaterStatus = getUpdaterState().status;
+    if (updaterStatus === "downloading" || updaterStatus === "restarting") {
       setAppError(UPDATE_BLOCKS_EXPORT);
       return;
     }
@@ -1481,7 +1485,8 @@ export default function App() {
   handleAddMultipleFilesToQueueRef.current = handleAddMultipleFilesToQueue;
 
   const handleStartQueue = async () => {
-    if (getUpdaterState().status === "downloading") {
+    const updaterStatus = getUpdaterState().status;
+    if (updaterStatus === "downloading" || updaterStatus === "restarting") {
       setAppError(UPDATE_BLOCKS_EXPORT);
       return;
     }
@@ -1498,10 +1503,22 @@ export default function App() {
   };
 
   const openUpdates = () => {
-    setLaunchUpdateFound(false);
     setUpdatesFocusRequest((n) => n + 1);
     setSettingsOpen(true);
   };
+
+  const handleInstallAndRestartUpdate = useCallback(() => {
+    if (exportRunningRef.current) return;
+    void downloadAndInstallUpdate({
+      autoRelaunch: true,
+      canRelaunch: () => !exportRunningRef.current,
+    });
+  }, []);
+
+  const handleRestartToUpdate = useCallback(() => {
+    if (exportRunningRef.current) return;
+    void restartToUpdate();
+  }, []);
 
   // Wire native desktop menu bar actions to latest React handlers
   menuActionHandlerRef.current = (action: MenuAction) => {
@@ -1698,40 +1715,16 @@ export default function App() {
         queueExpanded={queueExpanded}
         queueCount={queueItems.length}
         queueRunning={queueRunning}
+        updater={updater}
         onToggleQueue={() => setQueueExpanded((v) => !v)}
         onCloseClip={handleCloseClip}
         onOpenClip={() => void handleOpenClip()}
         onOpenLog={() => setLogOpen(true)}
         onOpenSettings={openSettings}
+        onOpenUpdates={openUpdates}
+        onInstallUpdate={handleInstallAndRestartUpdate}
+        onRestartToUpdate={handleRestartToUpdate}
       />
-
-      {launchUpdateFound && updater.status === "available" && (
-        <div
-          role="status"
-          className="shrink-0 px-3 py-1.5 bg-[#2D8CFF]/12 border-b border-[#2D8CFF]/35 flex items-center justify-between gap-2 text-[12px] text-[#ECECEF]"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <Download className="w-3.5 h-3.5 text-[#2D8CFF] shrink-0" />
-            <span className="truncate">Cutdown v{updater.version} is available.</span>
-          </div>
-          <div className="shrink-0 flex items-center gap-3 text-[11px]">
-            <button
-              type="button"
-              onClick={openUpdates}
-              className="text-[#2D8CFF] hover:text-[#6BAEFF] cursor-pointer"
-            >
-              View in Settings
-            </button>
-            <button
-              type="button"
-              onClick={() => setLaunchUpdateFound(false)}
-              className="text-[#9C9CA6] hover:text-[#ECECEF] cursor-pointer"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
 
       {configWarning && (
         <div className="shrink-0 px-3 py-1.5 bg-[#E5A024]/12 border-b border-[#E5A024]/35 flex items-center justify-between gap-2 text-[12px] text-[#ECECEF]">
