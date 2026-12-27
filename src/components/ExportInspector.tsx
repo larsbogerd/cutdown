@@ -18,12 +18,14 @@ import type {
 } from "../types/ipc";
 import {
   applyCodecChange,
+  applyContainerChange,
   buildOutputFileName,
   codecDisplayName,
   cropToDisplayDimensions,
   fileNameFromPath,
   formatBitrate,
   formatBytes,
+  formatBytesMax,
   formatBytesRange,
   formatDurationCompactClock,
   formatDurationShort,
@@ -119,6 +121,15 @@ const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
   { id: "balanced", label: "Balanced" },
   { id: "high", label: "High" },
   { id: "nearLossless", label: "Near-lossless" },
+];
+
+const CODECS: VideoCodec[] = ["h264", "hevc", "av1", "vp9", "proRes"];
+
+/** Picking one the codec can't use switches the codec too. */
+const FILE_TYPES: Array<{ id: ContainerFormat; label: string }> = [
+  { id: "mp4", label: "MP4" },
+  { id: "mkv", label: "MKV" },
+  { id: "webm", label: "WebM" },
 ];
 
 const PRORES_PROFILES: Array<{ id: ProResProfile; label: string }> = [
@@ -316,6 +327,9 @@ export function ExportInspector({
     audioTracksConfig?.mixDown && selectedTrackIndices.length > 1
   );
 
+  // WebM audio is Opus, which has no 44.1 kHz.
+  const isWebm = settings.container === "webm";
+
   const isRedBlocked = isOverSizeLimit(settings, estimate);
 
   const canExport =
@@ -330,10 +344,13 @@ export function ExportInspector({
       ? settings.rateControl.fitToSize.targetMb
       : null;
 
-  const hasEstimateRange =
-    estimate != null &&
-    estimate.estimatedBytesMin != null &&
-    estimate.estimatedBytesMax != null;
+  const estimateTitle =
+    estimate?.estimatedBytesMin != null && estimate.estimatedBytesMax != null
+      ? `Typical ~${formatBytes(estimate.estimatedBytes)} (range ${formatBytesRange(
+          estimate.estimatedBytesMin,
+          estimate.estimatedBytesMax
+        )}), depending on the footage`
+      : undefined;
 
   const activeSourceDisplay = media
     ? cropToDisplayDimensions(settings.crop, media)
@@ -471,9 +488,10 @@ export function ExportInspector({
   };
 
   // Hardware encoders overshoot tight limits and can't cap their quality mode, so
-  // the planner may pick the CPU.
+  // the planner may pick the CPU. VP9 always uses it, whatever the size.
   const hardwareUnused =
     settings.hardwareAcceleration &&
+    settings.codec !== "vp9" &&
     estimate !== null &&
     !isHardwareEncoder(estimate.encoder);
 
@@ -822,7 +840,9 @@ export function ExportInspector({
                         value={
                           audioTracksConfig.sampleRate === "matchSource"
                             ? "matchSource"
-                            : audioTracksConfig.sampleRate.custom
+                            : isWebm
+                              ? 48000
+                              : audioTracksConfig.sampleRate.custom
                         }
                         onChange={(e) =>
                           updateAudio({
@@ -835,7 +855,7 @@ export function ExportInspector({
                       >
                         <option value="matchSource">Match source</option>
                         <option value={48000}>48 kHz</option>
-                        <option value={44100}>44.1 kHz</option>
+                        {!isWebm && <option value={44100}>44.1 kHz</option>}
                       </Select>
                     </Row>
                     <Row label="Channels">
@@ -905,7 +925,7 @@ export function ExportInspector({
                 )
               }
             >
-              {(["h264", "hevc", "av1", "proRes"] as VideoCodec[]).map((codec) => (
+              {CODECS.map((codec) => (
                 <option key={codec} value={codec}>
                   {codecDisplayName(codec)}
                 </option>
@@ -920,18 +940,19 @@ export function ExportInspector({
               }
               value={settings.container}
               onChange={(e) =>
-                onSettingsChange({
-                  ...settings,
-                  container: e.target.value as ContainerFormat,
-                })
+                onSettingsChange(
+                  applyContainerChange(settings, e.target.value as ContainerFormat)
+                )
               }
             >
-              {(settings.codec === "proRes" ? ["mov"] : ["mp4", "mkv"]).map(
-                (format) => (
-                  <option key={format} value={format}>
-                    {format.toUpperCase()}
+              {settings.codec === "proRes" ? (
+                <option value="mov">MOV</option>
+              ) : (
+                FILE_TYPES.map((type) => (
+                  <option key={type.id} value={type.id}>
+                    {type.label}
                   </option>
-                )
+                ))
               )}
             </Select>
           </Row>
@@ -1136,7 +1157,10 @@ export function ExportInspector({
         className="shrink-0 px-4 py-3 bg-panel space-y-2.5"
       >
         <div>
-          <div className="flex items-baseline gap-2 min-h-6">
+          <div
+            className="flex items-baseline gap-2 min-h-6"
+            title={estimateTitle}
+          >
             {isRedBlocked ? (
               <Notice tone="error" className="font-medium">
                 Can&apos;t fit in {fitTargetMb} MB
@@ -1144,18 +1168,15 @@ export function ExportInspector({
             ) : estimate ? (
               <>
                 <span className="text-readout font-medium">
-                  {hasEstimateRange
-                    ? formatBytesRange(
-                        estimate.estimatedBytesMin!,
-                        estimate.estimatedBytesMax!
-                      )
+                  {estimate.estimatedBytesMax != null
+                    ? formatBytesMax(estimate.estimatedBytesMax)
                     : fitTargetMb !== null && settings.codec !== "proRes"
                       ? `~${formatSizeUnderLimit(estimate.estimatedBytes)}`
                       : `~${formatBytes(estimate.estimatedBytes)}`}
                 </span>
                 <span className="text-ink-2">
-                  {hasEstimateRange
-                    ? "depending on the footage"
+                  {estimate.estimatedBytesMax != null
+                    ? "usually smaller"
                     : fitTargetMb !== null && settings.codec !== "proRes"
                       ? `of ${fitTargetMb} MB`
                       : "estimated"}

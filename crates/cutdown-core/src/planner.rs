@@ -89,10 +89,9 @@ impl ExportPlan {
         self.device = None;
         self.constant_bit_rate = false;
         if self.estimate.target_bytes.is_some() {
-            self.passes = if matches!(self.codec, VideoCodec::H264 | VideoCodec::Hevc) {
-                2
-            } else {
-                1
+            self.passes = match self.codec {
+                VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Vp9 => 2,
+                VideoCodec::Av1 | VideoCodec::ProRes => 1,
             };
             let b = self.fit_bitrate();
             if b < self.floor {
@@ -117,6 +116,8 @@ impl ExportPlan {
             "libx264" | "libx265" if self.passes == 2 => 990,
             "libsvtav1" if self.tight() && self.duration_us >= 45_000_000 => 940,
             "libsvtav1" => 870,
+            // Short clips ran up to 9% over their target.
+            "libvpx-vp9" => 920,
             _ => 980,
         }
     }
@@ -190,6 +191,7 @@ fn audio_outputs(
     selection: &AudioSelection,
     duration_us: u64,
     target: Option<u64>,
+    opus: bool,
 ) -> Result<Vec<AudioOutput>> {
     let AudioSelection::Tracks {
         audio_indices,
@@ -240,9 +242,24 @@ fn audio_outputs(
         } else {
             channels.resolve(first.channels)
         };
-        let mut bps = u64::from(bitrate_kbps.unwrap_or(128)) * 1000;
+        if rate == 0 || channels == 0 || *bitrate_kbps == Some(0) {
+            return Err(CutdownError::new(
+                "Choose a positive audio rate, channel count and bitrate.",
+            ));
+        }
+        let (rate, channels) = if opus {
+            opus_format(rate, channels)
+        } else {
+            aac_format(rate, channels)
+        };
+        let usual = if opus {
+            opus_bitrate(channels)
+        } else {
+            128_000
+        };
+        let mut bps = bitrate_kbps.map_or(usual, |kbps| u64::from(kbps) * 1000);
         if target.is_some() {
-            bps = bps.min(128000);
+            bps = bps.min(usual);
             if let Some(known) = indices
                 .iter()
                 .filter_map(|&i| m.audio_tracks[i].bitrate)
@@ -251,18 +268,10 @@ fn audio_outputs(
                 bps = bps.min(known);
             }
         }
-        if rate == 0 || channels == 0 || bps == 0 {
-            return Err(CutdownError::new(
-                "Choose a positive audio rate, channel count and bitrate.",
-            ));
+        if opus {
+            // libopus refuses rates outside these limits.
+            bps = bps.clamp(6000, 256_000 * u64::from(channels));
         }
-        let rate = [
-            8000_u32, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
-        ]
-        .into_iter()
-        .min_by_key(|r| r.abs_diff(rate))
-        .unwrap();
-        let channels = if channels > 6 { 2 } else { channels };
         outputs.push(AudioOutput {
             indices,
             rate,
@@ -271,16 +280,53 @@ fn audio_outputs(
         });
     }
     if let Some(t) = target {
-        for ceiling in [96000, 64000] {
+        // Steps down to 3/4 and 1/2 of 128 kbps AAC, or 2/3 and 1/2 of 96 kbps stereo Opus.
+        for step in 0..2 {
             if audio_bytes(&outputs, duration_us) * 4 <= u128::from(t) {
                 break;
             }
             for a in &mut outputs {
+                let ceiling = match (opus, step) {
+                    (true, 0) => opus_bitrate(a.channels) * 2 / 3,
+                    (true, _) => opus_bitrate(a.channels) / 2,
+                    (false, 0) => 96000,
+                    (false, _) => 64000,
+                };
                 a.bps = a.bps.min(ceiling);
             }
         }
     }
     Ok(outputs)
+}
+fn aac_format(rate: u32, channels: u32) -> (u32, u32) {
+    let rate = [
+        8000_u32, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+    ]
+    .into_iter()
+    .min_by_key(|r| r.abs_diff(rate))
+    .unwrap();
+    (rate, if channels > 6 { 2 } else { channels })
+}
+/// Opus has few sample rates. Rounding up keeps every frequency the source has.
+fn opus_format(rate: u32, channels: u32) -> (u32, u32) {
+    let rate = [8000_u32, 12000, 16000, 24000]
+        .into_iter()
+        .find(|&r| r >= rate)
+        .unwrap_or(48000);
+    // libopus rejects FFmpeg's default layouts for three and four channels.
+    let channels = match channels {
+        1 | 5 | 6 => channels,
+        _ => 2,
+    };
+    (rate, channels)
+}
+/// Opus needs less than AAC's 128 kbps for the same quality.
+fn opus_bitrate(channels: u32) -> u64 {
+    match channels {
+        1 => 64_000,
+        2 => 96_000,
+        n => 40_000 * u64::from(n),
+    }
 }
 fn audio_bytes(audio: &[AudioOutput], us: u64) -> u128 {
     let sum: u128 = audio.iter().map(|a| u128::from(a.bps)).sum();
@@ -289,10 +335,17 @@ fn audio_bytes(audio: &[AudioOutput], us: u64) -> u128 {
 
 // 60 fps / one track MP4 is calibrated. Additional AAC sample tables and
 // Matroska block headers are conservative estimates, not measured constants.
+// WebM is measured at 24 to 240 fps with up to three Opus tracks, and includes
+// the 1% that constrained Opus runs over its bitrate.
 fn overhead_rate(fps: Rational, tracks: usize, container: ContainerFormat) -> u64 {
     let frames = u64::from(fps.num).div_ceil(u64::from(fps.den));
-    1600 + 20 * frames.saturating_sub(60)
-        + 600 * (tracks.saturating_sub(1) as u64)
+    let extra_frames = frames.saturating_sub(60);
+    let extra_tracks = tracks.saturating_sub(1) as u64;
+    if container == ContainerFormat::Webm {
+        return 1100 + 7 * extra_frames + 500 * extra_tracks;
+    }
+    1600 + 20 * extra_frames
+        + 600 * extra_tracks
         + if container == ContainerFormat::Mkv {
             800
         } else {
@@ -389,11 +442,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let duration = duration_us as f64 / 1e6;
     let mut notes = Vec::new();
     let prores = s.codec == VideoCodec::ProRes;
-    let container = if prores {
-        ContainerFormat::Mov
-    } else {
-        s.container
-    };
+    let container = s.codec.container(s.container);
     let mode = if prores {
         RateControl::default()
     } else {
@@ -404,7 +453,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     if m.video.is_hdr && !preserve_hdr {
         if caps.tone_map == ToneMapStrategy::Unavailable {
             return Err(CutdownError::new(
-                "This FFmpeg cannot tone-map HDR. Preserve HDR with HEVC, AV1 or ProRes, or choose another FFmpeg build.",
+                "This FFmpeg cannot tone-map HDR. Preserve HDR with HEVC, AV1, VP9 or ProRes, or choose another FFmpeg build.",
             ));
         }
         if s.codec == VideoCodec::H264 {
@@ -428,7 +477,13 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         }
         _ => None,
     };
-    let audio = audio_outputs(m, &s.audio, duration_us, target)?;
+    let opus = container == ContainerFormat::Webm;
+    let audio = audio_outputs(m, &s.audio, duration_us, target, opus)?;
+    if opus && !audio.is_empty() && !caps.supports("libopus") {
+        return Err(CutdownError::new(
+            "This FFmpeg build can't create Opus audio, which WebM needs. Remove the audio, or choose MP4 or MKV.",
+        ));
+    }
     let overhead = overhead_rate(fps, audio.len(), container);
     let overhead_bytes =
         8192 + (u128::from(overhead) * u128::from(duration_us)).div_ceil(1_000_000) as u64;
@@ -523,7 +578,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 ..
             }
         ) && s.codec == VideoCodec::H264
-            || plan.estimate.encoder == "libx265";
+            || matches!(plan.estimate.encoder.as_str(), "libx265" | "libvpx-vp9");
         if two_pass {
             plan.passes = 2;
         }
@@ -551,11 +606,18 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 max_quality: true,
                 ..
             }
-        ) && s.codec == VideoCodec::Av1
-        {
-            plan.estimate
-                .notes
-                .push("AV1 uses single-pass SVT preset 8.".into());
+        ) {
+            match s.codec {
+                VideoCodec::Av1 => plan
+                    .estimate
+                    .notes
+                    .push("AV1 uses single-pass SVT preset 8.".into()),
+                VideoCodec::Vp9 => plan
+                    .estimate
+                    .notes
+                    .push("VP9 always uses its best quality here.".into()),
+                _ => {}
+            }
         }
         // Viability depends on the budget alone, so tight limits ignore the ceiling.
         classify(&mut plan, pixels, t, overhead);
@@ -576,6 +638,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     } else if let RateControl::TargetBitrate { video_kbps } = mode {
         let bps = u64::from(video_kbps) * 1000;
         plan.estimate.video_bps = Some(bps);
+        if s.codec == VideoCodec::Vp9 {
+            // One pass missed the requested bitrate by up to 39%.
+            plan.passes = 2;
+        }
         let (_, sharp) = bitrate_bounds(s.codec, pixels);
         if (bps as f64) < sharp {
             plan.estimate.viability = ViabilityLevel::Amber;
@@ -606,6 +672,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             if may_outgrow {
                 // The encoder may spend its one-second buffer on top of the capped rate.
                 plan.quality_cap = Some((cap * duration / (duration + 1.0)) as u64);
+                if s.codec == VideoCodec::Vp9 {
+                    // One pass went over the cap by up to 37%. Two never did.
+                    plan.passes = 2;
+                }
             }
         }
         // Actual size depends on the footage, so show a range instead of one number.
@@ -709,7 +779,7 @@ impl SourceRate {
         } else {
             fps.as_f64() / average
         };
-        let (mut multiple, enough_bpp) = if codec == VideoCodec::Av1 {
+        let (mut multiple, enough_bpp) = if matches!(codec, VideoCodec::Av1 | VideoCodec::Vp9) {
             (2.0, 0.2)
         } else {
             (3.0, 0.3)
@@ -738,6 +808,7 @@ const BUSY: f64 = 2.0;
 fn quality_bpp(codec: VideoCodec, stop: QualityStop) -> f64 {
     let efficiency = match codec {
         VideoCodec::Hevc => 0.75,
+        VideoCodec::Vp9 => 0.6,
         VideoCodec::Av1 => 0.58,
         _ => 1.0,
     };
@@ -797,7 +868,7 @@ fn bloat_note(source: &SourceRate, source_bytes: f64, smaller: Option<QualitySto
 fn bitrate_bounds(codec: VideoCodec, pixels: f64) -> (f64, f64) {
     let (min_bpp, sharp_bpp, minimum) = match codec {
         VideoCodec::H264 => (0.008, 0.06, 180000.0_f64),
-        VideoCodec::Hevc => (0.005, 0.04, 120000.0),
+        VideoCodec::Hevc | VideoCodec::Vp9 => (0.005, 0.04, 120000.0),
         _ => (0.004, 0.03, 96000.0),
     };
     (
@@ -847,7 +918,7 @@ fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
     }
     for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
         if plan.codec == VideoCodec::H264
-            || plan.codec == VideoCodec::Hevc && codec == VideoCodec::Av1
+            || matches!(plan.codec, VideoCodec::Hevc | VideoCodec::Vp9) && codec == VideoCodec::Av1
         {
             e.suggestions.push(ViabilitySuggestion::SwitchCodec(codec));
         }

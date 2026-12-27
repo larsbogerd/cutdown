@@ -10,7 +10,9 @@ use axum::{
 };
 use cache::{BUDGET, Launch};
 use cutdown_core::ffmpeg::new_tokio_command;
-use cutdown_core::{CancellationToken, CutdownError, HardwareCapabilities, MediaInfo, Result};
+use cutdown_core::{
+    CancellationToken, CutdownError, ErrorKind, HardwareCapabilities, MediaInfo, Result,
+};
 pub use quality::QualitySample;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -137,8 +139,31 @@ fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
 // Longest common keyframe spacing: 250 frames at 60 fps, rounded up.
 const KEYFRAME_SECONDS: f64 = 5.0;
 
+// Most pixels to decode for one zoomed strip: 16 s of 4K60 or 64 s of 1080p60.
+//
+// Seconds per 16-tile strip on an M4 (10 cores), FFmpeg 9.0, software decode:
+//
+//   clip, keyframe spacing   window   16 exact seeks   one pass   keyframe seeks
+//   1080p60 H.264, 4.2 s       2 s         1.90          0.29          0.53
+//                             30 s         1.70          1.34          0.55
+//   1080p60 H.264, 0.2 s       2 s         0.51          0.26          0.29
+//                             30 s         0.49          2.47          0.28
+//   4K60 H.264, 5 s            2 s         7.63          0.82          0.80
+//                             10 s         7.27          1.93          0.78
+//                             30 s         7.06          4.77          0.78
+//   4K60 HEVC, 5 s             2 s        10.61          1.20          0.47
+//                             30 s        10.49          7.68          0.46
+//
+// VideoToolbox was 2 to 6 times slower than software here, because every
+// decoded frame is copied back, so strips never ask for hardware decoding.
+const MAX_STRIP_PIXELS: f64 = 8e9;
+
 /// Start and end in milliseconds, then the tile count.
 type StripKey = (u64, u64, u32);
+
+/// The zoomed strip the timeline wants now. Requests for the same strip share
+/// the token; a request for another strip cancels it.
+type ZoomedStrip = (StripKey, CancellationToken);
 
 struct Session {
     id: String,
@@ -150,8 +175,13 @@ struct Session {
     video: PathBuf,
     conversion: String,
     frames: AsyncMutex<VecDeque<(u64, Bytes)>>,
-    // Like `frames`, most recent first.
-    filmstrips: AsyncMutex<VecDeque<(StripKey, Bytes)>>,
+    // Like `frames`, most recent first. Never locked while FFmpeg runs.
+    filmstrips: Mutex<VecDeque<(StripKey, Bytes)>>,
+    zoomed: Mutex<Option<ZoomedStrip>>,
+    // Held while rendering, to dedupe requests and cap the number of decoders.
+    // Separate, so zooming never waits for the full strip or the reverse.
+    full_render: AsyncMutex<()>,
+    zoomed_render: AsyncMutex<()>,
     audio: Vec<OnceCell<PathBuf>>,
     solo: Vec<OnceCell<Moov>>,
     evicted: CancellationToken,
@@ -376,7 +406,10 @@ impl PreviewManager {
             ffmpeg,
             conversion,
             frames: AsyncMutex::default(),
-            filmstrips: AsyncMutex::default(),
+            filmstrips: Mutex::default(),
+            zoomed: Mutex::default(),
+            full_render: AsyncMutex::default(),
+            zoomed_render: AsyncMutex::default(),
             evicted: self.shutdown.child_token(),
             _lifetime: lifetime,
         });
@@ -618,22 +651,37 @@ impl Session {
         Ok(bytes)
     }
 
-    async fn tile(&self, time: f64, pixel_format: &str, accurate: bool) -> Result<Vec<u8>> {
+    fn tile_graph(&self) -> String {
         let (w, h) = fit(
             self.media.video.display_width,
             self.media.video.display_height,
             160,
             90,
         );
-        let graph = format!("scale={w}:{h},setsar=1,pad=160:90:(ow-iw)/2:(oh-ih)/2");
-        for (fast, last) in [(!accurate, false), (accurate, true)] {
+        format!("scale={w}:{h},setsar=1,pad=160:90:(ow-iw)/2:(oh-ih)/2")
+    }
+
+    /// Both formats use three bytes per pixel. Preserve HDR precision
+    /// and pay the tone mapper startup cost only once, after tiling.
+    fn tile_format(&self) -> &'static str {
+        if self.conversion.is_empty() {
+            "rgb24"
+        } else {
+            "yuv420p10le"
+        }
+    }
+
+    /// The keyframe at or before `time`, or the exact frame if there is none.
+    async fn tile(&self, time: f64, token: &CancellationToken) -> Result<Vec<u8>> {
+        let graph = self.tile_graph();
+        for fast in [true, false] {
             let mut cmd = self.command();
             if fast {
                 // Keep the seek keyframe even when its timestamp precedes
                 // the requested time. CFR output would drop it and decode on.
                 cmd.args(["-noaccurate_seek", "-skip_frame", "nokey"]);
             }
-            // Accurate seeks can decode hundreds of frames, so let them use more cores.
+            // Exact seeks can decode hundreds of frames, so let them use more cores.
             let threads = if fast { "1" } else { "4" };
             cmd.args(["-threads", threads, "-ss", &format!("{time:.6}"), "-i"])
                 .arg(&self.media.path)
@@ -651,14 +699,14 @@ impl Session {
                     "-fps_mode",
                     "passthrough",
                     "-pix_fmt",
-                    pixel_format,
+                    self.tile_format(),
                     "-f",
                     "rawvideo",
                     "pipe:1",
                 ]);
-            match self.execute(&mut cmd, &self.evicted).await {
+            match self.execute(&mut cmd, token).await {
                 Ok(tile) if tile.len() == 160 * 90 * 3 => return Ok(tile),
-                Err(e) if last || self.evicted.is_cancelled() => return Err(e),
+                Err(e) if !fast || token.is_cancelled() => return Err(e),
                 _ => {} // Some decoders return no frame near the end. Retry the other way.
             }
         }
@@ -678,33 +726,166 @@ impl Session {
     async fn strip(&self, start: f64, end: f64, tiles: u32) -> Result<Bytes> {
         let ms = |t: f64| (t * 1000.0).round() as u64;
         let key = (ms(start), ms(end), tiles);
-        // Holding the lock dedupes requests and caps the number of decoders.
-        let mut strips = self.filmstrips.lock().await;
-        let bytes = if let Some(pos) = strips.iter().position(|(k, _)| *k == key) {
-            strips.remove(pos).unwrap().1
+        let full = key.0 == 0 && key.1 == ms(self.duration());
+        let (token, render) = if full {
+            (self.evicted.clone(), &self.full_render)
         } else {
-            self.render_strip(start, end, tiles).await?
+            (self.supersede(key), &self.zoomed_render)
         };
+        if let Some(bytes) = self.cached_strip(key) {
+            return Ok(bytes);
+        }
+        // If the client disconnects, hyper drops this future. That releases the
+        // lock and kills FFmpeg, without cancelling an identical request.
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(CutdownError::cancelled()),
+            guard = render.lock() => guard,
+        };
+        if let Some(bytes) = self.cached_strip(key) {
+            return Ok(bytes);
+        }
+        let bytes = if full {
+            self.seek_strip(start, end, tiles, &token).await?
+        } else {
+            self.zoomed_strip(start, end, tiles, &token).await?
+        };
+        let mut strips = self.filmstrips.lock().unwrap();
         strips.push_front((key, bytes.clone()));
         strips.truncate(16);
         Ok(bytes)
     }
 
-    async fn render_strip(&self, start: f64, end: f64, tiles: u32) -> Result<Bytes> {
-        let duration = self.duration();
-        let last_frame =
-            (duration - 1.0 / self.media.video.nominal_fps().as_f64().max(1.0)).max(0.0);
+    fn cached_strip(&self, key: StripKey) -> Option<Bytes> {
+        let mut strips = self.filmstrips.lock().unwrap();
+        let pos = strips.iter().position(|(k, _)| *k == key)?;
+        let strip = strips.remove(pos)?;
+        let bytes = strip.1.clone();
+        strips.push_front(strip);
+        Some(bytes)
+    }
+
+    /// Make `key` the wanted zoomed strip and stop rendering any other one.
+    fn supersede(&self, key: StripKey) -> CancellationToken {
+        let mut zoomed = self.zoomed.lock().unwrap();
+        if let Some((current, token)) = &*zoomed {
+            if *current == key {
+                return token.clone();
+            }
+            token.cancel();
+        }
+        let token = self.evicted.child_token();
+        *zoomed = Some((key, token.clone()));
+        token
+    }
+
+    async fn zoomed_strip(
+        &self,
+        start: f64,
+        end: f64,
+        tiles: u32,
+        token: &CancellationToken,
+    ) -> Result<Bytes> {
+        let video = &self.media.video;
+        let span = end - start;
+        let pixels = f64::from(video.display_width)
+            * f64::from(video.display_height)
+            * video.nominal_fps().as_f64().max(1.0)
+            * span;
+        // Seek when every tile has its own keyframe, or when decoding the whole
+        // window takes too long. Otherwise neighbouring tiles share a keyframe,
+        // so decode the window once to show the frame at each tile's time.
+        if span / f64::from(tiles) < KEYFRAME_SECONDS
+            && pixels <= MAX_STRIP_PIXELS
+            && self.keyframes(start, span, token).await? < tiles as usize
+        {
+            match self.range_strip(start, span, tiles, token).await {
+                Ok(strip) if !strip.is_empty() => return Ok(strip),
+                Err(e) if token.is_cancelled() => return Err(e),
+                _ => {} // No frame after `start`. Seeking can still find one before it.
+            }
+        }
+        self.seek_strip(start, end, tiles, token).await
+    }
+
+    /// Count the keyframes in a window without decoding, in about 0.1 s.
+    async fn keyframes(&self, start: f64, span: f64, token: &CancellationToken) -> Result<usize> {
+        let mut cmd = self.command();
+        cmd.args(["-discard", "nokey", "-ss", &format!("{start:.6}")])
+            .args(["-t", &format!("{span:.6}"), "-i"])
+            .arg(&self.media.path)
+            .args(["-map", &format!("0:{}", self.media.video.stream_index)])
+            .args(["-c", "copy", "-f", "framecrc", "pipe:1"]);
+        match self.execute(&mut cmd, token).await {
+            Ok(list) => Ok(list
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
+                .count()),
+            Err(e) if token.is_cancelled() => Err(e),
+            Err(_) => Ok(0),
+        }
+    }
+
+    /// Decode the window once, from the keyframe before it. Empty if there is
+    /// no frame at or after `start`.
+    async fn range_strip(
+        &self,
+        start: f64,
+        span: f64,
+        tiles: u32,
+        token: &CancellationToken,
+    ) -> Result<Bytes> {
+        let mut cmd = self.command();
+        cmd.args(["-ss", &format!("{:.6}", start.min(self.last_frame())), "-i"])
+            .arg(&self.media.path)
+            .args(["-map", &format!("0:{}", self.media.video.stream_index)]);
+        // Rounding up makes tile n the frame on screen at `start + n * step`,
+        // and repeats it when tiles are closer together than frames. After the
+        // last frame, tpad repeats it until the strip is full. FFmpeg stops at
+        // the first complete strip, so the window needs no end time.
+        let mut graph = format!(
+            "fps=fps={:.9}:start_time=0:round=up,{},format={},tpad=stop=-1:stop_mode=clone,tile={tiles}x1",
+            f64::from(tiles) / span,
+            self.tile_graph(),
+            self.tile_format(),
+        );
+        if !self.conversion.is_empty() {
+            let [space, primaries, transfer, range] = self.hdr_colors();
+            graph.push_str(&format!(
+                ",setparams=range={range}:colorspace={space}:color_primaries={primaries}:color_trc={transfer},{}",
+                self.conversion.trim_end_matches(',')
+            ));
+        }
+        strip_output(&mut cmd, &graph);
+        Ok(self.execute(&mut cmd, token).await?.into())
+    }
+
+    /// Color space, primaries, transfer and range, for the tone mapper.
+    fn hdr_colors(&self) -> [&str; 4] {
+        let v = &self.media.video;
+        [
+            v.color_space.as_deref().unwrap_or("bt2020nc"),
+            v.color_primaries.as_deref().unwrap_or("bt2020"),
+            v.color_transfer.as_deref().unwrap_or("smpte2084"),
+            v.color_range.as_deref().unwrap_or("tv"),
+        ]
+    }
+
+    fn last_frame(&self) -> f64 {
+        (self.duration() - 1.0 / self.media.video.nominal_fps().as_f64().max(1.0)).max(0.0)
+    }
+
+    /// Seek to the keyframe before each tile, so the cost does not depend on
+    /// the length of the window.
+    async fn seek_strip(
+        &self,
+        start: f64,
+        end: f64,
+        tiles: u32,
+        token: &CancellationToken,
+    ) -> Result<Bytes> {
+        let last_frame = self.last_frame();
         let step = (end - start) / f64::from(tiles);
-        // Keyframes suffice for the full strip. When zoomed in, several tiles
-        // can share one keyframe, so decode up to the requested frame instead.
-        let accurate = end - start < duration && step < KEYFRAME_SECONDS;
-        // Both formats use three bytes per pixel. Preserve HDR precision
-        // and pay the tone mapper startup cost only once, after tiling.
-        let pixel_format = if self.conversion.is_empty() {
-            "rgb24"
-        } else {
-            "yuv420p10le"
-        };
         let mut raw = Vec::with_capacity(tiles as usize * 160 * 90 * 3);
         // Four decoders at a time, collected in timestamp order.
         for i in (0..tiles).step_by(4) {
@@ -713,7 +894,7 @@ impl Session {
                     return Ok(Vec::new());
                 }
                 let time = (start + step * f64::from(n)).min(last_frame);
-                self.tile(time, pixel_format, accurate).await
+                self.tile(time, token).await
             };
             let (a, b, c, d) = tokio::try_join!(grab(i), grab(i + 1), grab(i + 2), grab(i + 3))?;
             for tile in [a, b, c, d] {
@@ -724,47 +905,21 @@ impl Session {
         let mut cmd = self.command();
         let mut graph = format!("tile={tiles}x1");
         if !self.conversion.is_empty() {
-            let v = &self.media.video;
-            cmd.args([
-                "-colorspace",
-                v.color_space.as_deref().unwrap_or("bt2020nc"),
-                "-color_primaries",
-                v.color_primaries.as_deref().unwrap_or("bt2020"),
-                "-color_trc",
-                v.color_transfer.as_deref().unwrap_or("smpte2084"),
-                "-color_range",
-                v.color_range.as_deref().unwrap_or("tv"),
-            ]);
+            let [space, primaries, transfer, range] = self.hdr_colors();
+            cmd.args(["-colorspace", space, "-color_primaries", primaries])
+                .args(["-color_trc", transfer, "-color_range", range]);
             graph.push(',');
             graph.push_str(self.conversion.trim_end_matches(','));
         }
-        cmd.args([
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            pixel_format,
-            "-video_size",
-            "160x90",
-            "-i",
-            "pipe:0",
-            "-vf",
-            &graph,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(["-f", "rawvideo", "-pixel_format", self.tile_format()])
+            .args(["-video_size", "160x90", "-i", "pipe:0"]);
+        strip_output(&mut cmd, &graph);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
         let output = tokio::select! {
-            _ = self.evicted.cancelled() => return Err(CutdownError::cancelled()),
+            _ = token.cancelled() => return Err(CutdownError::cancelled()),
             result = async {
                 child.stdin.take().unwrap().write_all(&raw).await?;
                 child.wait_with_output().await
@@ -779,6 +934,12 @@ impl Session {
         }
         Ok(Bytes::from(output.stdout))
     }
+}
+
+/// Write one JPEG to stdout.
+fn strip_output(cmd: &mut Command, graph: &str) {
+    cmd.args(["-vf", graph, "-frames:v", "1", "-q:v", "3"])
+        .args(["-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"]);
 }
 
 fn encode_audio(cmd: &mut Command, index: usize, codec: &str) {
@@ -1061,6 +1222,8 @@ async fn serve(
     };
     match result {
         Ok(jpeg) => ([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response(),
+        // Superseded by a newer strip, or the clip was closed.
+        Err(e) if e.kind == ErrorKind::Cancelled => StatusCode::CONFLICT.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.summary).into_response(),
     }
 }
@@ -1742,43 +1905,63 @@ mod tests {
         };
         let (headers, zoomed) = strip("&start=0.2&end=0.8&tiles=8", 200).await;
         assert!(headers.contains("content-type: image/jpeg"));
-        let jpg = dir.path().join("zoomed.jpg");
-        std::fs::write(&jpg, &zoomed).unwrap();
-        let output = new_tokio_command(&exe)
-            .args(["-v", "error", "-i"])
-            .arg(&jpg)
-            .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(output.stdout.len(), 1280 * 90);
+        let gray = strip_gray(&exe, &dir, &zoomed, 8).await;
         // Every tile must show its own frame, not the shared keyframe.
-        let tile = |n: usize| -> Vec<u8> {
-            output
-                .stdout
-                .chunks(1280)
-                .flat_map(|row| &row[n * 160..(n + 1) * 160])
-                .copied()
-                .collect()
-        };
         for n in 1..8 {
-            let (a, b) = (tile(n - 1), tile(n));
+            let (a, b) = (tile_gray(&gray, n - 1), tile_gray(&gray, n));
             let changed = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 40);
             assert!(changed.count() > 50, "tiles {} and {n} match", n - 1);
         }
+        // Tile n must show the frame at start + n * step, give or take one.
+        let frames = new_tokio_command(&exe)
+            .args(["-v", "error", "-i"])
+            .arg(&session.media.path)
+            .args(["-vf", "scale=160:90", "-pix_fmt", "gray"])
+            .args(["-f", "rawvideo", "pipe:1"])
+            .output()
+            .await
+            .unwrap()
+            .stdout;
+        for n in 0..8 {
+            let tile = tile_gray(&gray, n);
+            let difference = |frame: &[u8]| -> u64 {
+                let pairs = tile.iter().zip(frame);
+                pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum()
+            };
+            let shown = frames
+                .chunks(160 * 90)
+                .enumerate()
+                .min_by_key(|(_, frame)| difference(frame))
+                .unwrap()
+                .0;
+            let expected = ((0.2 + 0.075 * n as f64) * 24.0) as usize;
+            assert!(
+                shown.abs_diff(expected) <= 1,
+                "tile {n}: {shown}, {expected}"
+            );
+        }
 
-        assert_eq!(strip("&start=0.2&end=0.8&tiles=8", 200).await.1, zoomed);
-        assert_eq!(session.filmstrips.lock().await.len(), 1);
+        // Identical requests share one render.
+        let query = "&start=0.2&end=0.8&tiles=8";
+        session.filmstrips.lock().unwrap().clear();
+        let (a, b) = tokio::join!(strip(query, 200), strip(query, 200));
+        assert_eq!((&a.1, &b.1), (&zoomed, &zoomed));
+        assert_eq!(session.filmstrips.lock().unwrap().len(), 1);
         let (_, full) = strip("", 200).await;
         assert_ne!(full, zoomed);
         // An end past the clip is clamped and shares the full strip's entry.
         assert_eq!(strip("&start=0&end=99&tiles=16", 200).await.1, full);
-        assert_eq!(session.filmstrips.lock().await.len(), 2);
+        assert_eq!(session.filmstrips.lock().unwrap().len(), 2);
         // Tile counts are clamped, and the last frame is still reachable.
-        strip("&start=0.99&tiles=1", 200).await;
-        assert_eq!(session.filmstrips.lock().await[0].0.2, 4);
+        let (_, tail) = strip("&start=0.99&tiles=1", 200).await;
+        strip_gray(&exe, &dir, &tail, 4).await;
+        assert_eq!(session.filmstrips.lock().unwrap()[0].0.2, 4);
+        // Past the last frame, tiles repeat it instead of failing.
+        let (_, tail) = strip("&start=0.9&end=1&tiles=16", 200).await;
+        let gray = strip_gray(&exe, &dir, &tail, 16).await;
+        assert!(tile_gray(&gray, 15).iter().any(|p| *p > 40));
         strip("&tiles=99", 200).await;
-        assert_eq!(session.filmstrips.lock().await[0].0.2, 24);
+        assert_eq!(session.filmstrips.lock().unwrap()[0].0.2, 24);
 
         for query in [
             "&start=0.8&end=0.2",
@@ -1793,16 +1976,179 @@ mod tests {
         }
         // The oldest strips are dropped once the cache is full.
         {
-            let mut strips = session.filmstrips.lock().await;
-            for n in 0..12 {
+            let mut strips = session.filmstrips.lock().unwrap();
+            for n in 0..16 - strips.len() as u64 {
                 strips.push_front(((n, n, 0), Bytes::new()));
             }
-            assert_eq!(strips.len(), 16);
+            assert_eq!(strips.back().unwrap().0, (200, 800, 8));
         }
         strip("&start=0.1&tiles=4", 200).await;
-        let strips = session.filmstrips.lock().await;
+        let strips = session.filmstrips.lock().unwrap();
         assert_eq!(strips.len(), 16);
         assert!(strips.iter().all(|(key, _)| *key != (200, 800, 8)));
+    }
+
+    /// Decode a strip to gray and check its size.
+    async fn strip_gray(exe: &FsPath, dir: &TempDir, jpeg: &[u8], tiles: usize) -> Vec<u8> {
+        let jpg = dir.path().join("strip-gray.jpg");
+        std::fs::write(&jpg, jpeg).unwrap();
+        let output = new_tokio_command(exe)
+            .args(["-v", "error", "-i"])
+            .arg(&jpg)
+            .args([
+                "-vf", "showinfo", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+            ])
+            .args(["-loglevel", "info"])
+            .output()
+            .await
+            .unwrap();
+        let info = String::from_utf8_lossy(&output.stderr);
+        assert!(info.contains(&format!("s:{}x90", tiles * 160)), "{info}");
+        assert_eq!(output.stdout.len(), tiles * 160 * 90);
+        output.stdout
+    }
+
+    fn tile_gray(strip: &[u8], n: usize) -> Vec<u8> {
+        strip
+            .chunks(strip.len() / 90)
+            .flat_map(|row| &row[n * 160..(n + 1) * 160])
+            .copied()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn zoomed_filmstrips_keep_the_display_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, media) = fixture(&dir, "square.mp4", "libx264").await;
+        let input = dir.path().join("tall.mp4");
+        let status = new_tokio_command(&exe)
+            .args(["-v", "error", "-i"])
+            .arg(&media.path)
+            .args(["-vf", "setsar=1/2", "-c:v", "libx264"])
+            .arg(&input)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let media = probe_media(&paths, &input).unwrap();
+        let (width, _) = fit(
+            media.video.display_width,
+            media.video.display_height,
+            160,
+            90,
+        );
+        assert_eq!(width, 80);
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
+        let view = server
+            .prepare_preview(
+                server.begin(),
+                exe.clone(),
+                media,
+                Default::default(),
+                false,
+                |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        let url = format!("{}&start=0.2&end=0.8&tiles=4", view.filmstrip_url);
+        let (_, strip) = get_url(&url, None, 200).await;
+        let gray = strip_gray(&exe, &dir, &strip, 4).await;
+        for n in 0..4 {
+            for row in tile_gray(&gray, n).chunks(160) {
+                // Skip the edge, where JPEG blocks mix both sides.
+                assert!(row[..32].iter().chain(&row[128..]).all(|p| *p < 24));
+            }
+            assert!(tile_gray(&gray, n).iter().any(|p| *p > 100));
+        }
+    }
+
+    // A stand-in for FFmpeg that never finishes, so every render is in flight.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_zoomed_filmstrips_stop_ffmpeg_and_are_not_cached() {
+        use std::time::Duration;
+
+        async fn eventually(what: &str, check: impl Fn() -> bool) {
+            for _ in 0..200 {
+                if check() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out: {what}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_, media) = fixture(&dir, "stale.mp4", "libx264").await;
+        let exe = dir.path().join("ffmpeg");
+        let log = dir.path().join("pids");
+        // Written by a child process: a concurrent test could otherwise inherit
+        // the open file, and Linux refuses to run a file open for writing.
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *framecrc*) exit;; esac\necho $$ >> '{}'\nexec sleep 60\n",
+            log.display()
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+            .arg(script)
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pids = || -> Vec<String> {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            log.lines().map(str::to_owned).collect()
+        };
+        let alive = |pid: &str| {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
+        let view = server
+            .prepare_preview(
+                server.begin(),
+                exe,
+                media,
+                Default::default(),
+                false,
+                |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        let session = server.server.sessions.lock().unwrap().recent[0].clone();
+        let request = |query: &str, status| {
+            let url = format!("{}{query}", view.filmstrip_url);
+            tokio::spawn(async move { get_url(&url, None, status).await })
+        };
+
+        let full = request("", 200);
+        eventually("full strip starts", || pids().len() == 4).await;
+        let old = request("&start=0.1&end=0.5", 409);
+        eventually("old strip starts", || pids().len() == 5).await;
+        let new = request("&start=0.2&end=0.6", 200);
+        old.await.unwrap();
+        eventually("new strip starts", || pids().len() == 6).await;
+        eventually("old strip is killed", || !alive(&pids()[4])).await;
+        assert!(alive(&pids()[5]));
+
+        // Closing the connection is enough to stop the render.
+        new.abort();
+        assert!(new.await.unwrap_err().is_cancelled());
+        eventually("abandoned strip is killed", || !alive(&pids()[5])).await;
+        eventually("render lock is free", || {
+            session.zoomed_render.try_lock().is_ok()
+        })
+        .await;
+        assert!(session.filmstrips.lock().unwrap().is_empty());
+
+        // Zooming never touched the full strip.
+        assert!(pids()[..4].iter().all(|pid| alive(pid)));
+        full.abort();
+        eventually("full strip is killed", || !pids().iter().any(|p| alive(p))).await;
     }
 
     #[tokio::test]
@@ -1959,6 +2305,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "2560,90");
+        // A zoomed strip is tone-mapped in the same pass, to the same brightness.
+        let session = server
+            .server
+            .sessions
+            .lock()
+            .unwrap()
+            .recent
+            .back()
+            .cloned();
+        let session = session.unwrap();
+        let token = CancellationToken::new();
+        let zoomed = session.range_strip(0.2, 0.6, 8, &token).await.unwrap();
+        let sought = session.seek_strip(0.2, 0.8, 8, &token).await.unwrap();
+        let mut means = Vec::new();
+        for strip in [&zoomed, &sought] {
+            let gray = strip_gray(&paths.ffmpeg, &dir, strip, 8).await;
+            means.push(gray.iter().map(|p| f64::from(*p)).sum::<f64>() / gray.len() as f64);
+        }
+        assert!((means[0] - means[1]).abs() < 4.0, "{means:?}");
         assert!(rx.await.unwrap().ready);
         let video = server
             .server

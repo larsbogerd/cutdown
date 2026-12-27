@@ -24,7 +24,9 @@ fn caps() -> HardwareCapabilities {
         "libx264",
         "libx265",
         "libsvtav1",
+        "libvpx-vp9",
         "prores_ks",
+        "libopus",
     ] {
         c.encoders.insert(
             name.into(),
@@ -69,11 +71,13 @@ fn calibrated_phase_zero_rows() {
         (Hevc, 45.0, 10, 1_594_633, "hevc_videotoolbox"),
         (Av1, 10.0, 10, 6_831_801, "libsvtav1"),
         (Av1, 45.0, 10, 1_537_389, "libsvtav1"),
+        (Vp9, 10.0, 10, 7_257_553, "libvpx-vp9"),
     ] {
         let p = plan_export(&media(), &settings(seconds, mb, codec), &caps()).unwrap();
         assert_eq!(p.estimate.encoder, encoder);
         assert_eq!(p.estimate.video_bps, Some(b));
-        assert_eq!(p.estimate.audio_bps, [128000]);
+        let audio = if codec == Vp9 { 96_000 } else { 128_000 };
+        assert_eq!(p.estimate.audio_bps, [audio]);
         let flags = args(&p, p.passes);
         assert!(!flags.contains("maxrate") && !flags.contains("-crf") && !flags.contains("-q:v"));
         assert_eq!(
@@ -223,13 +227,14 @@ fn quality_estimates_are_ranges_scaled_by_codec() {
     for (codec, efficiency) in [
         (VideoCodec::H264, 1.0),
         (VideoCodec::Hevc, 0.75),
+        (VideoCodec::Vp9, 0.6),
         (VideoCodec::Av1, 0.58),
     ] {
         for (stop, bpp) in STOPS.into_iter().zip([0.045, 0.095, 0.145, 0.27]) {
             let e = estimate_export(&media(), &quality(codec, stop), &caps()).unwrap();
             assert_eq!(e.video_bps, None);
             let video = pixels * bpp * efficiency * 10.0 / 8.0;
-            let fixed = (e.overhead_bytes + 160_000) as f64; // 10 s of 128 kbps audio
+            let fixed = (e.overhead_bytes + e.audio_bps[0] * 10 / 8) as f64;
             for (actual, scale) in [
                 (e.estimated_bytes, 1.0),
                 (e.estimated_bytes_min.unwrap(), 0.65),
@@ -304,7 +309,7 @@ fn low_and_balanced_never_outgrow_the_source() {
     let mut m = media();
     for bitrate in [500_000, 1_270_000, 9_900_000, 20_000_000, 60_000_000] {
         m.bitrate = Some(bitrate);
-        for codec in [H264, Hevc, Av1] {
+        for codec in [H264, Hevc, Av1, Vp9] {
             for stop in [QualityStop::Low, QualityStop::Balanced] {
                 let e = estimate_export(&m, &quality(codec, stop), &caps()).unwrap();
                 let (min, max) = (
@@ -489,6 +494,7 @@ fn fit_stops_where_bitrate_stops_helping() {
     assert_eq!(bps(&m, &roomy(VideoCodec::H264)), 28_500_000);
     assert_eq!(bps(&m, &roomy(VideoCodec::Hevc)), 28_500_000);
     assert_eq!(bps(&m, &roomy(VideoCodec::Av1)), 19_000_000);
+    assert_eq!(bps(&m, &roomy(VideoCodec::Vp9)), 19_000_000);
     let mut s = roomy(VideoCodec::H264);
     s.fps = Fps::Custom(Rational { num: 30, den: 1 });
     assert_eq!(bps(&m, &s), 14_250_000);
@@ -512,7 +518,7 @@ fn fit_ceiling_leaves_tight_limits_and_unknown_sources_alone() {
     let mut contradictory = media();
     contradictory.bitrate = Some(4_000_000);
     contradictory.audio_tracks[0].bitrate = Some(4_000_000);
-    for codec in [H264, Hevc, Av1] {
+    for codec in [H264, Hevc, Av1, Vp9] {
         for (seconds, mb) in [(10.0, 10), (45.0, 10), (45.0, 50), (900.0, 10)] {
             let s = settings(seconds, mb, codec);
             let before = estimate_export(&plain, &s, &caps()).unwrap();
@@ -564,6 +570,7 @@ fn quality_controls_and_bitrate_are_separate() {
         ("libx264", "-crf 18"),
         ("libx265", "-crf 22"),
         ("libsvtav1", "-crf 26"),
+        ("libvpx-vp9", "-crf 29"),
         ("hevc_nvenc", "-rc:v vbr -cq:v 19 -b:v 0"),
         ("av1_nvenc", "-rc:v vbr -cq:v 24 -b:v 0"),
         ("hevc_amf", "-rc:v cqp -qp_i 19 -qp_p 19"),
@@ -777,4 +784,222 @@ fn preview_keeps_full_budget_and_obeys_trim_edges() {
     );
     assert!(plan.clone().quality_window(12.).is_err());
     assert!(plan.quality_window(f64::NAN).is_err());
+}
+
+fn webm(codec: VideoCodec, rate_control: RateControl) -> ExportSettings {
+    ExportSettings {
+        codec,
+        container: ContainerFormat::Webm,
+        rate_control,
+        trim_out: Some(10.0),
+        ..Default::default()
+    }
+}
+fn fit(target_mb: f64, max_quality: bool) -> RateControl {
+    RateControl::FitToSize {
+        target_mb,
+        max_quality,
+    }
+}
+
+#[test]
+fn incompatible_containers_fall_back_to_the_codec_default() {
+    use ContainerFormat::*;
+    use VideoCodec::*;
+    for (codec, expected) in [
+        // Requested: MP4, MKV, MOV, WebM
+        (H264, [Mp4, Mkv, Mov, Mp4]),
+        (Hevc, [Mp4, Mkv, Mov, Mp4]),
+        (Av1, [Mp4, Mkv, Mov, Webm]),
+        (Vp9, [Webm, Mkv, Webm, Webm]),
+        (ProRes, [Mov, Mov, Mov, Mov]),
+    ] {
+        for (container, expected) in [Mp4, Mkv, Mov, Webm].into_iter().zip(expected) {
+            let s = ExportSettings {
+                codec,
+                container,
+                ..Default::default()
+            };
+            let plan = plan_export(&media(), &s, &caps()).unwrap();
+            assert_eq!(plan.container, expected, "{codec:?} in {container:?}");
+            let flags = args(&plan, plan.passes);
+            assert_eq!(flags.contains("-f webm"), expected == Webm);
+            assert_eq!(flags.contains("-c:a libopus"), expected == Webm);
+            assert_eq!(flags.contains("-c:a aac"), expected != Webm);
+            assert_eq!(flags.contains("faststart"), matches!(expected, Mp4 | Mov));
+        }
+    }
+    let json = serde_json::to_string(&webm(Vp9, Default::default())).unwrap();
+    assert!(json.contains(r#""codec":"vp9","container":"webm""#));
+}
+
+#[test]
+fn vp9_rate_control_flags() {
+    use VideoCodec::Vp9;
+    let mut m = media();
+    let plan = |m: &MediaInfo, rate| plan_export(m, &webm(Vp9, rate), &caps()).unwrap();
+    let base = "-c:v libvpx-vp9 -deadline good -cpu-used";
+    // An unlimited CRF needs an explicit zero bitrate.
+    for (stop, crf) in STOPS.into_iter().zip([44, 36, 29, 18]) {
+        let p = plan(&m, RateControl::Quality(stop));
+        assert_eq!(p.passes, 1);
+        assert!(args(&p, 1).contains(&format!("{base} 4 -row-mt 1 -crf {crf} -b:v 0 -pix_fmt")));
+    }
+    // A compressed source limits Low and Balanced, which takes two passes.
+    m.bitrate = Some(5_000_000);
+    for (stop, crf) in [(QualityStop::Low, 44), (QualityStop::Balanced, 36)] {
+        let p = plan(&m, RateControl::Quality(stop));
+        let cap = p.quality_cap.unwrap();
+        assert!(cap < 4_500_000);
+        for pass in [1, 2] {
+            let limited = format!(
+                "4 -row-mt 1 -crf {crf} -b:v {cap} -pass:v {pass} -passlogfile:v job -pix_fmt"
+            );
+            assert!(args(&p, pass).contains(&limited));
+        }
+        assert!(!args(&p, 2).contains("maxrate"));
+    }
+    let p = plan(&m, RateControl::Quality(QualityStop::High));
+    assert_eq!((p.passes, p.quality_cap), (1, None));
+    m.bitrate = None;
+    for rate in [
+        fit(10.0, false),
+        fit(10.0, true),
+        RateControl::TargetBitrate { video_kbps: 5000 },
+    ] {
+        let p = plan(&m, rate);
+        assert_eq!(p.passes, 2);
+        assert!(!p.is_hardware());
+        let bps = p.estimate.video_bps.unwrap();
+        let flags = args(&p, 2);
+        assert!(flags.contains(&format!("{base} 2 -row-mt 1 -b:v {bps} -pass:v 2")));
+        assert!(!flags.contains("-crf"));
+        assert!(args(&p, 1).ends_with("-an -f null -"));
+    }
+}
+
+#[test]
+fn vp9_tight_limits_suggest_av1_and_block() {
+    let estimate = |seconds| {
+        let s = ExportSettings {
+            trim_out: Some(seconds),
+            ..webm(VideoCodec::Vp9, fit(10.0, false))
+        };
+        estimate_export(&media(), &s, &caps()).unwrap()
+    };
+    let amber = estimate(45.0);
+    assert_eq!(amber.viability, ViabilityLevel::Amber);
+    let switches: Vec<_> = amber
+        .suggestions
+        .iter()
+        .filter(|s| matches!(s, ViabilitySuggestion::SwitchCodec(_)))
+        .collect();
+    assert_eq!(
+        switches,
+        [&ViabilitySuggestion::SwitchCodec(VideoCodec::Av1)]
+    );
+    assert_eq!(estimate(900.0).viability, ViabilityLevel::Red);
+}
+
+#[test]
+fn webm_keeps_hdr_in_ten_bits() {
+    let mut m = media();
+    m.video.is_hdr = true;
+    m.video.hdr_format = Some(HdrFormat::Pq);
+    let p = plan_export(&m, &webm(VideoCodec::Vp9, Default::default()), &caps()).unwrap();
+    assert!(p.preserve_hdr);
+    let flags = args(&p, 1);
+    assert!(flags.contains("-pix_fmt yuv420p10le") && flags.contains("smpte2084"));
+}
+
+#[test]
+fn opus_normalizes_rate_channels_and_bitrate() {
+    let mut m = media();
+    m.audio_tracks.truncate(1);
+    let mut s = webm(VideoCodec::Vp9, Default::default());
+    for (input, expected) in [
+        (8000, 8000),
+        (11025, 12000),
+        (22050, 24000),
+        (32000, 48000),
+        (44100, 48000),
+        (96000, 48000),
+    ] {
+        m.audio_tracks[0].sample_rate = input;
+        let p = plan_export(&m, &s, &caps()).unwrap();
+        assert_eq!(p.audio[0].rate, expected);
+        assert!(args(&p, 1).contains(&format!("-ar {expected} ")));
+    }
+    for (input, channels, bps) in [
+        (1, 1, 64_000),
+        (2, 2, 96_000),
+        (3, 2, 96_000),
+        (4, 2, 96_000),
+        (6, 6, 240_000),
+        (8, 2, 96_000),
+    ] {
+        m.audio_tracks[0].channels = input;
+        let p = plan_export(&m, &s, &caps()).unwrap();
+        assert_eq!((p.audio[0].channels, p.audio[0].bps), (channels, bps));
+    }
+    m.audio_tracks[0].channels = 1;
+    for (kbps, bps) in [(1, 6_000), (160, 160_000), (900, 256_000)] {
+        if let AudioSelection::Tracks { bitrate_kbps, .. } = &mut s.audio {
+            *bitrate_kbps = Some(kbps);
+        }
+        assert_eq!(
+            plan_export(&m, &s, &caps()).unwrap().audio[0].bps,
+            bps,
+            "{kbps} kbps"
+        );
+    }
+    if let AudioSelection::Tracks { bitrate_kbps, .. } = &mut s.audio {
+        *bitrate_kbps = Some(0);
+    }
+    assert!(plan_export(&m, &s, &caps()).is_err());
+}
+
+#[test]
+fn opus_routing_mute_and_size_steps() {
+    let mut m = media();
+    m.audio_tracks[0].bitrate = Some(160_000);
+    let mut s = webm(VideoCodec::Av1, fit(10.0, false));
+    let select = |mix_down| AudioSelection::Tracks {
+        audio_indices: vec![0, 1],
+        track_mode: AudioTrackMode::Explicit,
+        mix_down,
+        sample_rate: MatchOr::MatchSource,
+        channels: MatchOr::MatchSource,
+        bitrate_kbps: None,
+    };
+    s.audio = select(true);
+    let p = plan_export(&m, &s, &caps()).unwrap();
+    assert_eq!(p.estimate.audio_bps, [96_000]);
+    let flags = args(&p, 1);
+    assert!(flags.contains("normalize=0,alimiter=limit=0.80") && flags.contains("-map [trimmed]"));
+    // The encoder delay comes off the tail so the streams end together.
+    assert!(flags.contains("atrim=duration=9.993500"));
+    assert!(flags.contains("-c:a libopus -vbr:a constrained -ac 2 -ar 48000 -b:a 96000"));
+    s.audio = select(false);
+    let p = plan_export(&m, &s, &caps()).unwrap();
+    // The second track is a 48 kbps source. Never raise it.
+    assert_eq!(p.estimate.audio_bps, [96_000, 48_000]);
+    let flags = args(&p, 1);
+    assert!(flags.contains("-ac:a:1 1 -ar:a:1 48000 -b:a:1 48000"));
+    // Less audio bitrate once it would take over a quarter of the limit.
+    s.audio = AudioSelection::default();
+    for (seconds, bps) in [(200.0, 96_000), (250.0, 64_000), (400.0, 48_000)] {
+        s.trim_out = Some(seconds);
+        let e = estimate_export(&m, &s, &caps()).unwrap();
+        assert_eq!(e.audio_bps, [bps], "{seconds} s");
+    }
+    s.trim_out = Some(10.0);
+    // Without libopus only a silent WebM works.
+    let mut c = caps();
+    c.encoders.remove("libopus");
+    let error = plan_export(&m, &s, &c).unwrap_err();
+    assert!(error.summary.contains("Opus"));
+    s.audio = AudioSelection::Mute;
+    let flags = args(&plan_export(&m, &s, &c).unwrap(), 1);
+    assert!(flags.contains("-an") && !flags.contains("opus"));
 }

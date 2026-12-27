@@ -1,3 +1,4 @@
+import type { PreviewAudio } from "../lib/previewAudio";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
@@ -8,6 +9,9 @@ import {
   Scissors,
   SkipBack,
   SkipForward,
+  Volume1,
+  Volume2,
+  VolumeX,
   ZoomIn,
 } from "lucide-react";
 import {
@@ -17,9 +21,13 @@ import {
   parseTimecode,
   snapToFrameStart,
 } from "../lib/format";
+import { createStripLoader, type LoadedStrip, type StripWindow } from "../lib/zoomStrip";
 import { Button, IconButton } from "./controls";
 
 interface TrimTimelineProps {
+  previewAudio: PreviewAudio;
+  onTogglePreviewMute: () => void;
+  onPreviewVolumeChange: (level: number) => void;
   duration: number;
   frameDuration: number;
   currentTime: number;
@@ -52,13 +60,10 @@ const TRACK_PADDING_PX = 16;
 /** Narrower than this, the kept length no longer fits inside its bar. */
 const MIN_LABEL_WIDTH_PX = 64;
 
-type DragTarget = "in" | "out" | "playhead";
+/** Wait for zooming or scrolling to settle before asking for sharper tiles. */
+const STRIP_DEBOUNCE_MS = 160;
 
-interface ZoomedStripOverlay {
-  start: number;
-  end: number;
-  url: string;
-}
+type DragTarget = "in" | "out" | "playhead";
 
 export function TrimTimeline({
   duration,
@@ -71,6 +76,9 @@ export function TrimTimeline({
   disabled,
   playing,
   canPlay,
+  previewAudio,
+  onTogglePreviewMute,
+  onPreviewVolumeChange,
   canSplit,
   shuttleRate,
   loopTrimRange,
@@ -90,7 +98,8 @@ export function TrimTimeline({
   const [inDraft, setInDraft] = useState(formatTimecode(trimIn));
   const [outDraft, setOutDraft] = useState(formatTimecode(trimOut));
   const [editingField, setEditingField] = useState<"in" | "out" | null>(null);
-  const [zoomedStrip, setZoomedStrip] = useState<ZoomedStripOverlay | null>(null);
+  const [zoomedStrip, setZoomedStrip] = useState<LoadedStrip | null>(null);
+  const [loadingStrip, setLoadingStrip] = useState<StripWindow | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -100,6 +109,21 @@ export function TrimTimeline({
     if (dragRef.current) onEditDrag(false);
   }, [onEditDrag]);
   const stripTimerRef = useRef<number | null>(null);
+  const [stripLoader] = useState(() =>
+    createStripLoader({ onLoading: setLoadingStrip, onLoaded: setZoomedStrip })
+  );
+
+  // Runs once a strip is replaced, removed or unmounted, so never while it shows.
+  const zoomedStripUrl = zoomedStrip?.url;
+  useEffect(() => {
+    if (zoomedStripUrl) return () => URL.revokeObjectURL(zoomedStripUrl);
+  }, [zoomedStripUrl]);
+
+  // Another clip's tiles must not stay on the track, nor keep rendering.
+  useLayoutEffect(() => () => {
+    stripLoader.cancel();
+    setZoomedStrip(null);
+  }, [filmstripUrl, stripLoader]);
   const pendingAnchorRef = useRef<{
     anchorTime: number;
     pointerOffsetPx: number;
@@ -143,6 +167,8 @@ export function TrimTimeline({
       window.clearTimeout(stripTimerRef.current);
       stripTimerRef.current = null;
     }
+    // The view moved, so whatever is still rendering is already stale.
+    stripLoader.cancel();
 
     if (zoom <= 1.05 || !filmstripUrl || duration <= 0) {
       setZoomedStrip(null);
@@ -174,11 +200,9 @@ export function TrimTimeline({
         return;
       }
 
-      const sep = filmstripUrl.includes("?") ? "&" : "?";
-      const url = `${filmstripUrl}${sep}start=${viewStart.toFixed(3)}&end=${viewEnd.toFixed(3)}&tiles=16`;
-      setZoomedStrip({ start: viewStart, end: viewEnd, url });
-    }, 220);
-  }, [zoom, filmstripUrl, duration]);
+      void stripLoader.load(filmstripUrl, { start: viewStart, end: viewEnd });
+    }, STRIP_DEBOUNCE_MS);
+  }, [zoom, filmstripUrl, duration, stripLoader]);
 
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
@@ -485,11 +509,15 @@ export function TrimTimeline({
     );
   };
 
+  const volume = previewAudio.muted ? 0 : previewAudio.level;
+  const Speaker = previewAudio.muted ? VolumeX : volume <= 50 ? Volume1 : Volume2;
+  const muteLabel = previewAudio.muted ? "Unmute preview" : "Mute preview";
+
   return (
     <section className="shrink-0 mt-0.5 bg-panel">
-      {/* Playback on the left, trimming on the right. Wraps as two whole groups. */}
+      {/* Playback on the left, trimming on the right. Keep related controls together when wrapping. */}
       <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <span
             className={`min-w-24 text-readout font-medium ${
               disabled ? "text-ink-3" : "text-ink"
@@ -554,6 +582,34 @@ export function TrimTimeline({
             >
               <Repeat className="w-4 h-4" />
             </IconButton>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <IconButton
+              label={muteLabel}
+              title={muteLabel + " (M)"}
+              disabled={disabled}
+              onClick={onTogglePreviewMute}
+            >
+              <Speaker className="w-4 h-4" />
+            </IconButton>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={volume}
+              aria-label="Preview volume"
+              aria-valuetext={volume + "%"}
+              title={volume + "%"}
+              disabled={disabled}
+              className="w-20 h-7 accent-ink-2 hover:accent-ink cursor-pointer disabled:opacity-40"
+              onKeyDown={(e) => {
+                if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+                  e.stopPropagation();
+                }
+              }}
+              onChange={(e) => onPreviewVolumeChange(e.currentTarget.valueAsNumber)}
+            />
           </div>
 
           {shuttleRate !== 0 && (
@@ -686,7 +742,10 @@ export function TrimTimeline({
               )}
             </div>
 
-            <div className="relative h-18 bg-panel overflow-hidden">
+            <div
+              className="relative h-18 bg-panel overflow-hidden"
+              aria-busy={loadingStrip !== null}
+            >
               {filmstripUrl && (
                 <div
                   className="absolute inset-0"
@@ -708,6 +767,16 @@ export function TrimTimeline({
                     backgroundImage: `url("${zoomedStrip.url}")`,
                     backgroundRepeat: "no-repeat",
                     backgroundSize: "100% 100%",
+                  }}
+                />
+              )}
+
+              {loadingStrip && duration > 0 && (
+                <div
+                  className="strip-loading absolute inset-y-0 overflow-hidden pointer-events-none"
+                  style={{
+                    left: `${(loadingStrip.start / duration) * 100}%`,
+                    width: `${((loadingStrip.end - loadingStrip.start) / duration) * 100}%`,
                   }}
                 />
               )}

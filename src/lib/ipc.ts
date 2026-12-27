@@ -127,6 +127,15 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
       },
     },
     {
+      name: "Web — Compact WebM",
+      settings: {
+        ...createDefaultSettings(),
+        codec: "vp9",
+        container: "webm",
+        rateControl: { quality: "balanced" },
+      },
+    },
+    {
       name: "ProRes 422",
       settings: {
         ...createDefaultSettings(),
