@@ -63,6 +63,7 @@ import {
   queueAdd,
   queueBulkAdd,
   queueClearFinished,
+  queueDuplicate,
   queueList,
   queueRemove,
   queueReorder,
@@ -1461,6 +1462,29 @@ export default function App() {
     }
   };
 
+  // The copy opens in the editor, so that its settings can be changed at once.
+  const handleDuplicateQueueItem = async (id: number) => {
+    try {
+      const res = await queueDuplicate(id);
+      if (!res) return;
+      setQueueItems(res.state.items);
+      setQueueRunning(res.state.running);
+      const copy = res.state.items.find(
+        (v) => v.item.id === res.duplicatedItemId
+      );
+      if (copy) {
+        await loadClipRef.current(
+          copy.item.source,
+          copy.item.settings,
+          copy.item.id,
+          copy.item.destination
+        );
+      }
+    } catch (err) {
+      setAppError(normalizeCutdownError(err).summary);
+    }
+  };
+
   const handleAddMultipleFilesToQueue = async () => {
     const files = await pickMultipleVideoFiles();
     if (files.length === 0) return;
@@ -1828,6 +1852,7 @@ export default function App() {
                       setAppError(normalizeCutdownError(err).summary)
                     )
                 }
+                onDuplicateItem={(id) => void handleDuplicateQueueItem(id)}
                 onRemoveItem={(id) => {
                   if (editingQueueItemId === id) setEditingQueueItemId(null);
                   void queueRemove(id)

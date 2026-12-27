@@ -39,6 +39,7 @@ pub fn run() {
             commands::queue_add,
             commands::queue_bulk_add,
             commands::queue_update,
+            commands::queue_duplicate,
             commands::queue_remove,
             commands::queue_reorder,
             commands::queue_clear_finished,

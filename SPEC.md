@@ -86,7 +86,7 @@ An independent verification suite passes with zero manual judgement:
   - Plain-English error explanations + expandable raw FFmpeg command & stderr log with one-click Copy.
   - 100% local, zero telemetry, safe handling of spaces, quotes, `#`, `%`, and Unicode in paths.
 - **Batch Queue (Q15):**
-  - Collapsible drawer; sequential execution (1 job at a time); each item stores its own snapshot of trim/crop/audio/settings (with `Match Source` preserved); dropping multiple files onto the queue applies current preset to all; clicking an item loads it into the workbench for tweaking; failed jobs report readable error + log without halting remaining queue items.
+  - Collapsible drawer; sequential execution (1 job at a time); each item stores its own snapshot of trim/crop/audio/settings (with `Match Source` preserved); dropping multiple files onto the queue applies current preset to all; clicking an item loads it into the workbench for tweaking; **Duplicate** copies any item directly below itself as a pending job with a free output name and opens the copy in the workbench; failed jobs report readable error + log without halting remaining queue items.
 
 ---
 
