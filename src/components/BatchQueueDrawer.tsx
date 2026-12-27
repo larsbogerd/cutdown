@@ -124,12 +124,9 @@ export function BatchQueuePanel({
         }`}
       >
         {items.length === 0 ? (
-          <div className="h-full px-6 flex flex-col items-center justify-center text-center gap-1">
+          <div className="h-full px-6 flex flex-col items-center justify-center text-center">
             <p className="font-medium">
-              {isDragOverQueue ? "Drop to add to the queue" : "Nothing queued yet"}
-            </p>
-            <p className="text-ink-2">
-              Drop clips here, or split the open clip at the playhead with S.
+              {isDragOverQueue ? "Drop to add to the queue" : "Nothing queued"}
             </p>
           </div>
         ) : (
