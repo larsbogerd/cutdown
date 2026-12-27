@@ -1,6 +1,6 @@
 # Cutdown
 
-Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It runs locally and comes with FFmpeg.
+Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It runs locally and uses FFmpeg.
 
 - Trim to the frame or split a clip at the playhead.
 - Preview and mix multi-track audio.
@@ -15,6 +15,21 @@ Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It 
 | macOS (Apple Silicon) | `.dmg` |
 | Linux (x64) | `.AppImage` or `.deb` |
 
+Cutdown needs FFmpeg to open and export video. When you start Cutdown for the first time, select **Download FFmpeg**. You download it once, so updates to Cutdown stay small.
+
+| System | FFmpeg download |
+|---|---|
+| Windows | 52 MB |
+| macOS | 21 MB |
+| Linux | 56 MB |
+
+Cutdown never downloads FFmpeg without asking. You can skip the download in these cases:
+
+- You use the portable `.zip` for Windows, which contains FFmpeg.
+- Your computer already has FFmpeg 6.1 or later on its `PATH`.
+
+To update, repair or replace FFmpeg, open **Settings** and go to **FFmpeg**.
+
 <details>
 <summary>Windows</summary>
 
@@ -23,7 +38,9 @@ Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It 
 3. If you trust the installer, select **More info**. Select **Run anyway**.
 4. Follow the instructions in the installer.
 
-For the portable version, extract the `.zip` file. Open Cutdown from the extracted folder.
+For the portable version, extract the `.zip` file. Open Cutdown from the extracted folder. Keep all files together. For each update, download the new `.zip` file.
+
+If you uninstall Cutdown, select **Delete the application data** to remove the downloaded FFmpeg too.
 
 </details>
 
@@ -100,7 +117,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 
 ## License
 
-Cutdown uses the [MIT License](./LICENSE). The bundled FFmpeg and ffprobe binaries use [GPLv3](./THIRD_PARTY_LICENSES.md).
+Cutdown uses the [MIT License](./LICENSE). The FFmpeg and ffprobe programs that Cutdown downloads use [GPLv3](./THIRD_PARTY_LICENSES.md).
 
 <details>
 <summary>For developers</summary>
@@ -108,7 +125,7 @@ Cutdown uses the [MIT License](./LICENSE). The bundled FFmpeg and ffprobe binari
 ### Build and test
 
 1. Install [Rust](https://rustup.rs), [Bun](https://bun.sh) and the [Tauri dependencies](https://v2.tauri.app/start/prerequisites/).
-2. Install [FFmpeg](https://ffmpeg.org/download.html).
+2. Install [FFmpeg](https://ffmpeg.org/download.html) 6.1 or later.
 3. Make sure that `ffmpeg` and `ffprobe` are on your `PATH`.
 4. Run `bun install` in the repository root.
 
@@ -118,6 +135,31 @@ Cutdown uses the [MIT License](./LICENSE). The bundled FFmpeg and ffprobe binari
 | Build the desktop app | `bun run tauri build` |
 | Test the interface | `bun run test` |
 | Test the Rust workspace | `cargo test --workspace` |
+
+### Update FFmpeg
+
+`src-tauri/ffmpeg-manifest.json` pins the FFmpeg that Cutdown downloads. It is part of the app, so users get a new FFmpeg with a new version of Cutdown.
+
+1. Change the builds, hashes and source commits in `scripts/ffmpeg-upstream.json`. Give `build` a new value, for example `9.1-2`.
+2. Push the change. Run the **FFmpeg assets** workflow in GitHub Actions.
+3. The workflow tests the builds. It publishes them with their source code as the prerelease `ffmpeg-9.1-2`.
+4. Download the `ffmpeg-manifest` artifact. Commit it as `src-tauri/ffmpeg-manifest.json`.
+
+An archive with only zeros as its `sha256` is not published yet. Cutdown can't download it, and the build of a release tag stops.
+
+Never change or delete a published `ffmpeg-*` release. Installed copies of Cutdown still download from it.
+
+To test an archive before you publish it, use the commands in `scripts/pack-ffmpeg-assets.mjs`. A development build also reads another manifest if you set `CUTDOWN_FFMPEG_MANIFEST` to its path.
+
+### Build an installer that contains FFmpeg
+
+This example is for macOS. The other platforms are `windows-x86_64` and `linux-x86_64`.
+
+```sh
+bun scripts/pack-ffmpeg-assets.mjs download --platform macos-aarch64 --out /tmp/ffmpeg
+CUTDOWN_FFMPEG_DIR=/tmp/ffmpeg bun scripts/prepare-sidecars.mjs
+bun run tauri build --config src-tauri/tauri.bundle.conf.json
+```
 
 ### Sign updates for a fork
 
@@ -136,16 +178,17 @@ This example uses version `0.2.0`.
 
 1. Set the version in `package.json`, `src-tauri/tauri.conf.json` and both crate manifests (`Cargo.toml`).
 2. Update `BROWSER_VERSION` in `src/lib/updater.ts` and the corresponding test.
-3. Push the tag `v0.2.0`. GitHub Actions builds the installers.
-4. Download the build artifacts and signatures into the `artifacts` folder.
-5. Write the release notes in `notes.md`.
-6. Create the update manifest with this command.
+3. Make sure that `src-tauri/ffmpeg-manifest.json` has no placeholders. See [Update FFmpeg](#update-ffmpeg).
+4. Push the tag `v0.2.0`. GitHub Actions builds the installers.
+5. Download the build artifacts and signatures into the `artifacts` folder.
+6. Write the release notes in `notes.md`.
+7. Create the update manifest with this command.
 
    ```sh
    bun scripts/generate-latest-json.mjs --version 0.2.0 --dir artifacts --notes-file notes.md --out latest.json
    ```
 
-7. Attach the installers, `Cutdown.app.tar.gz` and `latest.json` to the GitHub release for the tag.
-8. Publish the release as the latest stable release in a public repository.
+8. Attach the installers, `Cutdown.app.tar.gz` and `latest.json` to the GitHub release for the tag.
+9. Publish the release as the latest stable release in a public repository.
 
 </details>
