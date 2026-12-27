@@ -23,30 +23,43 @@ function pad3(n: number): string {
   return n.toString().padStart(3, "0");
 }
 
-/**
- * Format seconds as HH:MM:SS.mmm (or MM:SS.mmm when under 1 hour).
- */
-export function formatTimecode(sec: number): string {
-  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
-  const totalMs = Math.round(safe * 1000);
-  const hours = Math.floor(totalMs / 3_600_000);
-  const minutes = Math.floor((totalMs % 3_600_000) / 60_000);
-  const seconds = Math.floor((totalMs % 60_000) / 1_000);
-  const ms = totalMs % 1_000;
+function validFps(fps?: number): fps is number {
+  return fps !== undefined && Number.isFinite(fps) && fps > 0;
+}
 
-  if (hours > 0) {
-    return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}.${pad3(ms)}`;
-  }
-  return `${pad2(minutes)}:${pad2(seconds)}.${pad3(ms)}`;
+/** Format non-drop-frame timecode with fps, or a millisecond clock without it. */
+export function formatTimecode(sec: number, fps?: number): string {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const rate = validFps(fps) ? fps : 1000;
+  const timebase = Math.max(1, Math.round(rate));
+  const ticks = Math.round(safe * rate);
+  const whole = Math.floor(ticks / timebase);
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor(whole / 60) % 60;
+  const remainder = ticks % timebase;
+  const suffix = timebase > 100 ? pad3(remainder) : pad2(remainder);
+  const prefix = hours > 0 ? `${pad2(hours)}:` : "";
+  return `${prefix}${pad2(minutes)}:${pad2(whole % 60)}${validFps(fps) ? ":" : "."}${suffix}`;
 }
 
 /**
- * Parse HH:MM:SS.mmm, MM:SS.mmm, MM:SS, or raw seconds (e.g. "12.5") into seconds.
- * Returns null if invalid.
+ * With fps, three integer fields always mean MM:SS:FF and four mean HH:MM:SS:FF.
+ * HH:MM:SS.ddd is always clock time, as is HH:MM:SS without fps.
+ * Also accepts MM:SS, MM:SS.ddd and raw seconds. Invalid input returns null.
  */
-export function parseTimecode(input: string): number | null {
+export function parseTimecode(input: string, fps?: number): number | null {
   const trimmed = input.trim().replace(",", ".");
   if (!trimmed) return null;
+
+  if (validFps(fps) && /^\d+(?::\d+){2,3}$/.test(trimmed)) {
+    const split = trimmed.lastIndexOf(":");
+    const whole = parseTimecode(trimmed.slice(0, split));
+    if (whole === null) return null;
+    const frames = Number(trimmed.slice(split + 1));
+    // Excess frames carry into the next second.
+    const seconds = (whole * Math.max(1, Math.round(fps)) + frames) / fps;
+    return Number.isFinite(seconds) ? seconds : null;
+  }
 
   // Raw seconds: "12", "12.5", "0.250"
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {

@@ -88,6 +88,56 @@ const mockMedia: MediaInfo = {
   audioTracks: [],
 };
 
+describe("timeline frame timecodes", () => {
+  it.each([24, 23.976, 30, 29.97, 60, 59.94, 120, 240])(
+    "advances exactly one frame per step at %s fps",
+    (fps) => {
+      const base = Math.round(fps);
+      for (let frame = 0; frame <= 300; frame++) {
+        const time = frame / fps;
+        const code = formatTimecode(time, fps);
+        const [minutes, seconds, frames] = code.split(":").map(Number);
+        expect(frames).toBeLessThan(base);
+        expect((minutes * 60 + seconds) * base + frames).toBe(frame);
+        expect(parseTimecode(code, fps)).toBe(time);
+      }
+    }
+  );
+
+  it("pads the frame field according to the nominal rate", () => {
+    expect(formatTimecode(7.25, 60)).toBe("00:07:15");
+    expect(formatTimecode(0.01, 100)).toBe("00:00:01");
+    expect(formatTimecode(1 / 101, 101)).toBe("00:00:001");
+    expect(formatTimecode(7 + 62 / 240, 240)).toBe("00:07:062");
+    expect(formatTimecode(239 / 240, 240)).toBe("00:00:239");
+    expect(formatTimecode(0.99, 30)).toBe("00:01:00");
+  });
+
+  it("rolls over at a nominal hour even at fractional rates", () => {
+    const hour = 3600 * 30;
+    expect(formatTimecode((hour - 1) / 29.97, 29.97)).toBe("59:59:29");
+    expect(formatTimecode(hour / 29.97, 29.97)).toBe("01:00:00:00");
+    expect(parseTimecode("01:00:00:00", 29.97)).toBe(hour / 29.97);
+    expect(parseTimecode("1:02:07:15", 60)).toBe(3727.25);
+  });
+
+  it("interprets three integer fields as MM:SS:FF only with fps", () => {
+    expect(parseTimecode("01:02:03", 30)).toBe(62.1);
+    expect(parseTimecode("01:02:03")).toBe(3723);
+    expect(parseTimecode("01:02:03.5", 30)).toBe(3723.5);
+    expect(parseTimecode("01:23.5", 29.97)).toBe(83.5);
+    expect(parseTimecode("01:23", 29.97)).toBe(83);
+    expect(parseTimecode("12.5", 30)).toBe(12.5);
+  });
+
+  it("carries excess frames and rejects malformed fields", () => {
+    expect(parseTimecode("00:59:31", 30)).toBe(1801 / 30);
+    for (const input of ["00:00:-1", "00:00:NaN", "00:60:00", "1:60:00:00"]) {
+      expect(parseTimecode(input, 30)).toBeNull();
+    }
+  });
+});
+
 describe("formatTimecode & parseTimecode", () => {
   it("formats sub-hour and multi-hour timestamps cleanly", () => {
     expect(formatTimecode(0)).toBe("00:00.000");
