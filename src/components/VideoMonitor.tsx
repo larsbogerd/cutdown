@@ -1,5 +1,10 @@
 import type { PreviewAudio } from "../lib/previewAudio";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  resolvePlaybackBoundary,
+  resolvePlaybackBoundaryMode,
+  type PlaybackBoundaryMode,
+} from "../lib/playback";
 import { AlertTriangle, Crop, Headphones, Loader2, X } from "lucide-react";
 import type {
   CropAspectPreset,
@@ -47,7 +52,7 @@ interface VideoMonitorProps {
   isDragOver: boolean;
   onOpenClip: () => void;
   onTimeUpdate: (t: number) => void;
-  onPlayingChange: (playing: boolean) => void;
+  onStop: () => void;
   onToggleCropMode: () => void;
   onEditDrag: (active: boolean) => void;
   onCropChange: (
@@ -99,7 +104,7 @@ export function VideoMonitor({
   isDragOver,
   onOpenClip,
   onTimeUpdate,
-  onPlayingChange,
+  onStop,
   onToggleCropMode,
   onEditDrag,
   onCropChange,
@@ -110,6 +115,7 @@ export function VideoMonitor({
 }: VideoMonitorProps) {
   const wellRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const boundaryMode = useRef<PlaybackBoundaryMode>("trim");
   const seekingRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
   const seekWatchdogRef = useRef<number | null>(null);
@@ -294,16 +300,24 @@ export function VideoMonitor({
     const maxTime = Math.max(0, duration - 0.001);
     const frameIndex = Math.max(0, Math.floor(targetTime * fps + 1e-4));
     const midFrame = Math.min(maxTime, (frameIndex + 0.5) / fps);
-    if (Math.abs(vid.currentTime - midFrame) <= 0.002) return;
     if (seekingRef.current) {
       pendingSeekRef.current = midFrame;
       return;
     }
+    if (Math.abs(vid.currentTime - midFrame) <= 0.002) return;
     issueVideoSeek(vid, midFrame, false);
   };
 
+  // Classify the requested position before seeking to the frame midpoint.
+  // Normal time updates and forward speed changes keep the same boundary.
+  const playingForward = playing && shuttleRate >= 0;
+  useLayoutEffect(() => {
+    boundaryMode.current = resolvePlaybackBoundaryMode(currentTime, trimOut, 1 / fps);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playingForward, seekVersion, trimIn, trimOut, fps]);
+
   // Sync external seeks into <video>
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyVideoSeek(currentTime);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seekVersion]);
@@ -338,77 +352,58 @@ export function VideoMonitor({
       vid.playbackRate = Math.max(0.25, Math.min(8, forwardRate));
       if (playing && shuttleRate >= 0) {
         setSeekStalled(false);
-        void vid.play().catch(() => {
-          onPlayingChange(false);
-        });
+        void vid.play().catch(onStop);
       } else {
         const wasPlaying = !vid.paused;
         vid.pause();
         if (wasPlaying) onTimeUpdate(snapToFrameStart(vid.currentTime, fps));
       }
     }
-  }, [playing, shuttleRate, preview?.ready, fps, onPlayingChange, onTimeUpdate]);
+  }, [playing, shuttleRate, preview?.ready, fps, onStop, onTimeUpdate]);
 
-  // Tight rAF loop during forward playback for smooth playhead updates & frame-tight trim-Out looping
-  useEffect(() => {
-    if (!playing || shuttleRate < 0 || !preview?.ready) return;
-    let rafId = 0;
+  // The animation clock and native media events share one boundary decision.
+  const syncPlaybackTime = useCallback((vid: HTMLVideoElement) => {
+    if (shuttleRate < 0 || pendingSeekRef.current !== null) return;
+    const t = vid.currentTime;
+    if (!playing) {
+      // Paused seeks aim at frame midpoints. Keep exact stops at Out and clip end.
+      if (vid.ended || t >= duration) onTimeUpdate(duration);
+      else onTimeUpdate(t === trimOut ? t : snapToFrameStart(t, fps));
+      return;
+    }
 
+    const boundary = resolvePlaybackBoundary({
+      mode: boundaryMode.current, currentTime: t, ended: vid.ended,
+      trimIn, trimOut, duration, loopTrimRange,
+    });
+    if (!boundary) {
+      onTimeUpdate(t);
+      return;
+    }
+
+    if (boundary.action === "loop") {
+      vid.currentTime = boundary.time;
+      if (vid.paused) void vid.play().catch(onStop);
+    } else {
+      vid.pause();
+      if (t !== boundary.time && (!vid.ended || boundary.time < duration)) {
+        vid.currentTime = boundary.time;
+      }
+      onStop();
+    }
+    onTimeUpdate(boundary.time);
+  }, [shuttleRate, playing, duration, fps, trimIn, trimOut, loopTrimRange, onStop, onTimeUpdate]);
+
+  useLayoutEffect(() => {
+    if (!playingForward || !preview?.ready) return;
     const tick = () => {
       const vid = videoRef.current;
-      if (vid && !vid.paused) {
-        const t = vid.currentTime;
-        if (trimOut > trimIn && t >= trimOut - 0.004) {
-          if (loopTrimRange) {
-            vid.currentTime = trimIn;
-            onTimeUpdate(trimIn);
-          } else {
-            vid.pause();
-            vid.currentTime = trimOut;
-            onPlayingChange(false);
-            onTimeUpdate(trimOut);
-            return;
-          }
-        } else {
-          onTimeUpdate(t);
-        }
-      }
+      if (vid && !vid.paused) syncPlaybackTime(vid);
       rafId = requestAnimationFrame(tick);
     };
-
-    rafId = requestAnimationFrame(tick);
+    let rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [
-    playing,
-    shuttleRate,
-    preview?.ready,
-    trimIn,
-    trimOut,
-    loopTrimRange,
-    onTimeUpdate,
-    onPlayingChange,
-  ]);
-
-  const handleVideoTimeUpdate = () => {
-    if (shuttleRate < 0) return;
-    const vid = videoRef.current;
-    if (!vid) return;
-    const t = vid.currentTime;
-    if (loopTrimRange && playing && trimOut > trimIn && t >= trimOut) {
-      vid.currentTime = trimIn;
-      onTimeUpdate(trimIn);
-      return;
-    }
-    if (!loopTrimRange && playing && trimOut > trimIn && t >= trimOut) {
-      vid.pause();
-      onPlayingChange(false);
-      onTimeUpdate(trimOut);
-      return;
-    }
-    // Seeks aim at the middle of a frame. Report where that frame starts, so the
-    // paused time equals the time Set in, Set out and Split will use.
-    onTimeUpdate(playing ? t : snapToFrameStart(t, fps));
-  };
+  }, [playingForward, preview?.ready, syncPlaybackTime]);
 
   // Phase 0 finding: FFmpeg snapshots need (n - 0.5) / fps (opposite of <video>),
   // and snapshots are ONLY shown while proxy builds, if WebView decode/seek fails,
@@ -694,17 +689,9 @@ export function VideoMonitor({
                     }
                   }
                 }}
-                onTimeUpdate={handleVideoTimeUpdate}
-                onEnded={() => {
-                  if (loopTrimRange) {
-                    if (videoRef.current) {
-                      videoRef.current.currentTime = trimIn;
-                      void videoRef.current.play().catch(() => {});
-                    }
-                    onTimeUpdate(trimIn);
-                  } else {
-                    onPlayingChange(false);
-                  }
+                onTimeUpdate={(event) => syncPlaybackTime(event.currentTarget)}
+                onEnded={(event) => {
+                  if (playingForward && event.currentTarget.ended) syncPlaybackTime(event.currentTarget);
                 }}
                 className="w-full h-full object-contain block"
               />
