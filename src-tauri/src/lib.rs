@@ -20,6 +20,7 @@ pub fn run() {
         })
         .on_menu_event(|app, event| menu::forward(app, event.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
+            menu::set_menu_state,
             commands::get_app_bootstrap,
             commands::reprobe_capabilities,
             commands::clear_preview_cache,

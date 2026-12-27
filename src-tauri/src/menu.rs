@@ -1,15 +1,16 @@
 use tauri::{
-    AppHandle, Emitter, Wry,
+    AppHandle, Emitter, Manager, Wry,
     menu::{AboutMetadata, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder},
 };
 
 /// Item IDs forwarded to the frontend. Keep in sync with `MenuAction` in `src/types/ipc.ts`.
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 12] = [
     "undo",
     "redo",
     "open-clip",
     "close-clip",
     "add-to-queue",
+    "start-queue-export",
     "export",
     "open-settings",
     "toggle-queue",
@@ -41,20 +42,24 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     let settings = item("open-settings", "Settings…", Some("CmdOrCtrl+,"))?;
     let updates = item("check-updates", "Check for Updates…", None)?;
 
+    let state = FileMenu {
+        close: item("close-clip", "Close Clip", Some("CmdOrCtrl+N"))?,
+        export: item("export", "Export…", Some("CmdOrCtrl+E"))?,
+        start_queue: item("start-queue-export", "Start Queue Export", None)?,
+    };
+    state.update(false, false, false)?;
     let mut file = SubmenuBuilder::new(app, "File")
-        .item(&item("open-clip", "Open Clip…", Some("CmdOrCtrl+O"))?)
-        .item(&item(
-            "close-clip",
-            "New / Close Clip",
-            Some("CmdOrCtrl+N"),
-        )?)
+        .item(&item("open-clip", "Add New Clip…", Some("CmdOrCtrl+O"))?)
         .item(&item(
             "add-to-queue",
-            "Add Clips to Queue…",
+            "Add New Clip to Queue…",
             Some("CmdOrCtrl+Shift+O"),
         )?)
+        .item(&state.close)
         .separator()
-        .item(&item("export", "Export", Some("CmdOrCtrl+E"))?);
+        .item(&state.export)
+        .item(&state.start_queue);
+    app.manage(state);
     if !mac {
         file = file.separator().item(&settings);
     }
@@ -117,4 +122,29 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     }
     app.set_menu(menu.build()?)?;
     Ok(())
+}
+
+pub struct FileMenu {
+    close: MenuItem<Wry>,
+    export: MenuItem<Wry>,
+    start_queue: MenuItem<Wry>,
+}
+
+impl FileMenu {
+    fn update(&self, has_clip: bool, can_export: bool, can_start_queue: bool) -> tauri::Result<()> {
+        self.close.set_enabled(has_clip)?;
+        self.export.set_enabled(can_export)?;
+        self.start_queue.set_enabled(can_start_queue)
+    }
+}
+
+#[tauri::command]
+pub fn set_menu_state(
+    menu: tauri::State<'_, FileMenu>,
+    has_clip: bool,
+    can_export: bool,
+    can_start_queue: bool,
+) -> Result<(), String> {
+    menu.update(has_clip, can_export, can_start_queue)
+        .map_err(|e| e.to_string())
 }
