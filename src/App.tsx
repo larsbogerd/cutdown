@@ -9,7 +9,12 @@ import {
   type ClipHistory,
   type PresetSelection,
 } from "./lib/history";
-import { INITIAL_RATE_MEMORY, rememberRate } from "./lib/rateMemory";
+import {
+  automaticSettings,
+  estimatedMbps,
+  INITIAL_RATE_MEMORY,
+  rememberRate,
+} from "./lib/rateMemory";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -278,6 +283,24 @@ export default function App() {
   );
   const [estimate, setEstimate] = useState<ExportEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
+  // What the export would be without a custom bitrate. It outlives edits, so that
+  // the Bitrate field doesn't go blank between two estimates.
+  const [lastAuto, setLastAuto] = useState<{
+    media: MediaInfo;
+    capabilities: HardwareCapabilities | null;
+    key: string;
+    estimate: ExportEstimate;
+  } | null>(null);
+  const autoSettings = automaticSettings(rateMemory, settings);
+  const autoKey = JSON.stringify(autoSettings);
+  const autoEstimate =
+    lastAuto?.media === media &&
+    lastAuto?.capabilities === capabilities &&
+    lastAuto?.key === autoKey
+      ? lastAuto.estimate
+      : null;
+  const baselineMbps =
+    lastAuto && lastAuto.media === media ? estimatedMbps(lastAuto.estimate) : null;
   const [estimating, setEstimating] = useState(false);
   const [outputFolder, setOutputFolder] = useState("");
   const [outputFileStem, setOutputFileStem] = useState("");
@@ -739,9 +762,15 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       try {
         const result = await estimateExport(media, settings);
-        if (!cancelled) setEstimate(result);
+        if (cancelled) return;
+        setEstimate(result);
+        if (autoSettings === settings) {
+          setLastAuto({ media, capabilities, key: autoKey, estimate: result });
+        }
       } catch (err) {
-        if (!cancelled) setEstimateError(normalizeCutdownError(err).summary);
+        if (cancelled) return;
+        setEstimateError(normalizeCutdownError(err).summary);
+        if (autoSettings === settings) setLastAuto(null);
       } finally {
         if (!cancelled) setEstimating(false);
       }
@@ -752,6 +781,26 @@ export default function App() {
       window.clearTimeout(timer);
     };
   }, [media, settings, ffmpegStatus?.available, capabilities]);
+
+  // A custom bitrate needs the automatic one too, for the middle of its slider.
+  // Changing only the bitrate doesn't affect it.
+  const needsAutoEstimate =
+    autoSettings !== settings && settings.codec !== "proRes" && !autoEstimate;
+  useEffect(() => {
+    if (!needsAutoEstimate || !media || !ffmpegStatus?.available) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const result = await estimateExport(media, autoSettings).catch(() => null);
+      if (cancelled) return;
+      setLastAuto(
+        result && { media, capabilities, key: autoKey, estimate: result }
+      );
+    }, 80);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [needsAutoEstimate, media, autoKey, ffmpegStatus?.available, capabilities]);
 
   // Reverse shuttle timer (when shuttleRate < 0)
   useEffect(() => {
@@ -1497,7 +1546,7 @@ export default function App() {
 
   const handleApplyFix = (fix: ViabilityFix) => {
     if (!media || settings !== settingsRef.current) return;
-    if (estimating || !estimate?.fixes.includes(fix)) return;
+    if (!autoEstimate?.fixes.includes(fix)) return;
     const prev = settings;
     // One update for all changes, so one Undo step takes them all back.
     const next = matchSourceFormat(
@@ -2130,6 +2179,8 @@ export default function App() {
           settings={settings}
           rateMemory={rateMemory}
           estimate={estimate}
+          autoEstimate={autoEstimate}
+          baselineMbps={baselineMbps}
           estimateError={estimateError}
           estimating={estimating}
           capabilities={capabilities}

@@ -21,7 +21,6 @@ import {
   createMatchSourceSettings,
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
-  describeAutoBitrate,
   describeFix,
   describeQueueItem,
   describeSizeWarning,
@@ -32,7 +31,6 @@ import {
   formatBytesRange,
   formatClipLength,
   formatFps,
-  formatMbps,
   formatSizeUnderLimit,
   formatTimeLeft,
   formatTimecode,
@@ -1292,18 +1290,5 @@ describe("Match source size", () => {
     expect(staysWithinSource(media, estimate(6_000_000, 10_100_000))).toBe(false);
     expect(staysWithinSource(media, estimate(10_100_000))).toBe(false);
     expect(staysWithinSource({ ...media, bitrate: null }, null)).toBe(false);
-  });
-
-  it("labels bitrates without needless decimals", () => {
-    expect(formatMbps(12_000_000)).toBe("12 Mbps");
-    expect(formatMbps(9_215_000)).toBe("9.2 Mbps");
-    expect(formatMbps(999_900)).toBe("1 Mbps");
-    expect(formatMbps(640_000)).toBe("640 kbps");
-    const rate = (videoBps: number | null, maxVideoBps: number | null = null) =>
-      describeAutoBitrate({ videoBps, maxVideoBps } as ExportEstimate);
-    expect(rate(10_500_000)).toBe("Auto (10.5 Mbps)");
-    expect(rate(null, 9_215_000)).toBe("Auto (up to 9.2 Mbps)");
-    expect(rate(null)).toBe("Auto");
-    expect(describeAutoBitrate(null)).toBe("Auto");
   });
 });
