@@ -131,6 +131,21 @@ export function formatTimeLeft(seconds: number): string {
   return `${Math.round(safe / 60)} min left`;
 }
 
+/** Round Quality estimates up, promoting rounded values at unit boundaries. */
+export function formatBytesMax(maxBytes: number): string {
+  const safe = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
+  if (safe < 1_000) return `Up to ~${Math.ceil(safe)} B`;
+
+  for (const [unit, scale] of [["KB", 1_000], ["MB", 1_000_000]] as const) {
+    const whole = Math.ceil(safe / scale);
+    if (whole >= 1_000) continue;
+    const tenths = Math.ceil(safe / (scale / 10));
+    const value = tenths < 100 ? (tenths / 10).toFixed(1) : whole;
+    return `Up to ~${value} ${unit}`;
+  }
+  return `Up to ~${(Math.ceil(safe / 10_000_000) / 100).toFixed(2)} GB`;
+}
+
 /**
  * Format an honest min–max byte range for variable Quality-mode estimates
  * (e.g. "~45–95 MB", "~1.8–3.6 MB", "~800 KB–1.6 MB").

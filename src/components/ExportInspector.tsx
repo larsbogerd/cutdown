@@ -25,6 +25,7 @@ import {
   fileNameFromPath,
   formatBitrate,
   formatBytes,
+  formatBytesMax,
   formatBytesRange,
   formatDurationCompactClock,
   formatDurationShort,
@@ -343,10 +344,13 @@ export function ExportInspector({
       ? settings.rateControl.fitToSize.targetMb
       : null;
 
-  const hasEstimateRange =
-    estimate != null &&
-    estimate.estimatedBytesMin != null &&
-    estimate.estimatedBytesMax != null;
+  const estimateTitle =
+    estimate?.estimatedBytesMin != null && estimate.estimatedBytesMax != null
+      ? `Typical ~${formatBytes(estimate.estimatedBytes)} (range ${formatBytesRange(
+          estimate.estimatedBytesMin,
+          estimate.estimatedBytesMax
+        )}), depending on the footage`
+      : undefined;
 
   const activeSourceDisplay = media
     ? cropToDisplayDimensions(settings.crop, media)
@@ -1153,7 +1157,10 @@ export function ExportInspector({
         className="shrink-0 px-4 py-3 bg-panel space-y-2.5"
       >
         <div>
-          <div className="flex items-baseline gap-2 min-h-6">
+          <div
+            className="flex items-baseline gap-2 min-h-6"
+            title={estimateTitle}
+          >
             {isRedBlocked ? (
               <Notice tone="error" className="font-medium">
                 Can&apos;t fit in {fitTargetMb} MB
@@ -1161,18 +1168,15 @@ export function ExportInspector({
             ) : estimate ? (
               <>
                 <span className="text-readout font-medium">
-                  {hasEstimateRange
-                    ? formatBytesRange(
-                        estimate.estimatedBytesMin!,
-                        estimate.estimatedBytesMax!
-                      )
+                  {estimate.estimatedBytesMax != null
+                    ? formatBytesMax(estimate.estimatedBytesMax)
                     : fitTargetMb !== null && settings.codec !== "proRes"
                       ? `~${formatSizeUnderLimit(estimate.estimatedBytes)}`
                       : `~${formatBytes(estimate.estimatedBytes)}`}
                 </span>
                 <span className="text-ink-2">
-                  {hasEstimateRange
-                    ? "depending on the footage"
+                  {estimate.estimatedBytesMax != null
+                    ? "usually smaller"
                     : fitTargetMb !== null && settings.codec !== "proRes"
                       ? `of ${fitTargetMb} MB`
                       : "estimated"}
