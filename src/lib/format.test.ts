@@ -14,6 +14,7 @@ import {
   folderFromPath,
   formatBitrate,
   formatBytes,
+  formatBytesMax,
   formatBytesRange,
   formatClipLength,
   formatFps,
@@ -512,6 +513,34 @@ describe("L5: fallback built-in presets match Rust defaults", () => {
         expect(preset.settings.audio.tracks.audioIndices).toEqual([]);
       }
     }
+  });
+});
+
+describe("formatBytesMax", () => {
+  it.each([
+    [0, "0 B"],
+    [42.1, "43 B"],
+    [999, "999 B"],
+    [1_000, "1.0 KB"],
+    [4_101, "4.2 KB"],
+    [9_999, "10 KB"],
+    [449_001, "450 KB"],
+    [999_950, "1.0 MB"],
+    [1_000_000, "1.0 MB"],
+    [7_300_001, "7.4 MB"],
+    [9_990_000, "10 MB"],
+    [10_000_000, "10 MB"],
+    [71_000_001, "72 MB"],
+    [999_900_000, "1.00 GB"],
+    [1_000_000_000, "1.00 GB"],
+    [1_070_000_000, "1.07 GB"],
+    [1_440_000_001, "1.45 GB"],
+  ])("rounds %s bytes up to %s", (bytes, expected) => {
+    expect(formatBytesMax(bytes)).toBe(`Up to ~${expected}`);
+  });
+
+  it.each([-1, NaN, Infinity, -Infinity])("treats %s as zero", (bytes) => {
+    expect(formatBytesMax(bytes)).toBe("Up to ~0 B");
   });
 });
 
