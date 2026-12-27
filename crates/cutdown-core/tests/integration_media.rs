@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 fn paths() -> &'static FfmpegPaths {
     static PATHS: OnceLock<FfmpegPaths> = OnceLock::new();
-    PATHS.get_or_init(|| FfmpegPaths::discover(None, None).unwrap())
+    PATHS.get_or_init(|| FfmpegPaths::find_on_system((6, 1)).unwrap().paths)
 }
 fn caps() -> &'static HardwareCapabilities {
     static CAPS: OnceLock<HardwareCapabilities> = OnceLock::new();

@@ -13,7 +13,7 @@ pub mod runner;
 
 pub use capabilities::{HardwareCapabilities, ToneMapStrategy, probe_capabilities};
 pub use error::{CutdownError, ErrorKind, Result};
-pub use ffmpeg::FfmpegPaths;
+pub use ffmpeg::{CheckedFfmpeg, FfmpegPaths, FfmpegVersion};
 pub use model::*;
 pub use planner::{ExportPlan, estimate_export, plan_export};
 pub use probe::{MediaInfo, probe_media};

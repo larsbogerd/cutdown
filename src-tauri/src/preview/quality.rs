@@ -156,7 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn cropped_two_pass_sample_returns_matching_dimensions_and_cleans_up() {
-        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
         let root = TempDir::new().unwrap();
         let manager = PreviewManager::new_in(root.path()).await.unwrap();
         let input = root.path().join("input.mkv");

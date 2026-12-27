@@ -7,8 +7,10 @@ const PROGRESS_CIRCUMFERENCE = 2 * Math.PI * PROGRESS_RADIUS;
 
 interface UpdateStatusButtonProps {
   updater: UpdaterState;
-  /** True while an export or batch queue is running (prevents killing an active encode). */
-  busy: boolean;
+  /** Why an update has to wait, for example to keep a running export alive. */
+  blocked: string | null;
+  /** A portable copy cannot replace itself, so its button opens the download page. */
+  isPortable: boolean;
   onInstallAndRestart: () => void;
   onRestart: () => void;
   onOpenUpdates: () => void;
@@ -59,22 +61,21 @@ function DownloadingRing({ percent }: { percent: number | null }) {
  */
 export function UpdateStatusButton({
   updater,
-  busy,
+  blocked,
+  isPortable,
   onInstallAndRestart,
   onRestart,
   onOpenUpdates,
 }: UpdateStatusButtonProps) {
-  const waitForExport = "Finish or cancel the running export first";
-
   if (updater.status === "available") {
     return (
       <Button
-        disabled={busy}
+        disabled={!isPortable && blocked !== null}
         onClick={onInstallAndRestart}
         title={
-          busy
-            ? waitForExport
-            : `Download Cutdown ${updater.version} and restart`
+          isPortable
+            ? `Open the download page for Cutdown ${updater.version}`
+            : (blocked ?? `Download Cutdown ${updater.version} and restart`)
         }
       >
         <Download className="w-4 h-4" />
@@ -111,11 +112,9 @@ export function UpdateStatusButton({
   if (updater.status === "ready") {
     return (
       <Button
-        disabled={busy}
+        disabled={blocked !== null}
         onClick={onRestart}
-        title={
-          busy ? waitForExport : `Cutdown ${updater.version} is ready to use`
-        }
+        title={blocked ?? `Cutdown ${updater.version} is ready to use`}
       >
         <RotateCw className="w-4 h-4" />
         Restart to update

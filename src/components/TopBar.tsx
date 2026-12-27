@@ -1,6 +1,7 @@
 import { CircleAlert, Keyboard, Layers, Loader2, Settings, X } from "lucide-react";
 import type { FfmpegStatus, MediaInfo } from "../types/ipc";
 import type { UpdaterState } from "../lib/updater";
+import { describeInstall, type FfmpegInstallState } from "../lib/ffmpeg";
 import {
   fileNameFromPath,
   formatBytes,
@@ -15,18 +16,27 @@ import { UpdateStatusButton } from "./UpdateStatusButton";
 interface TopBarProps {
   media: MediaInfo | null;
   ffmpegStatus: FfmpegStatus | null;
+  ffmpegInstall: FfmpegInstallState;
+  /** Why FFmpeg cannot be installed right now. */
+  ffmpegBlocked: string | null;
   hasLogError: boolean;
   exporting: boolean;
   queueExpanded: boolean;
   queueCount: number;
   queueRunning: boolean;
   updater: UpdaterState;
+  /** Why an update cannot be installed right now. */
+  updateBlocked: string | null;
   onToggleQueue: () => void;
   onCloseClip: () => void;
   onOpenShortcuts: () => void;
   onOpenLog: () => void;
   onOpenSettings: () => void;
   onOpenUpdates: () => void;
+  onOpenFfmpegSettings: () => void;
+  onInstallFfmpeg: () => void;
+  onCancelFfmpegInstall: () => void;
+  onUseAutomaticFfmpeg: () => void;
   onInstallUpdate: () => void;
   onRestartToUpdate: () => void;
 }
@@ -34,18 +44,25 @@ interface TopBarProps {
 export function TopBar({
   media,
   ffmpegStatus,
+  ffmpegInstall,
+  ffmpegBlocked,
   hasLogError,
   exporting,
   queueExpanded,
   queueCount,
   queueRunning,
   updater,
+  updateBlocked,
   onToggleQueue,
   onCloseClip,
   onOpenShortcuts,
   onOpenLog,
   onOpenSettings,
   onOpenUpdates,
+  onOpenFfmpegSettings,
+  onInstallFfmpeg,
+  onCancelFfmpegInstall,
+  onUseAutomaticFfmpeg,
   onInstallUpdate,
   onRestartToUpdate,
 }: TopBarProps) {
@@ -88,7 +105,8 @@ export function TopBar({
 
           <UpdateStatusButton
             updater={updater}
-            busy={exporting || queueRunning}
+            blocked={updateBlocked}
+            isPortable={ffmpegStatus?.isPortable ?? false}
             onInstallAndRestart={onInstallUpdate}
             onRestart={onRestartToUpdate}
             onOpenUpdates={onOpenUpdates}
@@ -122,15 +140,55 @@ export function TopBar({
         </div>
       </header>
 
-      {ffmpegStatus && !ffmpegStatus.available && (
-        <Banner
-          tone="warn"
-          action={<Button onClick={onOpenSettings}>Open settings</Button>}
-        >
-          {ffmpegStatus.error ??
-            "FFmpeg was not found. Choose where it is in Settings."}
-        </Banner>
-      )}
+      {/* Without a clip, the monitor shows the setup card for a missing FFmpeg. */}
+      {ffmpegStatus &&
+        (media || ffmpegStatus.available) &&
+        (ffmpegInstall.status === "installing" ? (
+          <Banner
+            tone={null}
+            action={
+              <Button
+                disabled={ffmpegInstall.cancelling}
+                onClick={onCancelFfmpegInstall}
+              >
+                Cancel
+              </Button>
+            }
+          >
+            {describeInstall(ffmpegInstall).text}
+          </Banner>
+        ) : (
+          !ffmpegStatus.available && (
+            <Banner
+              tone={ffmpegInstall.status === "error" ? "error" : "warn"}
+              action={
+                <>
+                  {ffmpegStatus.status === "custom_invalid" ? (
+                    <Button onClick={onUseAutomaticFfmpeg}>
+                      Use Cutdown's FFmpeg
+                    </Button>
+                  ) : (
+                    ffmpegStatus.downloadSizeBytes !== null && (
+                      <Button
+                        disabled={ffmpegBlocked !== null}
+                        title={ffmpegBlocked ?? undefined}
+                        onClick={onInstallFfmpeg}
+                      >
+                        Download FFmpeg
+                      </Button>
+                    )
+                  )}
+                  <Button onClick={onOpenFfmpegSettings}>Open settings</Button>
+                </>
+              }
+            >
+              {ffmpegInstall.status === "error"
+                ? ffmpegInstall.message
+                : (ffmpegStatus.error ??
+                  "FFmpeg was not found. Choose where it is in Settings.")}
+            </Banner>
+          )
+        ))}
     </>
   );
 }

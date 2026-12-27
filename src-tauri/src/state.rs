@@ -1,6 +1,7 @@
 use crate::{
+    managed::Manifest,
     preview::PreviewManager,
-    settings::{AppSettings, FfmpegStatus, Store},
+    settings::{AppSettings, Discovery, FfmpegStatus, Store},
 };
 use cutdown_core::{
     CancellationToken, CutdownError, ExportEstimate, ExportProgress, FfmpegPaths,
@@ -47,24 +48,32 @@ impl Installation {
 
 struct Configuration {
     settings: AppSettings,
-    paths: Result<FfmpegPaths>,
+    ffmpeg: Discovery,
+    /// The folder of a managed install that failed the last check.
+    damaged: Option<String>,
     caps: watch::Sender<Option<HardwareCapabilities>>,
 }
 
 impl Configuration {
-    fn new(store: &Store, settings: AppSettings) -> Self {
+    fn new(settings: AppSettings, ffmpeg: Discovery) -> Self {
         Self {
-            paths: store.discover(&settings),
             settings,
+            ffmpeg,
+            damaged: None,
             caps: watch::Sender::new(None),
         }
+    }
+
+    fn use_ffmpeg(&mut self, ffmpeg: Discovery) {
+        self.ffmpeg = ffmpeg;
+        self.caps = watch::Sender::new(None);
     }
 
     fn bootstrap(&self, store: &Store) -> Result<AppBootstrap> {
         let capabilities = self.caps.borrow().clone();
         Ok(AppBootstrap {
-            ffmpeg_status: (&self.paths).into(),
-            capabilities_probing: self.paths.is_ok() && capabilities.is_none(),
+            ffmpeg_status: store.ffmpeg_status(&self.ffmpeg, self.damaged.as_deref()),
+            capabilities_probing: self.ffmpeg.paths.is_ok() && capabilities.is_none(),
             capabilities,
             settings: self.settings.clone(),
             built_in_presets: presets::built_in_presets(),
@@ -74,7 +83,7 @@ impl Configuration {
     }
 
     fn probe(&self, app: &AppHandle, store: &Store, force: bool) {
-        let Ok(paths) = self.paths.clone() else {
+        let Ok(paths) = self.ffmpeg.paths.clone() else {
             return;
         };
         let tx = self.caps.clone();
@@ -124,6 +133,8 @@ struct QueueItemView {
 pub struct Jobs {
     pub single: Option<(String, CancellationToken)>,
     pub runner: Option<CancellationToken>,
+    /// An FFmpeg download or install.
+    pub installing: Option<CancellationToken>,
     pub queue: BatchQueue,
     pub estimates: HashMap<u64, ExportEstimate>,
     pub progress: Option<(u64, ExportProgress)>,
@@ -134,6 +145,11 @@ impl Jobs {
         if self.single.is_some() || self.runner.is_some() {
             return Err(CutdownError::new(
                 "An export is already running. Wait for it to finish or cancel it first.",
+            ));
+        }
+        if self.installing.is_some() {
+            return Err(CutdownError::new(
+                "FFmpeg is being installed. Wait for it to finish or cancel it first.",
             ));
         }
         Ok(())
@@ -191,8 +207,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(app: &AppHandle) -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        let store = Store::new(app)?;
-        let config = Configuration::new(&store, store.load()?);
+        let mut store = Store::new(app)?;
+        let settings = store.load()?;
+        let ffmpeg = store.start(&settings);
+        let config = Configuration::new(settings, ffmpeg);
         Ok(Self {
             store,
             config: Mutex::new(config),
@@ -212,9 +230,33 @@ impl AppState {
 
     pub fn reprobe(&self, app: &AppHandle) -> Result<AppBootstrap> {
         let mut config = self.config.lock().unwrap();
-        config.paths = self.store.discover(&config.settings);
-        config.caps = watch::Sender::new(None);
+        let ffmpeg = self.store.discover(&config.settings);
+        config.use_ffmpeg(ffmpeg);
         config.probe(app, &self.store, true);
+        config.bootstrap(&self.store)
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.store.manifest
+    }
+
+    pub fn managed_root(&self) -> &Path {
+        self.store.managed.root()
+    }
+
+    /// Compares the managed files with their hashes and looks for FFmpeg again.
+    pub fn check_ffmpeg(&self, app: &AppHandle) -> Result<AppBootstrap> {
+        // This reads hundreds of megabytes, so do it before locking the configuration.
+        let damaged = self.store.find_damage();
+        let mut config = self.config.lock().unwrap();
+        config.damaged = damaged;
+        let ffmpeg = self.store.discover(&config.settings);
+        if ffmpeg.paths.as_ref().ok() == config.ffmpeg.paths.as_ref().ok() {
+            config.ffmpeg = ffmpeg;
+        } else {
+            config.use_ffmpeg(ffmpeg);
+            config.probe(app, &self.store, false);
+        }
         config.bootstrap(&self.store)
     }
 
@@ -235,7 +277,7 @@ impl AppState {
     pub fn installation(&self) -> Result<Installation> {
         let config = self.config.lock().unwrap();
         Ok(Installation {
-            paths: config.paths.clone()?,
+            paths: config.ffmpeg.paths.clone()?,
             caps: config.caps.subscribe(),
         })
     }
@@ -249,13 +291,13 @@ impl AppState {
         self.store.save(&settings)?;
         if config.settings.custom_ffmpeg_path != settings.custom_ffmpeg_path
             || config.settings.custom_ffprobe_path != settings.custom_ffprobe_path
-            || config.paths.is_err()
+            || config.ffmpeg.paths.is_err()
         {
-            *config = Configuration::new(&self.store, settings);
+            let ffmpeg = self.store.discover(&settings);
+            config.use_ffmpeg(ffmpeg);
             config.probe(app, &self.store, false);
-        } else {
-            config.settings = settings;
         }
+        config.settings = settings;
         config.bootstrap(&self.store)
     }
 
@@ -290,13 +332,16 @@ impl AppState {
         self.preview.shutdown();
         {
             let jobs = self.jobs.lock().unwrap();
-            if let Some((_, token)) = &jobs.single {
-                token.cancel();
-            } else if let Some(token) = &jobs.runner {
+            let export = jobs.single.as_ref().map(|(_, token)| token);
+            for token in [export, jobs.runner.as_ref(), jobs.installing.as_ref()]
+                .into_iter()
+                .flatten()
+            {
                 token.cancel();
             }
         }
-        // Give the core runner time to reap FFmpeg and drop its private part directory.
+        // Give the core runner time to reap FFmpeg and drop its private part directory, and an
+        // FFmpeg install time to remove its unfinished files.
         tauri::async_runtime::block_on(async {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 self.preview.wait_for_cleanup().await;
@@ -353,5 +398,17 @@ mod tests {
         jobs.runner.as_ref().unwrap().cancel();
         assert!(!jobs.snapshot().running);
         assert!(jobs.ensure_idle().is_err());
+    }
+
+    #[test]
+    fn an_ffmpeg_install_blocks_exports_with_its_own_message() {
+        let mut jobs = Jobs {
+            installing: Some(CancellationToken::new()),
+            ..Default::default()
+        };
+        let error = jobs.ensure_idle().unwrap_err();
+        assert!(error.summary.starts_with("FFmpeg is being installed."));
+        jobs.installing = None;
+        assert!(jobs.ensure_idle().is_ok());
     }
 }

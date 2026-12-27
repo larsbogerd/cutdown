@@ -1,4 +1,4 @@
-use crate::ffmpeg::{new_std_command, succeeds};
+use crate::ffmpeg::{new_std_command, succeeds, version_output};
 use crate::{FfmpegPaths, QualityStop, Result, planner::quality_args};
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -8,7 +8,6 @@ use std::sync::{
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Seek},
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -104,20 +103,7 @@ fn save(path: &Path, cache: &Cache) -> Result<()> {
 }
 
 fn version(binary: &Path) -> Option<String> {
-    let mut file = tempfile::tempfile().ok()?;
-    if !succeeds(
-        new_std_command(binary)
-            .arg("-version")
-            .stdout(file.try_clone().ok()?),
-        SOFTWARE_TIMEOUT,
-    )
-    .ok()?
-    {
-        return None;
-    }
-    file.rewind().ok()?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
+    let text = version_output(binary, SOFTWARE_TIMEOUT).ok()??;
     text.lines().next().map(str::to_owned)
 }
 

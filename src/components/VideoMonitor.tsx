@@ -1,5 +1,5 @@
 import type { PreviewAudio } from "../lib/previewAudio";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Crop, Headphones, Loader2, X } from "lucide-react";
 import type {
   CropAspectPreset,
@@ -45,6 +45,8 @@ interface VideoMonitorProps {
   matchedOutputLabel?: string | null;
   soloAudioTrackIndex: number | null;
   isDragOver: boolean;
+  /** Shown instead of the drop area while FFmpeg is missing. */
+  setup: ReactNode;
   onOpenClip: () => void;
   onTimeUpdate: (t: number) => void;
   onPlayingChange: (playing: boolean) => void;
@@ -97,6 +99,7 @@ export function VideoMonitor({
   matchedOutputLabel = null,
   soloAudioTrackIndex,
   isDragOver,
+  setup,
   onOpenClip,
   onTimeUpdate,
   onPlayingChange,
@@ -625,7 +628,9 @@ export function VideoMonitor({
         ref={wellRef}
         className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden bg-stage"
       >
-        {!media ? (
+        {!media && setup ? (
+          setup
+        ) : !media ? (
           <div className="flex flex-col items-center gap-4 px-6 text-center">
             <div>
               <p className="text-readout font-medium text-ink">

@@ -12,8 +12,10 @@ import { Button, CheckField, Notice, ProgressBar } from "./controls";
 interface UpdatesSectionProps {
   checkOnLaunch: boolean;
   onCheckOnLaunchChange: (next: boolean) => void;
-  /** An export is running. Installing or restarting now would interrupt it. */
-  busy: boolean;
+  /** Why installing or restarting has to wait, for example for a running export. */
+  blocked: string | null;
+  /** A portable copy cannot replace itself, so it links to the download page. */
+  isPortable: boolean;
   /** Changes each time the user asks to see this section. 0 means no request. */
   focusRequest: number;
   onInstallAndRestart: () => void;
@@ -77,7 +79,8 @@ function ReleaseNotes({ notes, version }: { notes: string; version: string }) {
 export function UpdatesSection({
   checkOnLaunch,
   onCheckOnLaunchChange,
-  busy,
+  blocked,
+  isPortable,
   focusRequest,
   onInstallAndRestart,
   onRestart,
@@ -137,7 +140,7 @@ export function UpdatesSection({
 
       <CheckField
         label="Check for updates when Cutdown starts"
-        hint="Asks GitHub for the latest version. When this is off, Cutdown only goes online if you check yourself."
+        hint="Asks GitHub for the latest version. When this is off, Cutdown only goes online if you check yourself. FFmpeg is only downloaded when you click Download or Update."
         checked={checkOnLaunch}
         onChange={onCheckOnLaunchChange}
       />
@@ -167,10 +170,19 @@ export function UpdatesSection({
                   </span>
                 )}
               </span>
-              <Button disabled={busy} onClick={onInstallAndRestart}>
-                Update and restart
-              </Button>
+              {isPortable ? (
+                <Button onClick={onInstallAndRestart}>Open download page</Button>
+              ) : (
+                <Button disabled={blocked !== null} onClick={onInstallAndRestart}>
+                  Update and restart
+                </Button>
+              )}
             </div>
+            {isPortable && (
+              <p className="text-note text-ink-2">
+                Download the new portable .zip and use it instead of this folder.
+              </p>
+            )}
             {updater.notes && (
               <ReleaseNotes notes={updater.notes} version={updater.version} />
             )}
@@ -180,7 +192,7 @@ export function UpdatesSection({
         {updater.status === "ready" && (
           <div className="flex items-center justify-between gap-2">
             <span>Cutdown {updater.version} is installed.</span>
-            <Button disabled={busy} onClick={onRestart}>
+            <Button disabled={blocked !== null} onClick={onRestart}>
               Restart to update
             </Button>
           </div>
@@ -193,11 +205,10 @@ export function UpdatesSection({
           </p>
         )}
 
-        {busy &&
-          (updater.status === "available" || updater.status === "ready") && (
-            <p className="text-note text-ink-2">
-              Finish or cancel the running export first.
-            </p>
+        {blocked &&
+          ((updater.status === "available" && !isPortable) ||
+            updater.status === "ready") && (
+            <p className="text-note text-ink-2">{blocked}</p>
           )}
       </div>
 
