@@ -81,7 +81,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run full Rust & real FFmpeg/ffprobe tests
-        run: cargo test --workspace -- --nocapture
+        run: cargo test --workspace -- --nocapture --test-threads=4
 
   package:
     name: Desktop Bundle (${{ matrix.os }})
