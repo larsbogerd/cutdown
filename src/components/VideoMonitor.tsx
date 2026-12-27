@@ -5,6 +5,7 @@ import type {
   CropAspectPreset,
   CropRect,
   MediaInfo,
+  ExportSettings,
   PreviewSession,
 } from "../types/ipc";
 import {
@@ -15,11 +16,15 @@ import {
   snapEvenFloor,
   snapToFrameStart,
 } from "../lib/format";
+import { QualityPreview } from "./QualityPreview";
 import { CropOverlay } from "./CropOverlay";
 import { NumberField } from "./NumberField";
 import { Button, IconButton, Notice, Select } from "./controls";
 
 interface VideoMonitorProps {
+  previewCacheVersion: number;
+  settings: ExportSettings;
+  exportRunning: boolean;
   previewAudio: PreviewAudio;
   media: MediaInfo | null;
   preview: PreviewSession | null;
@@ -69,6 +74,9 @@ const ASPECT_OPTIONS: Array<{ id: CropAspectPreset; label: string }> = [
 ];
 
 export function VideoMonitor({
+  previewCacheVersion,
+  settings,
+  exportRunning,
   previewAudio,
   media,
   preview,
@@ -570,6 +578,17 @@ export function VideoMonitor({
           </>
         )}
 
+        {media && (
+          <QualityPreview
+            key={JSON.stringify([media.path, previewCacheVersion])}
+            media={media}
+            settings={settings}
+            time={currentTime}
+            stage={wellRef}
+            cropping={cropMode}
+            busy={playing || exportRunning}
+          />
+        )}
         <div className="flex-1" />
 
         {media && soloTrackLabel && !cropMode && (

@@ -16,6 +16,7 @@ import type {
   MediaInfo,
   MenuAction,
   Preset,
+  QualitySample,
   PreviewReadyEvent,
   PreviewSession,
   QueueDuplicateResult,
@@ -507,4 +508,19 @@ export async function onNativeFileDrop(
   } catch {
     return () => {};
   }
+}
+
+export function previewQualitySample(
+  requestId: string,
+  media: MediaInfo,
+  settings: ExportSettings,
+  currentTime: number
+) {
+  return invoke<QualitySample>("preview_quality_sample", {
+    requestId, media, settings, currentTime,
+  });
+}
+
+export function cancelQualitySample(requestId: string) {
+  return invoke<void>("cancel_quality_sample", { requestId });
 }

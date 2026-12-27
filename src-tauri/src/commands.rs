@@ -301,6 +301,7 @@ pub async fn start_export(
     {
         let mut jobs = state.jobs.lock().unwrap();
         jobs.ensure_idle()?;
+        state.preview.cancel_sample(None);
         jobs.single = Some((job.id.clone(), job.token.clone()));
     }
     let outcome = job.run(&app, installation, media, settings).await;
@@ -635,6 +636,7 @@ pub fn queue_start(app: AppHandle) -> Result<QueueStateEvent> {
     let token = CancellationToken::new();
     let event = modify(&app, |jobs| {
         jobs.ensure_idle()?;
+        app.state::<AppState>().preview.cancel_sample(None);
         jobs.runner = Some(token.clone());
         Ok(())
     })?;
@@ -650,6 +652,36 @@ pub fn queue_stop(app: AppHandle) -> Result<QueueStateEvent> {
         }
         Ok(())
     })
+}
+
+#[tauri::command]
+pub fn cancel_quality_sample(state: State<'_, AppState>, request_id: String) {
+    state.preview.cancel_sample(Some(&request_id));
+}
+
+#[tauri::command]
+pub async fn preview_quality_sample(
+    state: State<'_, AppState>,
+    request_id: String,
+    media: MediaInfo,
+    settings: ExportSettings,
+    current_time: f64,
+) -> Result<crate::preview::QualitySample> {
+    let installation = state.installation()?;
+    let token = {
+        let jobs = state.jobs.lock().unwrap();
+        jobs.ensure_idle()?;
+        state.preview.begin_sample(request_id)
+    };
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(CutdownError::cancelled()),
+        result = async {
+            let caps = installation.capabilities().await?;
+            let plan = plan_export(&media,&settings,&caps)?;
+            state.preview.quality_sample(&installation.paths.ffmpeg,plan,current_time,caps.tone_map).await
+        } => result,
+    }
 }
 
 #[cfg(test)]

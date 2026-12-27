@@ -230,6 +230,7 @@ export default function App() {
   const [outputFileStem, setOutputFileStem] = useState("");
 
   // Active single-clip export state
+  const [previewCacheVersion, setPreviewCacheVersion] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(
     null
@@ -1492,6 +1493,7 @@ export default function App() {
   };
 
   const handleClearPreviewCache = async () => {
+    setPreviewCacheVersion(version => version + 1);
     return clearPreviewCache();
   };
 
@@ -1954,6 +1956,9 @@ export default function App() {
             )}
 
             <VideoMonitor
+              previewCacheVersion={previewCacheVersion}
+              settings={settings}
+              exportRunning={exporting || queueRunning}
               previewAudio={previewAudio}
               media={media}
               preview={preview}
