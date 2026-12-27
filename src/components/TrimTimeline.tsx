@@ -42,6 +42,7 @@ interface TrimTimelineProps {
   onSplitAtPlayhead: () => void;
   onZoomChange: (nextZoom: number) => void;
   onSeek: (time: number) => void;
+  onEditDrag: (active: boolean) => void;
   onTrimChange: (nextIn: number, nextOut: number | null) => void;
   onResetTrim: () => void;
 }
@@ -82,6 +83,7 @@ export function TrimTimeline({
   onSplitAtPlayhead,
   onZoomChange,
   onSeek,
+  onEditDrag,
   onTrimChange,
   onResetTrim,
 }: TrimTimelineProps) {
@@ -94,6 +96,9 @@ export function TrimTimeline({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragTarget | null>(null);
+  useEffect(() => () => {
+    if (dragRef.current) onEditDrag(false);
+  }, [onEditDrag]);
   const stripTimerRef = useRef<number | null>(null);
   const pendingAnchorRef = useRef<{
     anchorTime: number;
@@ -320,6 +325,7 @@ export function TrimTimeline({
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (target !== "playhead") onEditDrag(true);
     dragRef.current = target;
     applyDragAt(e.clientX);
   };
@@ -336,6 +342,7 @@ export function TrimTimeline({
     } catch {
       // ignore
     }
+    if (dragRef.current !== "playhead") onEditDrag(false);
     dragRef.current = null;
   };
 
@@ -466,6 +473,7 @@ export function TrimTimeline({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={handlePointerUp}
         style={{ left: `${pct(time)}%` }}
         className={`absolute inset-y-0 w-3 bg-marker hover:bg-marker-hover flex items-center justify-center cursor-ew-resize z-10 ${
           which === "in" ? "-translate-x-full rounded-l" : "rounded-r"
@@ -627,6 +635,7 @@ export function TrimTimeline({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
         >
           {/* Ruler */}
           <div className="relative h-6">
