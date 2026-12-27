@@ -6,6 +6,7 @@ import type {
   Dimensions,
   ExportEstimate,
   ExportSettings,
+  HardwareCapabilities,
   MediaInfo,
   PreviewSession,
   QueueItemView,
@@ -711,43 +712,147 @@ export function computeSplitPoint(
   };
 }
 
-/** File types offered for each codec. The first one is the default. */
-const CODEC_CONTAINERS: Record<VideoCodec, readonly ContainerFormat[]> = {
-  h264: ["mp4", "mkv"],
-  hevc: ["mp4", "mkv"],
-  av1: ["mp4", "mkv", "webm"],
-  vp9: ["webm", "mkv"],
-  proRes: ["mov"],
-};
+export const FILE_TYPES: readonly ContainerFormat[] = ["mp4", "webm", "mov", "mkv"];
 
-const CONTAINER_DEFAULT_CODEC: Record<ContainerFormat, VideoCodec> = {
-  mp4: "h264",
-  mkv: "h264",
-  mov: "proRes",
-  webm: "vp9",
-};
-
-/** Keeps the file type when the new codec allows it. */
-export function applyCodecChange(
-  settings: ExportSettings,
-  codec: VideoCodec
-): ExportSettings {
-  const allowed = CODEC_CONTAINERS[codec];
-  const container = allowed.includes(settings.container)
-    ? settings.container
-    : allowed[0];
-  return { ...settings, codec, container };
+export function fileTypeLabel(container: ContainerFormat): string {
+  return container === "webm" ? "WebM" : container.toUpperCase();
 }
 
-/** Keeps the codec when the new file type allows it. */
+/** Same order as ContainerFormat::codecs. The first available codec is the fallback. */
+export const CONTAINER_CODECS: Record<ContainerFormat, readonly VideoCodec[]> = {
+  mp4: ["h264", "hevc", "av1"],
+  webm: ["vp9", "av1"],
+  mov: ["h264", "hevc", "proRes"],
+  mkv: ["h264", "hevc", "vp9", "av1"],
+};
+
+const SOFTWARE_ENCODERS: Record<VideoCodec, string> = {
+  h264: "libx264",
+  hevc: "libx265",
+  av1: "libsvtav1",
+  vp9: "libvpx-vp9",
+  proRes: "prores_ks",
+};
+
+/** Mirror the planner's encoder checks. While probing, allow all valid pairs. */
+export function codecUnavailableReason(
+  settings: ExportSettings,
+  capabilities: HardwareCapabilities | null,
+  media: MediaInfo | null
+): string | null {
+  const { container, codec, audio, rateControl, hardwareAcceleration } = settings;
+  if (!CONTAINER_CODECS[container].includes(codec)) return "unsupported";
+  if (!capabilities) return null;
+  const { encoders, toneMap } = capabilities;
+  if (
+    container === "webm" &&
+    !encoders.libopus &&
+    resolveSelectedAudioIndices(audio, media).length
+  ) {
+    return "Opus audio unavailable";
+  }
+  const hdr =
+    media?.video.isHdr && codec !== "h264" && settings.hdrHandling !== "toneMapSdr";
+  if (media?.video.isHdr && !hdr && toneMap === "unavailable") {
+    return "SDR conversion unavailable";
+  }
+  if (encoders[SOFTWARE_ENCODERS[codec]]) return null;
+
+  const proRes = codec === "proRes";
+  const cpuOnly =
+    !hardwareAcceleration ||
+    (!proRes && "fitToSize" in rateControl && rateControl.fitToSize.maxQuality);
+  const hardware = ["videotoolbox", "nvenc", "amf", "qsv", "vaapi"].some((family) => {
+    const support = encoders[`${codec.toLowerCase()}_${family}`];
+    if (!support) return false;
+    if (proRes) return true;
+    if (hdr && !support.main10) return false;
+    return !("quality" in rateControl) || support.quality;
+  });
+  if (!hardware) return "unavailable";
+  return cpuOnly ? "CPU encoder unavailable" : null;
+}
+
+export function containerUnavailableReason(
+  settings: ExportSettings,
+  container: ContainerFormat,
+  capabilities: HardwareCapabilities | null,
+  media: MediaInfo | null
+): string | null {
+  const reasons = CONTAINER_CODECS[container].map((codec) =>
+    codecUnavailableReason({ ...settings, container, codec }, capabilities, media)
+  );
+  if (reasons.includes(null)) return null;
+  return reasons.every((reason) => reason === reasons[0]) ? reasons[0] : "unavailable";
+}
+
+/** A codec edit can never change the file type. */
+export function applyCodecChange(
+  settings: ExportSettings,
+  codec: VideoCodec,
+  capabilities: HardwareCapabilities | null = null,
+  media: MediaInfo | null = null
+): ExportSettings {
+  const next = { ...settings, codec };
+  return codecUnavailableReason(next, capabilities, media) ? settings : next;
+}
+
+/** Keep rate control intact while ProRes temporarily ignores it. */
 export function applyContainerChange(
   settings: ExportSettings,
-  container: ContainerFormat
+  container: ContainerFormat,
+  capabilities: HardwareCapabilities | null = null,
+  media: MediaInfo | null = null
 ): ExportSettings {
-  const codec = CODEC_CONTAINERS[settings.codec].includes(container)
+  const available = (codec: VideoCodec) =>
+    !codecUnavailableReason({ ...settings, container, codec }, capabilities, media);
+  const codec = available(settings.codec)
     ? settings.codec
-    : CONTAINER_DEFAULT_CODEC[container];
-  return { ...settings, codec, container };
+    : CONTAINER_CODECS[container].find(available);
+  return codec ? { ...settings, container, codec } : settings;
+}
+
+export function codecSwitchNote(
+  previous: ExportSettings,
+  next: ExportSettings
+): string | null {
+  if (previous.codec === next.codec || previous.container === next.container) return null;
+  const old = codecDisplayName(previous.codec);
+  const reason = CONTAINER_CODECS[next.container].includes(previous.codec)
+    ? `${old} is unavailable`
+    : `${fileTypeLabel(next.container)} doesn't support ${old}`;
+  return `Switched to ${codecDisplayName(next.codec)} — ${reason}.`;
+}
+
+/** Match VideoCodec::container for legacy presets and queue entries (e.g. MOV + AV1). */
+export function normalizeSavedFormat(settings: ExportSettings): ExportSettings {
+  const { codec, container } = settings;
+  if (CONTAINER_CODECS[container].includes(codec)) return settings;
+  const fallback = FILE_TYPES.find((type) => CONTAINER_CODECS[type].includes(codec))!;
+  return { ...settings, container: fallback };
+}
+
+export function applyPreset(
+  current: ExportSettings,
+  preset: ExportSettings,
+  builtIn: boolean,
+  media: MediaInfo | null,
+  preview?: PreviewSession | null
+): ExportSettings {
+  return {
+    ...normalizeSavedFormat(preset),
+    trimIn: current.trimIn,
+    trimOut: current.trimOut,
+    crop: current.crop,
+    resolution: current.crop
+      ? computeCroppedOutputResolution(current.crop, preset.resolution, media, preview)
+      : preset.resolution,
+    audio: builtIn ? current.audio : preset.audio,
+    rateControl:
+      builtIn && preset.codec === "proRes" && "fitToSize" in current.rateControl
+        ? current.rateControl
+        : preset.rateControl,
+  };
 }
 
 /**

@@ -1,12 +1,17 @@
 import type { CropAspectPreset, ExportSettings, Resolution } from "../types/ipc";
 
+export interface PresetSelection {
+  name: string;
+  builtIn: boolean;
+}
+
 export interface EditSnapshot {
   settings: ExportSettings;
   cropAspect: CropAspectPreset;
   customCropAspectRatio: number | null;
   aspectRatioLocked: boolean;
   baseResolution: Resolution;
-  activePresetName: string | null;
+  activePreset: PresetSelection | null;
 }
 
 export interface EditHistory {

@@ -1028,7 +1028,7 @@ async fn webm_quality_preset_and_av1() {
     obs(&path, false);
     let preset = presets::built_in_presets()
         .into_iter()
-        .find(|p| p.name == "Web — Compact WebM")
+        .find(|p| p.name == "Web playback")
         .unwrap();
     for (codec, encoder) in [
         (VideoCodec::Vp9, "libvpx-vp9"),

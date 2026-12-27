@@ -5,6 +5,7 @@ import {
   redo,
   undo,
   type ClipHistory,
+  type PresetSelection,
 } from "./lib/history";
 import type {
   AppSettings,
@@ -26,8 +27,11 @@ import type {
   ViabilityFix,
 } from "./types/ipc";
 import {
+  applyPreset,
   applyViabilityFix,
   buildOutputFileName,
+  codecSwitchNote,
+  codecUnavailableReason,
   computeAspectMatchedCrop,
   computeCroppedOutputResolution,
   computeSplitPoint,
@@ -43,6 +47,7 @@ import {
   isAspectRatioMismatch,
   isOverSizeLimit,
   joinPath,
+  normalizeSavedFormat,
   rationalToNumber,
   snapEvenFloor,
   snapToFrameStart,
@@ -125,6 +130,11 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
+// Only text fields own an undo stack. A focused picker still edits the clip.
+function hasTextUndo(target: EventTarget | null): boolean {
+  return isEditableElement(target) && !(target instanceof HTMLSelectElement);
+}
+
 // Installing replaces the bundled FFmpeg, and on Windows it also closes the app.
 const UPDATE_BLOCKS_EXPORT =
   "An update is being installed. Start the export when it has finished.";
@@ -147,7 +157,8 @@ export default function App() {
   });
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
   const [customPresets, setCustomPresets] = useState<Preset[]>([]);
-  const [activePresetName, setActivePresetName] = useState<string | null>(null);
+  const [activePreset, setActivePreset] = useState<PresetSelection | null>(null);
+  const [formatNote, setFormatNote] = useState<string | null>(null);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
 
   // Active clip & preview state
@@ -195,7 +206,7 @@ export default function App() {
       customCropAspectRatio,
       aspectRatioLocked,
       baseResolution: baseResolutionRef.current,
-      activePresetName,
+      activePreset,
     };
     historyRef.current = syncClipHistory(
       historyRef.current, media, snapshot, editDragging
@@ -206,7 +217,7 @@ export default function App() {
     cropAspect,
     customCropAspectRatio,
     aspectRatioLocked,
-    activePresetName,
+    activePreset,
     editDragging,
   ]);
 
@@ -222,7 +233,8 @@ export default function App() {
     setCropAspect(snapshot.cropAspect);
     setCustomCropAspectRatio(snapshot.customCropAspectRatio);
     setAspectRatioLocked(snapshot.aspectRatioLocked);
-    setActivePresetName(snapshot.activePresetName);
+    setActivePreset(snapshot.activePreset);
+    setFormatNote(null);
   }, []);
 
   const splitInFlightRef = useRef(false);
@@ -280,7 +292,6 @@ export default function App() {
 
   const queuePanelRef = useRef<HTMLElement | null>(null);
   const previewSessionRef = useRef<string | null>(null);
-  const estimateSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const proxyFallbackAttemptedRef = useRef(false);
   const capsUpdatedByEventRef = useRef(false);
@@ -413,7 +424,7 @@ export default function App() {
         setCustomPresets(boot.customPresets);
         setConfigWarning(boot.configWarning ?? null);
         if (boot.builtInPresets.length > 0) {
-          setActivePresetName(boot.builtInPresets[0].name);
+          setActivePreset({ name: boot.builtInPresets[0].name, builtIn: true });
           setSettings(boot.builtInPresets[0].settings);
           baseResolutionRef.current = boot.builtInPresets[0].settings.resolution;
         }
@@ -468,7 +479,9 @@ export default function App() {
   const hasClip = !!media && !exporting;
   const idle = !exporting && !queueRunning && updater.status !== "downloading" &&
     updater.status !== "restarting" && !!ffmpegStatus?.available;
-  const canExport = hasClip && idle && !!buildOutputFileName(outputFileStem, settings.container) &&
+  const formatError = codecUnavailableReason(settings, capabilities, media);
+  const canExport = hasClip && idle && !formatError &&
+    !!buildOutputFileName(outputFileStem, settings.container) &&
     !isOverSizeLimit(settings, estimate);
   const canStartQueue = idle && queueItems.some(({ item }) => item.status === "pending");
 
@@ -522,9 +535,11 @@ export default function App() {
         setCropAspect("free");
         setCustomCropAspectRatio(null);
         setMedia(probed);
+        setFormatNote(null);
         setEditingQueueItemId(queueItemId);
 
         if (overrideSettings) {
+          setActivePreset(null);
           baseResolutionRef.current = deriveBaseResolutionFromCropped(
             overrideSettings.resolution,
             overrideSettings.crop,
@@ -533,9 +548,7 @@ export default function App() {
         }
 
         const nextSettings: ExportSettings = overrideSettings
-          ? {
-              ...overrideSettings,
-            }
+          ? normalizeSavedFormat(overrideSettings)
           : {
               ...settings,
               trimIn: 0,
@@ -655,6 +668,7 @@ export default function App() {
 
     setEditDragging(false);
     setMedia(null);
+    setFormatNote(null);
     setPreview(null);
     setPreviewError(null);
     setClipLoadError(null);
@@ -699,36 +713,32 @@ export default function App() {
     if (hasClip) requestChange(closeClip);
   }, [hasClip, requestChange, closeClip]);
 
-  // Debounced live estimate_export_cmd (80ms)
-  useEffect(() => {
+  // Invalidate advice before the next paint, including during the debounce.
+  useLayoutEffect(() => {
+    setEstimate(null);
+    setEstimateError(null);
     if (!media || !ffmpegStatus?.available) {
-      setEstimate(null);
-      setEstimateError(null);
       setEstimating(false);
       return;
     }
 
-    const seq = ++estimateSeqRef.current;
+    let cancelled = false;
     setEstimating(true);
-    const timer = window.setTimeout(() => {
-      void estimateExport(media, settings)
-        .then((est) => {
-          if (estimateSeqRef.current === seq) {
-            setEstimate(est);
-            setEstimateError(null);
-            setEstimating(false);
-          }
-        })
-        .catch((err) => {
-          if (estimateSeqRef.current === seq) {
-            setEstimate(null);
-            setEstimateError(normalizeCutdownError(err).summary);
-            setEstimating(false);
-          }
-        });
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await estimateExport(media, settings);
+        if (!cancelled) setEstimate(result);
+      } catch (err) {
+        if (!cancelled) setEstimateError(normalizeCutdownError(err).summary);
+      } finally {
+        if (!cancelled) setEstimating(false);
+      }
     }, 80);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [media, settings, ffmpegStatus?.available, capabilities]);
 
   // Reverse shuttle timer (when shuttleRate < 0)
@@ -852,21 +862,25 @@ export default function App() {
   }, [requestChange, loadClip]);
 
   const handleSettingsChange = useCallback((next: ExportSettings) => {
-    if (next.resolution !== settingsRef.current.resolution) {
+    const previous = settingsRef.current;
+    if (next.container !== previous.container || next.codec !== previous.codec) {
+      setFormatNote(codecSwitchNote(previous, next));
+    }
+    if (next.resolution !== previous.resolution) {
       baseResolutionRef.current = next.resolution;
     }
     if (next.resolution === "matchSource") {
       setCustomCropAspectRatio(null);
     }
     setSettings(next);
-    setActivePresetName(null);
+    setActivePreset(null);
   }, []);
 
   const handleCustomResolutionCommit = useCallback(
     (width: number, height: number, checkCropMismatch: boolean) => {
       const evenW = Math.max(16, snapEvenFloor(width));
       const evenH = Math.max(16, snapEvenFloor(height));
-      setActivePresetName(null);
+      setActivePreset(null);
 
       const updateBaseForResolution = () => {
         baseResolutionRef.current = deriveBaseResolutionFromCropped(
@@ -1043,7 +1057,7 @@ export default function App() {
 
   const handleStartExport = useCallback(async () => {
     const fullFileName = buildOutputFileName(outputFileStem, settings.container);
-    if (!media || exporting || !fullFileName) return;
+    if (!media || exporting || !fullFileName || formatError) return;
     const updaterStatus = getUpdaterState().status;
     if (updaterStatus === "downloading" || updaterStatus === "restarting") {
       setAppError(UPDATE_BLOCKS_EXPORT);
@@ -1109,6 +1123,7 @@ export default function App() {
   }, [
     media,
     exporting,
+    formatError,
     outputFileStem,
     outputFolder,
     settings,
@@ -1220,7 +1235,7 @@ export default function App() {
       const ctrlY = !isMac && e.ctrlKey && !e.shiftKey && key === "y";
       if (logOpen && !(mod && key === "l")) return;
       if (mod && !e.altKey && (key === "z" || ctrlY)) {
-        if (isEditableElement(e.target) || settingsOpen || splitModalOpen) return;
+        if (hasTextUndo(e.target) || settingsOpen || splitModalOpen) return;
         // Cocoa dispatches these through the Edit menu, including key repeats.
         if (isMac && isTauriEnvironment()) return;
         e.preventDefault();
@@ -1411,26 +1426,12 @@ export default function App() {
     handleJumpSeconds,
   ]);
 
-  const handleSelectPreset = (preset: Preset) => {
+  const handleSelectPreset = (preset: Preset, builtIn: boolean) => {
     baseResolutionRef.current = preset.settings.resolution;
     setCustomCropAspectRatio(null);
-    setActivePresetName(preset.name);
-    setSettings((prev) => ({
-      ...preset.settings,
-      trimIn: prev.trimIn,
-      trimOut: prev.trimOut,
-      crop: prev.crop,
-      resolution:
-        prev.crop && media
-          ? computeCroppedOutputResolution(
-              prev.crop,
-              preset.settings.resolution,
-              media,
-              preview
-            )
-          : preset.settings.resolution,
-      audio: preset.settings.audio,
-    }));
+    setFormatNote(null);
+    setActivePreset({ name: preset.name, builtIn });
+    setSettings((prev) => applyPreset(prev, preset.settings, builtIn, media, preview));
   };
 
   const handleSavePreset = async (name: string) => {
@@ -1448,7 +1449,8 @@ export default function App() {
           cleanPreset,
         ]);
       }
-      setActivePresetName(name);
+      setActivePreset({ name, builtIn: false });
+      setFormatNote(null);
     } catch (err) {
       setAppError(normalizeCutdownError(err).summary);
     }
@@ -1462,8 +1464,8 @@ export default function App() {
       } else {
         setCustomPresets((prev) => prev.filter((p) => p.name !== name));
       }
-      if (activePresetName === name) {
-        setActivePresetName(null);
+      if (activePreset?.name === name && !activePreset.builtIn) {
+        setActivePreset(null);
       }
     } catch (err) {
       setAppError(normalizeCutdownError(err).summary);
@@ -1471,10 +1473,12 @@ export default function App() {
   };
 
   const handleApplyFix = (fix: ViabilityFix) => {
-    if (!media) return;
-    const prev = settingsRef.current;
+    if (!media || settings !== settingsRef.current) return;
+    if (estimating || !estimate?.fixes.includes(fix)) return;
+    const prev = settings;
     // One update for all changes, so one Undo step takes them all back.
     const next = applyViabilityFix(prev, fix);
+    if (next.codec !== prev.codec) setFormatNote(null);
     if (next.resolution !== prev.resolution) {
       baseResolutionRef.current = deriveBaseResolutionFromCropped(
         next.resolution,
@@ -1484,7 +1488,7 @@ export default function App() {
       );
     }
     setSettings(next);
-    setActivePresetName(null);
+    setActivePreset(null);
   };
 
   const handleBrowseOutputFolder = async () => {
@@ -1547,6 +1551,10 @@ export default function App() {
   };
 
   const handleAddCurrentToQueue = async () => {
+    if (formatError) {
+      setSaveError("Choose an available file type and codec before adding this clip to the queue.");
+      return false;
+    }
     if (!media || isOverSizeLimit(settings, estimate)) {
       setSaveError("Adjust the export size before adding this clip to the queue.");
       return false;
@@ -1572,7 +1580,7 @@ export default function App() {
   };
 
   const handleUpdateQueueItem = async () => {
-    if (!media || editingQueueItemId === null) return;
+    if (!media || editingQueueItemId === null || formatError) return;
     if (isOverSizeLimit(settings, estimate)) return;
     const fullName = buildOutputFileName(outputFileStem, settings.container);
     const dest = fullName
@@ -1700,7 +1708,7 @@ export default function App() {
   // Wire native desktop menu bar actions to latest React handlers
   menuActionHandlerRef.current = (action: MenuAction) => {
     if (action === "undo" || action === "redo") {
-      if (isEditableElement(document.activeElement)) {
+      if (hasTextUndo(document.activeElement)) {
         // Use the webview's own text undo stack, including inside modals.
         document.execCommand(action);
       } else if (!modalOpen) {
@@ -1831,7 +1839,7 @@ export default function App() {
             curSettings.resolution !== "matchSource");
 
     if (willChangeResolution) {
-      setActivePresetName(null);
+      setActivePreset(null);
     }
 
     setSettings((prev) => {
@@ -2098,11 +2106,13 @@ export default function App() {
           estimate={estimate}
           estimateError={estimateError}
           estimating={estimating}
+          capabilities={capabilities}
+          formatNote={formatNote}
           capabilitiesProbing={capabilitiesProbing}
           ffmpegAvailable={ffmpegStatus?.available ?? true}
           builtInPresets={builtInPresets}
           customPresets={customPresets}
-          activePresetName={activePresetName}
+          activePreset={activePreset}
           outputFileStem={outputFileStem}
           outputFolder={outputFolder}
           aspectRatioLocked={aspectRatioLocked}

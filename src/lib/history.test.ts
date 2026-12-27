@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createDefaultSettings } from "./format";
+import { applyContainerChange, createDefaultSettings } from "./format";
 import {
   beginTransaction,
   commitTransaction,
@@ -23,7 +23,7 @@ const original: EditSnapshot = {
   customCropAspectRatio: null,
   aspectRatioLocked: true,
   baseResolution: { custom: { width: 1280, height: 720 } },
-  activePresetName: "HD",
+  activePreset: { name: "HD", builtIn: false },
 };
 
 const resetTrim: EditSnapshot = {
@@ -35,7 +35,7 @@ const resetCrop: EditSnapshot = {
   ...original,
   settings: { ...original.settings, crop: null, resolution: original.baseResolution },
   cropAspect: "free",
-  activePresetName: null,
+  activePreset: null,
 };
 
 const custom: EditSnapshot = {
@@ -49,7 +49,7 @@ const custom: EditSnapshot = {
   customCropAspectRatio: 1,
   aspectRatioLocked: false,
   baseResolution: { custom: { width: 960, height: 540 } },
-  activePresetName: null,
+  activePreset: null,
 };
 
 describe("clip edit history", () => {
@@ -91,6 +91,27 @@ describe("clip edit history", () => {
     expect(committed.past).toHaveLength(1);
     expect(undo(committed).present).toStrictEqual(original);
     expect(redo(undo(committed)).present).toStrictEqual(last);
+  });
+
+  it("undoes an automatic codec fallback and its preset change together", () => {
+    const clip = {};
+    const opened = syncClipHistory(null, clip, original, false);
+    const changed = syncClipHistory(
+      opened,
+      clip,
+      {
+        ...original,
+        settings: applyContainerChange(original.settings, "webm"),
+        activePreset: null,
+      },
+      false
+    )!;
+    expect(changed.edits.present.settings).toMatchObject({
+      container: "webm",
+      codec: "vp9",
+    });
+    expect(changed.edits.past).toHaveLength(1);
+    expect(undo(changed.edits).present).toStrictEqual(original);
   });
 
   it("preserves redo when a drag ends back at its starting point", () => {

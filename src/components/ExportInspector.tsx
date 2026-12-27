@@ -7,6 +7,7 @@ import type {
   ExportProgress,
   ExportResult,
   ExportSettings,
+  HardwareCapabilities,
   HdrHandling,
   MediaInfo,
   Preset,
@@ -16,15 +17,21 @@ import type {
   ViabilityFix,
   VideoCodec,
 } from "../types/ipc";
+import type { PresetSelection } from "../lib/history";
 import {
   applyCodecChange,
   applyContainerChange,
   buildOutputFileName,
   codecDisplayName,
+  codecUnavailableReason,
+  CONTAINER_CODECS,
+  containerUnavailableReason,
   cropToDisplayDimensions,
   describeFix,
   describeSizeWarning,
+  FILE_TYPES,
   fileNameFromPath,
+  fileTypeLabel,
   formatBitrate,
   formatBytes,
   formatBytesMax,
@@ -60,11 +67,13 @@ interface ExportInspectorProps {
   estimate: ExportEstimate | null;
   estimateError: string | null;
   estimating: boolean;
+  capabilities: HardwareCapabilities | null;
+  formatNote: string | null;
   capabilitiesProbing: boolean;
   ffmpegAvailable: boolean;
   builtInPresets: Preset[];
   customPresets: Preset[];
-  activePresetName: string | null;
+  activePreset: PresetSelection | null;
   outputFileStem: string;
   outputFolder: string;
   aspectRatioLocked: boolean;
@@ -81,7 +90,7 @@ interface ExportInspectorProps {
     checkCropMismatch: boolean
   ) => void;
   onToggleAspectRatioLock: () => void;
-  onSelectPreset: (preset: Preset) => void;
+  onSelectPreset: (preset: Preset, builtIn: boolean) => void;
   onSavePreset: (name: string) => void;
   onDeletePreset: (name: string) => void;
   onApplyFix: (fix: ViabilityFix) => void;
@@ -123,14 +132,10 @@ const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
   { id: "nearLossless", label: "Near-lossless" },
 ];
 
-const CODECS: VideoCodec[] = ["h264", "hevc", "av1", "vp9", "proRes"];
-
-/** Picking one the codec can't use switches the codec too. */
-const FILE_TYPES: Array<{ id: ContainerFormat; label: string }> = [
-  { id: "mp4", label: "MP4" },
-  { id: "mkv", label: "MKV" },
-  { id: "webm", label: "WebM" },
-];
+// A saved preset may have the same name as a later built-in.
+function presetKey(name: string, builtIn: boolean) {
+  return `${builtIn ? "builtIn" : "custom"}:${name}`;
+}
 
 const PRORES_PROFILES: Array<{ id: ProResProfile; label: string }> = [
   { id: "proxy", label: "Proxy" },
@@ -172,11 +177,13 @@ export function ExportInspector({
   estimate,
   estimateError,
   estimating,
+  capabilities,
+  formatNote,
   capabilitiesProbing,
   ffmpegAvailable,
   builtInPresets,
   customPresets,
-  activePresetName,
+  activePreset,
   outputFileStem,
   outputFolder,
   aspectRatioLocked,
@@ -208,12 +215,13 @@ export function ExportInspector({
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
   const [customSizeSelected, setCustomSizeSelected] = useState(false);
 
-  const isCustomPresetActive = useMemo(
-    () =>
-      activePresetName !== null &&
-      customPresets.some((p) => p.name === activePresetName),
-    [activePresetName, customPresets]
-  );
+  const presetGroups = [
+    { label: "Built in", builtIn: true, presets: builtInPresets },
+    { label: "Yours", builtIn: false, presets: customPresets },
+  ];
+  const activePresetName = activePreset?.name;
+  const unavailable = (candidate: ExportSettings) =>
+    codecUnavailableReason(candidate, capabilities, media);
 
   const handleMatchAllSource = () => {
     const nextAudio =
@@ -331,12 +339,14 @@ export function ExportInspector({
   const isWebm = settings.container === "webm";
 
   const isRedBlocked = isOverSizeLimit(settings, estimate);
+  const formatUnavailable = !!unavailable(settings);
 
   const canExport =
     Boolean(media) &&
     ffmpegAvailable &&
     !exporting &&
     !isRedBlocked &&
+    !formatUnavailable &&
     Boolean(buildOutputFileName(outputFileStem, settings.container));
 
   const fitTargetMb =
@@ -503,36 +513,40 @@ export function ExportInspector({
             <Select
               aria-label="Preset"
               className="flex-1"
-              value={activePresetName ?? "__custom__"}
+              value={
+                activePreset ? presetKey(activePreset.name, activePreset.builtIn) : ""
+              }
               onChange={(e) => {
-                const name = e.target.value;
-                const found =
-                  builtInPresets.find((p) => p.name === name) ??
-                  customPresets.find((p) => p.name === name);
-                if (found) onSelectPreset(found);
+                for (const { presets, builtIn } of presetGroups) {
+                  const found = presets.find(
+                    (p) => presetKey(p.name, builtIn) === e.target.value
+                  );
+                  if (found) return onSelectPreset(found, builtIn);
+                }
               }}
             >
-              {activePresetName === null && (
-                <option value="__custom__">Custom settings</option>
-              )}
-              <optgroup label="Built in">
-                {builtInPresets.map((p) => (
-                  <option key={p.name} value={p.name}>
-                    {presetLabel(p.name)}
-                  </option>
-                ))}
-              </optgroup>
-              {customPresets.length > 0 && (
-                <optgroup label="Yours">
-                  {customPresets.map((p) => (
-                    <option key={p.name} value={p.name}>
-                      {p.name}
-                    </option>
-                  ))}
+              {!activePreset && <option value="">Custom settings</option>}
+              {presetGroups.map(({ label, builtIn, presets }) => presets.length > 0 && (
+                <optgroup key={label} label={label}>
+                  {presets.map((p) => {
+                    // Keep saved presets editable even if the encoder is gone.
+                    const reason = builtIn
+                      ? unavailable({ ...p.settings, audio: settings.audio })
+                      : null;
+                    return (
+                      <option
+                        key={p.name}
+                        value={presetKey(p.name, builtIn)}
+                        disabled={!!reason}
+                      >
+                        {p.name}{reason && ` (${reason})`}
+                      </option>
+                    );
+                  })}
                 </optgroup>
-              )}
+              ))}
             </Select>
-            {isCustomPresetActive && activePresetName && (
+            {!activePreset?.builtIn && activePresetName && (
               <IconButton
                 label={`Delete preset "${activePresetName}"`}
                 variant="danger"
@@ -546,7 +560,7 @@ export function ExportInspector({
               pressed={savingPreset}
               onClick={() => {
                 setPresetDraftName(
-                  activePresetName ? `${presetLabel(activePresetName)} copy` : ""
+                  activePresetName ? `${activePresetName} copy` : ""
                 );
                 setSavingPreset((v) => !v);
               }}
@@ -611,8 +625,9 @@ export function ExportInspector({
                 </Select>
               </Row>
               <p className="text-note text-ink-2">
-                ProRes files are large and made for editing. The profile sets their
-                size.
+                {fitTargetMb !== null
+                  ? `ProRes ignores the ${fitTargetMb} MB limit. Choose another codec to restore it.`
+                  : "ProRes files are large and made for editing. The profile sets their size."}
               </p>
             </>
           ) : (
@@ -684,7 +699,7 @@ export function ExportInspector({
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
 
-                  {media && estimate && (
+                  {media && estimate && !estimating && (
                     <SizeAdvice
                       estimate={estimate}
                       targetMb={settings.rateControl.fitToSize.targetMb}
@@ -914,48 +929,53 @@ export function ExportInspector({
             Video
           </SectionTitle>
 
-          <Row label="Format">
+          <Row label="File type">
+            <Select
+              aria-label="File type"
+              className="flex-1"
+              value={settings.container}
+              onChange={(e) => {
+                const container = e.target.value as ContainerFormat;
+                onSettingsChange(
+                  applyContainerChange(settings, container, capabilities, media)
+                );
+              }}
+            >
+              {FILE_TYPES.map((container) => {
+                const reason = containerUnavailableReason(
+                  settings, container, capabilities, media
+                );
+                return (
+                  <option key={container} value={container} disabled={!!reason}>
+                    {fileTypeLabel(container)}{reason && ` (${reason})`}
+                  </option>
+                );
+              })}
+            </Select>
+          </Row>
+          <Row label="Codec">
             <Select
               aria-label="Codec"
               className="flex-1"
               value={settings.codec}
-              onChange={(e) =>
-                onSettingsChange(
-                  applyCodecChange(settings, e.target.value as VideoCodec)
-                )
-              }
+              onChange={(e) => {
+                const codec = e.target.value as VideoCodec;
+                onSettingsChange(applyCodecChange(settings, codec, capabilities, media));
+              }}
             >
-              {CODECS.map((codec) => (
-                <option key={codec} value={codec}>
-                  {codecDisplayName(codec)}
-                </option>
-              ))}
-            </Select>
-            <Select
-              aria-label="File type"
-              className="w-20 shrink-0"
-              disabled={settings.codec === "proRes"}
-              title={
-                settings.codec === "proRes" ? "ProRes always uses MOV" : undefined
-              }
-              value={settings.container}
-              onChange={(e) =>
-                onSettingsChange(
-                  applyContainerChange(settings, e.target.value as ContainerFormat)
-                )
-              }
-            >
-              {settings.codec === "proRes" ? (
-                <option value="mov">MOV</option>
-              ) : (
-                FILE_TYPES.map((type) => (
-                  <option key={type.id} value={type.id}>
-                    {type.label}
+              {CONTAINER_CODECS[settings.container].map((codec) => {
+                const reason = unavailable({ ...settings, codec });
+                return (
+                  <option key={codec} value={codec} disabled={!!reason}>
+                    {codecDisplayName(codec)}{reason && ` (${reason})`}
                   </option>
-                ))
-              )}
+                );
+              })}
             </Select>
           </Row>
+          {formatNote && (
+            <p role="status" className="text-note text-ink-2">{formatNote}</p>
+          )}
 
           <Row label="Resolution">
             <Select
@@ -1089,8 +1109,10 @@ export function ExportInspector({
           )}
 
           {media?.video.isHdr && (
-            <>
-              <Row label="Color">
+            <Row label="Color">
+              {settings.codec === "h264" ? (
+                <span className="text-ink-2">Convert HDR to SDR for H.264</span>
+              ) : (
                 <Select
                   aria-label="Color"
                   className="flex-1"
@@ -1103,24 +1125,13 @@ export function ExportInspector({
                   }
                 >
                   {HDR_OPTIONS.map((opt) => (
-                    <option
-                      key={opt.id}
-                      value={opt.id}
-                      disabled={
-                        opt.id === "preserveHdr" && settings.codec === "h264"
-                      }
-                    >
+                    <option key={opt.id} value={opt.id}>
                       {opt.label}
                     </option>
                   ))}
                 </Select>
-              </Row>
-              {settings.codec === "h264" && (
-                <Notice tone="warn">
-                  H.264 can&apos;t keep HDR, so colors are converted to SDR.
-                </Notice>
               )}
-            </>
+            </Row>
           )}
 
           <div className="min-h-7 flex items-center justify-between gap-2">
@@ -1272,7 +1283,7 @@ export function ExportInspector({
             {editingQueueItemId !== null ? (
               <Button
                 className="h-9!"
-                disabled={!media || isRedBlocked}
+                disabled={!media || isRedBlocked || formatUnavailable}
                 onClick={onUpdateQueueItem}
                 title="Save these settings to the selected queue item"
               >
@@ -1281,7 +1292,7 @@ export function ExportInspector({
             ) : (
               <Button
                 className="h-9!"
-                disabled={!media || isRedBlocked}
+                disabled={!media || isRedBlocked || formatUnavailable}
                 onClick={onAddToQueue}
                 title="Export this later, together with other clips"
               >
@@ -1301,11 +1312,6 @@ export function ExportInspector({
       </section>
     </aside>
   );
-}
-
-/** Built-in presets already match the source, so the prefix adds nothing. */
-function presetLabel(name: string): string {
-  return name.replace(/^Match Source — /, "");
 }
 
 /** The Export button turns into its own progress bar and fills up. */

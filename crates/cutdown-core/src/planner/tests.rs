@@ -778,6 +778,19 @@ fn fit(target_mb: f64, max_quality: bool) -> RateControl {
 }
 
 #[test]
+fn container_codecs_match_the_picker_in_order() {
+    use ContainerFormat::*;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/formats.json")).unwrap();
+    for container in [Mp4, Webm, Mov, Mkv] {
+        assert_eq!(
+            serde_json::to_value(container.codecs()).unwrap(),
+            fixture["codecs"][container.extension()]
+        );
+    }
+}
+
+#[test]
 fn incompatible_containers_fall_back_to_the_codec_default() {
     use ContainerFormat::*;
     use VideoCodec::*;
@@ -785,7 +798,7 @@ fn incompatible_containers_fall_back_to_the_codec_default() {
         // Requested: MP4, MKV, MOV, WebM
         (H264, [Mp4, Mkv, Mov, Mp4]),
         (Hevc, [Mp4, Mkv, Mov, Mp4]),
-        (Av1, [Mp4, Mkv, Mov, Webm]),
+        (Av1, [Mp4, Mkv, Mp4, Webm]),
         (Vp9, [Webm, Mkv, Webm, Webm]),
         (ProRes, [Mov, Mov, Mov, Mov]),
     ] {
