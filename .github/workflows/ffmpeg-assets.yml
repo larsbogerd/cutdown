@@ -1,0 +1,205 @@
+# Publishes the FFmpeg that Cutdown downloads. Run this by hand after a change to
+# scripts/ffmpeg-upstream.json, then commit the manifest that it makes. See README.md.
+name: FFmpeg assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the result as a prerelease. Turn off to only build and test.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ffmpeg-assets
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    name: Pack
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.build.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Check that this build is new
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build="$(jq -er .build scripts/ffmpeg-upstream.json)"
+          # Installed copies of Cutdown pin the hashes of a build, so it can never change.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/ffmpeg-$build" --silent 2>/dev/null; then
+            echo "::error::ffmpeg-$build is already published. Raise the number after the dash in \"build\"."
+            exit 1
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      # Checks the SHA-256 of each upstream file and refuses builds with nonfree parts.
+      - name: Download, check and pack the pinned builds
+        run: |
+          pids=()
+          for platform in macos-aarch64 windows-x86_64 linux-x86_64; do
+            (
+              bun scripts/pack-ffmpeg-assets.mjs download --platform "$platform" \
+                --out "upstream/$platform" --repo "$GITHUB_REPOSITORY"
+              bun scripts/pack-ffmpeg-assets.mjs pack --platform "$platform" \
+                --dir "upstream/$platform" --out packed
+            ) &
+            pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do wait "$pid"; done
+          bun scripts/pack-ffmpeg-assets.mjs manifest --dir packed \
+            --out packed/ffmpeg-manifest.json --repo "$GITHUB_REPOSITORY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packed
+          path: packed
+          if-no-files-found: error
+          compression-level: 0
+
+  test:
+    name: Test (${{ matrix.platform }})
+    needs: pack
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, platform: macos-aarch64 }
+          - { os: windows-latest, platform: windows-x86_64 }
+          - { os: ubuntu-latest, platform: linux-x86_64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packed
+          path: packed
+
+      - name: Unpack
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir ffmpeg
+          if [ "$RUNNER_OS" = Windows ]; then
+            tar() { "$SYSTEMROOT/System32/tar.exe" "$@"; }
+          fi
+          tar -xf packed/cutdown-ffmpeg-*-"$PLATFORM".tar.xz -C ffmpeg
+          ls -l ffmpeg
+
+      - name: Check that the programs run on other computers
+        run: CUTDOWN_FFMPEG_DIR="$PWD/ffmpeg" bun scripts/prepare-sidecars.mjs
+
+      - name: Run the Rust tests with this FFmpeg
+        run: |
+          export PATH="$PWD/ffmpeg:$PATH"
+          ffmpeg -hide_banner -version
+          cargo test --workspace -- --test-threads=4
+
+      - name: Install the archive with Cutdown
+        run: bun scripts/pack-ffmpeg-assets.mjs install --dir packed
+
+  sources:
+    name: Collect source code
+    needs: pack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: scripts/collect-ffmpeg-sources.sh sources
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sources
+          path: sources/*.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish
+    needs: [pack, test, sources]
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD: ${{ needs.pack.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Publish as a prerelease
+        run: |
+          {
+            echo "This is the FFmpeg that Cutdown downloads. **To get Cutdown, see the [latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest).**"
+            echo
+            echo "FFmpeg is licensed under the GNU General Public License version 3. \`ffmpeg-$BUILD-sources.tar.xz\` has the complete source code. Each archive has the license and the origin of the programs."
+          } > notes.md
+          gh release create "ffmpeg-$BUILD" assets/*.tar.xz \
+            --prerelease \
+            --latest=false \
+            --target "$GITHUB_SHA" \
+            --title "FFmpeg $BUILD" \
+            --notes-file notes.md
+
+      # Cutdown gets its own updates from releases/latest.
+      - name: Check that the latest release is still a Cutdown release
+        run: |
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          echo "Latest release: $latest"
+          if [[ "$latest" != v* ]]; then
+            echo "::error::The latest release is $latest. Cutdown can't find its updates until this is a v* release."
+            exit 1
+          fi
+
+      - name: Check the published files
+        run: |
+          cp assets/ffmpeg-manifest.json src-tauri/ffmpeg-manifest.json
+          bun scripts/pack-ffmpeg-assets.mjs verify
+
+      - name: Show the manifest
+        run: |
+          {
+            echo "Commit this as \`src-tauri/ffmpeg-manifest.json\`. It is also in the \`ffmpeg-manifest\` artifact."
+            echo '```json'
+            cat src-tauri/ffmpeg-manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-manifest
+          path: src-tauri/ffmpeg-manifest.json
+          if-no-files-found: error
