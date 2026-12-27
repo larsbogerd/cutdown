@@ -307,6 +307,9 @@ pub async fn start_export(
     let outcome = job.run(&app, installation, media, settings).await;
     state.jobs.lock().unwrap().single = None;
     state.idle.notify_one();
+    if outcome.is_ok() {
+        let _ = app.emit("export-completed", ());
+    }
     outcome
 }
 
@@ -593,8 +596,31 @@ async fn run_item(
     .await
 }
 
+// Finished rows can be removed during a run or retained from earlier runs.
+// Only the items actually processed by this runner count toward completion.
+#[derive(Default)]
+struct QueueRun {
+    had_success: bool,
+    had_error: bool,
+}
+
+impl QueueRun {
+    fn record(&mut self, success: bool) {
+        if success {
+            self.had_success = true;
+        } else {
+            self.had_error = true;
+        }
+    }
+
+    fn succeeded(&self, token: &CancellationToken) -> bool {
+        self.had_success && !self.had_error && !token.is_cancelled()
+    }
+}
+
 async fn run_queue(app: AppHandle, token: CancellationToken) {
     let state = app.state::<AppState>();
+    let mut run = QueueRun::default();
     loop {
         let item = {
             let mut jobs = state.jobs.lock().unwrap();
@@ -607,13 +633,14 @@ async fn run_queue(app: AppHandle, token: CancellationToken) {
                 jobs.runner = None;
                 jobs.publish(&app);
                 state.idle.notify_one();
-                return;
+                break;
             };
             jobs.publish(&app);
             item
         };
         let id = item.id;
         let outcome = run_item(&app, item, &token).await;
+        run.record(outcome.is_ok());
         let mut jobs = state.jobs.lock().unwrap();
         jobs.progress = None;
         // BatchQueue disallows editing or removing a claimed item.
@@ -628,6 +655,9 @@ async fn run_queue(app: AppHandle, token: CancellationToken) {
         }
         .expect("queue runner owns the claimed item");
         jobs.publish(&app);
+    }
+    if run.succeeded(&token) {
+        let _ = app.emit("export-completed", ());
     }
 }
 
@@ -687,6 +717,25 @@ pub async fn preview_quality_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_nonempty_successful_queue_run_signals_completion() {
+        let token = CancellationToken::new();
+        let mut run = QueueRun::default();
+        assert!(!run.succeeded(&token));
+        run.record(true);
+        run.record(true);
+        assert!(run.succeeded(&token));
+        run.record(false);
+        run.record(true);
+        assert!(!run.succeeded(&token));
+
+        let mut next = QueueRun::default();
+        next.record(true);
+        assert!(next.succeeded(&token));
+        token.cancel();
+        assert!(!next.succeeded(&token));
+    }
 
     #[test]
     fn pending_estimates_skip_stale_running_and_removed_items() {

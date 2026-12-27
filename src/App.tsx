@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { playExportSound } from "./lib/exportSound";
 import {
   syncClipHistory,
   redo,
@@ -56,6 +57,7 @@ import {
   isTauriEnvironment,
   normalizeCutdownError,
   onCapabilitiesReady,
+  onExportCompleted,
   onExportProgress,
   onMenuAction,
   onNativeFileDrop,
@@ -137,6 +139,7 @@ export default function App() {
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
     skipSplitConfirmation: false,
+    playExportSound: true,
     checkUpdatesOnLaunch: true,
   });
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
@@ -306,6 +309,10 @@ export default function App() {
     [clipDuration]
   );
 
+  const handleExportCompleted = useEffectEvent(() => {
+    void playExportSound(appSettings.playExportSound);
+  });
+
   // Subscribe to backend events BEFORE calling getAppBootstrap so capabilities-ready
   // can never be missed or overwritten by an older bootstrap snapshot (M16, L10).
   useEffect(() => {
@@ -332,6 +339,7 @@ export default function App() {
       if (disposed) return;
 
       await Promise.all([
+        register(onExportCompleted(handleExportCompleted)),
         register(
           onPreviewReady((ev) => {
             if (
@@ -1045,14 +1053,13 @@ export default function App() {
         error: null,
       });
 
-      if (appSettings.rememberLastOutputFolder) {
-        const usedFolder = folderFromPath(result.outputPath);
-        if (usedFolder && usedFolder !== appSettings.lastOutputFolder) {
-          const nextApp = { ...appSettings, lastOutputFolder: usedFolder };
-          setAppSettings(nextApp);
-          void updateAppSettings(nextApp);
-        }
-      }
+      // The backend already saved the folder. Preserve settings changed during export.
+      const usedFolder = folderFromPath(result.outputPath);
+      setAppSettings((current) =>
+        current.rememberLastOutputFolder && usedFolder && usedFolder !== current.lastOutputFolder
+          ? { ...current, lastOutputFolder: usedFolder }
+          : current
+      );
     } catch (err) {
       const norm = normalizeCutdownError(err);
       if (norm.kind !== "cancelled") {
@@ -1075,7 +1082,6 @@ export default function App() {
     outputFolder,
     settings,
     estimate,
-    appSettings,
   ]);
 
   const handleStartExportRef = useRef(handleStartExport);

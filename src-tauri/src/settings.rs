@@ -20,6 +20,8 @@ pub struct AppSettings {
     pub last_output_folder: Option<String>,
     #[serde(default)]
     pub skip_split_confirmation: bool,
+    #[serde(default = "default_true")]
+    pub play_export_sound: bool,
     /// Enabled by default (can be turned off in Settings for strict offline use).
     /// Unsigned builds never make network requests regardless of this setting.
     #[serde(default = "default_true")]
@@ -34,6 +36,7 @@ impl Default for AppSettings {
             remember_last_output_folder: false,
             last_output_folder: None,
             skip_split_confirmation: false,
+            play_export_sound: true,
             check_updates_on_launch: true,
         }
     }
@@ -209,6 +212,7 @@ mod tests {
         };
         let fresh = store.load().unwrap();
         assert!(!fresh.remember_last_output_folder && fresh.check_updates_on_launch);
+        assert!(fresh.play_export_sound);
         let pair = FfmpegPaths::discover(None, None).unwrap();
         let mut json = serde_json::json!({
             "customFfmpegPath": pair.ffmpeg, "customFfprobePath": pair.ffprobe,
@@ -220,15 +224,21 @@ mod tests {
         let old = store.load().unwrap();
         assert!(old.remember_last_output_folder && !old.skip_split_confirmation);
         assert!(old.check_updates_on_launch);
+        assert!(old.play_export_sound);
         assert!(store.warning().is_none());
         json["skipSplitConfirmation"] = true.into();
         json["checkUpdatesOnLaunch"] = false.into();
+        json["playExportSound"] = false.into();
         store
             .save(&serde_json::from_value(json.clone()).unwrap())
             .unwrap();
         let mut settings = store.load().unwrap();
         assert!(!settings.check_updates_on_launch);
+        assert!(!settings.play_export_sound);
         assert_eq!(serde_json::to_value(&settings).unwrap(), json);
+        settings.play_export_sound = true;
+        store.save(&settings).unwrap();
+        assert!(store.load().unwrap().play_export_sound);
         assert_eq!(store.discover(&settings).unwrap().ffmpeg, pair.ffmpeg);
         settings.custom_ffprobe_path = Some("missing-ffprobe".into());
         assert!(store.discover(&settings).is_err());
