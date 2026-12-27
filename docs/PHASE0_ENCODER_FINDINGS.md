@@ -309,3 +309,141 @@ The 13.167 ms AAC tail is within one 60 fps frame. Check video and container dur
 ffprobe -v error -count_frames -show_entries stream=index,codec_name,codec_tag_string,pix_fmt,color_space,color_transfer,color_primaries,r_frame_rate,avg_frame_rate,start_time,duration,nb_read_frames:format=duration,size -of json OUT
 ffprobe -v error -show_entries packet=stream_index,size,pts_time -of csv=p=0 OUT
 ```
+
+## Source-aware size limits (issues 16 and 17)
+
+**Apple M4, macOS 27.2, Homebrew FFmpeg 9.0.2 with libvmaf, 27 December 2026.** Two decisions follow from these measurements:
+
+* **Quality:** Balanced is the default. Low and Balanced are capped at the source bitrate (option A). High and Near-lossless aren't, and warn instead.
+* **Fit to size:** video bitrate stops at 3× the source's bits per pixel for H.264 and HEVC, or 2× for AV1. The multiple shrinks to 1× as the source approaches 0.3 bits per pixel (0.2 for AV1).
+
+### Clips and method
+
+All clips are real recordings. The two AV1 and HEVC sources used in one check were transcoded from G48.
+
+| Clip | Content | Video | Video Mbps | Segment |
+|---|---|---|---:|---|
+| G48 | Gameplay, high-bitrate original | 1920×1080, 60 fps | 48.50 | 20–28 s |
+| G10 | Gameplay, already compressed | 1920×1080, 60 fps | 9.50 | 22–30 s |
+| G10b | Same file, faster motion | 1920×1080, 60 fps | 9.50 | 98–106 s |
+| S10 | Screen recording with zooms | 2420×1440, 60 fps | 9.73 | 5–13 s |
+| S13 | Screen recording | 3896×2160, 60 fps | 12.92 | 9–17 s |
+| U07 | Screen recording, very low bitrate | 1920×1080, 60 fps | 0.68 | 225–233 s |
+| V30 | Screen recording, variable frame rate | 1504×2050, 240 nominal and 48 average fps | 30.63 | 5–13 s |
+
+Encoder flags match the planner. VMAF uses the default `vmaf_v0.6.1` model on every second frame (every fifth for whole files), with the source as the reference, after the same crop, scale and frame rate. Because the reference is itself compressed, VMAF here measures what the export loses, not absolute quality. "Worst" is the 1st percentile. "× source" divides the output video bitrate by the average video bitrate of the whole source file, which is all the planner knows. A busy segment can therefore exceed 1× even at a matching bitrate.
+
+### Quality stops
+
+Each cell is **× source / VMAF**, without any cap.
+
+| Encoder | Clip | Low | Balanced | High | Near-lossless |
+|---|---|---:|---:|---:|---:|
+| h264_videotoolbox | G48 | 0.17 / 81.7 | 0.33 / 96.4 | 0.49 / 99.0 | 0.89 / 100.0 |
+| h264_videotoolbox | G10 | 0.78 / 81.2 | 1.52 / 95.4 | 2.29 / 98.9 | 4.25 / 99.9 |
+| h264_videotoolbox | G10b | 1.30 / 88.8 | 2.33 / 99.8 | 3.43 / 100.0 | 6.29 / 100.0 |
+| h264_videotoolbox | S10 | 0.27 / 77.5 | 0.48 / 89.2 | 0.68 / 93.1 | 1.15 / 96.2 |
+| h264_videotoolbox | S13 | 0.21 / 78.6 | 0.35 / 88.8 | 0.48 / 92.4 | 0.80 / 95.5 |
+| h264_videotoolbox | U07 | 1.03 / 86.3 | 1.61 / 93.2 | 2.06 / 94.6 | 3.23 / 96.5 |
+| libx264 | G48 | 0.20 / 84.5 | 0.34 / 96.5 | 0.58 / 99.6 | 1.10 / 100.0 |
+| libx264 | G10 | 0.79 / 83.0 | 1.36 / 95.5 | 2.22 / 99.5 | 4.16 / 100.0 |
+| libx264 | S10 | 0.15 / 83.2 | 0.27 / 91.1 | 0.56 / 95.0 | 1.23 / 97.1 |
+| libx264 | U07 | 0.18 / 92.8 | 0.28 / 94.5 | 0.44 / 96.1 | 0.77 / 97.0 |
+
+**Option B, choosing the default stop from the source bitrate, can't meet the goal.** G10 would need Low, yet Low still reaches 1.30× on G10b and 1.03× on U07. S10 has nearly the same bitrate as G10 and needs no reduction at all. The source bitrate alone doesn't predict the right stop.
+
+**Option A, a cap, holds for every clip.** These are the ways to apply it at about the source bitrate. Cells are **× source / VMAF / worst**.
+
+| Method | G10 | G10b | U07 | S10 |
+|---|---:|---:|---:|---:|
+| H.264 VT, `-q:v 48 -maxrate` 1.35× | 0.90 / 79.6 / 58.9 | 0.90 / 67.5 / 52.6 | 0.90 / 80.0 / 67.6 | 0.79 / 92.5 / 81.1 |
+| H.264 VT, `-b:v` 0.95× | 0.97 / 81.9 / 63.6 | 0.98 / 72.6 / 65.0 | 1.25 / 87.5 / 76.7 | 0.93 / 93.9 / 85.0 |
+| **x264, `-crf 23 -maxrate` 0.95×** | 0.94 / 87.5 / 68.4 | 0.99 / 76.4 / 51.7 | 0.22 / 93.3 / 87.4 | 0.26 / 90.8 / 81.3 |
+| HEVC VT, `-q:v 48 -maxrate` 1.35× | 0.90 / 88.8 / 71.2 | 0.90 / 83.3 / 63.2 | 0.91 / 80.4 / 61.7 | 0.73 / 93.4 / 75.5 |
+| HEVC VT, `-b:v` 0.95× | 0.99 / 81.3 / 64.7 | 1.06 / 73.0 / 59.5 | 1.58 / 91.1 / 89.4 | 0.97 / 95.4 / 85.6 |
+| **x265, `-crf 27 -maxrate` 0.95×** | 0.79 / 93.1 / 80.7 | 0.98 / 90.1 / 68.0 | 0.26 / 95.0 / 93.2 | — |
+
+* VideoToolbox accepts `-maxrate` next to `-q:v`, but it isn't a capped quality mode. At 1× it only used 0.67× on G10, and on S10 it raised the bitrate above plain `-q:v 48`.
+* A limited CRF on the CPU keeps the average VMAF higher on busy clips and still shrinks easy ones. The planner therefore moves Low and Balanced from VideoToolbox to the CPU when the source bitrate is below twice the stop's typical rate. Above that, VideoToolbox stays in use.
+* Encoding 15 s took libx264 3.7 s on G10 and 2.7 s on S10, against 4.0 s and 6.4 s for VideoToolbox. **libx265 is slower:** 20.5 s and 12.9 s, against 4.2 s and 6.8 s.
+* SVT-AV1 handles a limited CRF badly. On 16 s of G10 from 90 s it scored 84.0 with a worst frame of 42.2, against 91.6 and 72.5 for `-b:v` at 87% of the cap. AV1 uses the bitrate, which gives up some savings on easy clips.
+* NVENC, AMF, QSV and VAAPI use `-b:v` at 95% of the cap and stay on the GPU. This is **not measured**.
+
+```text
+other = audio bit/s + container overhead bit/s
+cap   = 0.97 × min(source video, source total − other) × max(1, output pixel rate / source pixel rate)
+rate  = cap × D / (D + 1)          # leaves room for the one-second buffer
+```
+
+The video share never drops below half the source video bitrate, so audio can't starve a tiny video stream. That is the one case where Low or Balanced can still outgrow the source, and the export then warns.
+
+### Whole exports with the default settings
+
+These ran through the planner and runner. Audio and container overhead are included. "Source" is the source bitrate over the exported duration.
+
+| Clip | Codec | Encoder | Source MB | Estimate MB | Output MB | Output / source | VMAF | VMAF loss | Worst |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| G48, 51.6 s | H.264 | h264_videotoolbox | 313.5 | 50.4–153.3 | 83.7 | 0.27 | 95.1 | 4.9 | 88.1 |
+| G10, 159.7 s | H.264 | libx264 | 197.7 | 29.5–187.1 | 176.0 | 0.89 | 86.5 | 13.5 | 58.2 |
+| S10, 33.6 s | H.264 | libx264 | 40.9 | 3.6–39.7 | 7.1 | 0.17 | 91.0 | 9.0 | 84.2 |
+| S13, 49.4 s | H.264 | libx264 | 79.8 | 4.7–77.4 | 8.3 | 0.10 | 92.8 | 7.2 | 90.2 |
+| U07, 180–300 s | H.264 | libx264 | 19.1 | 2.7–12.3 | 4.2 | 0.22 | 94.7 | 5.3 | 90.9 |
+| V30, 5–13 s | H.264 | libx264 | 30.6 | 2.4–29.7 | 2.5 | 0.08 | — | — | — |
+| G10, 0–40 s | HEVC | libx265 | 49.5 | 9.3–46.9 | 31.7 | 0.64 | 90.1 | 9.9 | 78.9 |
+| G10, 90–115 s | AV1 | libsvtav1 | 31.0 | 5.8–29.3 | 25.1 | 0.81 | 90.4 | 9.6 | 73.8 |
+
+* No default export is larger than its source, and every output falls inside its estimate. Before this change G10 grew to 274.3 MB at Balanced and 415.2 MB at High.
+* **G10 pays for its size with visible loss** in the busiest scenes. Another lossy generation at the same bitrate can't avoid that. An explicit High still gives 414.0 MB at 98.6 VMAF, with a warning that suggests Balanced (at most 187.1 MB) or Fit to size below 197 MB.
+* V30 has no VMAF score. Repeated frames in the 240 fps output don't line up reliably with the variable-rate source.
+* The estimate is wide at the bottom because screen recordings used 8–34% of the cap, and gameplay up to 94%. The probe can't tell them apart.
+
+### Fit to size ceiling
+
+Each cell is **VMAF / worst** at a multiple of the source's bits per pixel. "Crop" is the centered 608 px wide column at full height. x264 ran two passes, the others one.
+
+| Encoder | Clip | 1× | 1.5× | 2× | 3× |
+|---|---|---:|---:|---:|---:|
+| h264_videotoolbox | G48 full | 100.0 / 100.0 | 100.0 / 100.0 | 100.0 / 100.0 | 100.0 / 100.0 |
+| h264_videotoolbox | G48 crop | 100.0 / 99.1 | 100.0 / 99.9 | 100.0 / 100.0 | 100.0 / 100.0 |
+| h264_videotoolbox | G10 full | 83.2 / 63.6 | 91.8 / 77.0 | 96.4 / 85.7 | 99.5 / 95.1 |
+| h264_videotoolbox | G10 crop | 85.5 / 73.2 | 93.2 / 82.1 | 97.1 / 89.1 | 99.4 / 93.6 |
+| h264_videotoolbox | G10b full | 74.4 / 65.9 | — | 95.4 / 78.3 | 99.6 / 93.0 |
+| h264_videotoolbox | G10b crop | 70.6 / 57.0 | — | 91.3 / 69.9 | 98.7 / 84.7 |
+| h264_videotoolbox | S10 full | 94.2 / 85.4 | — | 96.6 / 94.1 | 97.3 / 95.2 |
+| h264_videotoolbox | S10 crop | 92.4 / 76.3 | — | 95.6 / 89.4 | 96.6 / 93.6 |
+| libx264 | G10 full | 88.6 / 81.9 | 96.0 / 89.5 | 98.6 / 93.3 | 99.8 / 96.1 |
+| libx264 | G10 crop | 91.2 / 84.1 | 96.9 / 91.5 | 98.9 / 94.7 | 99.8 / 97.1 |
+| libx264 | G10b full | 75.4 / 65.7 | 91.5 / 82.8 | 98.9 / 91.6 | 100.0 / 100.0 |
+| libx264 | G10b crop | 67.8 / 50.0 | 84.8 / 69.8 | 94.4 / 82.4 | 99.7 / 94.9 |
+| hevc_videotoolbox | G10 full | 82.5 / 64.0 | 91.8 / 72.4 | 96.7 / 82.6 | 99.9 / 97.0 |
+| hevc_videotoolbox | G10 crop | 85.8 / 68.5 | 94.2 / 82.5 | 97.8 / 89.9 | 99.8 / 96.5 |
+| hevc_videotoolbox | G10b full | 73.2 / 59.7 | 87.5 / 66.0 | 95.9 / 81.0 | 99.9 / 96.4 |
+| hevc_videotoolbox | G10b crop | 72.7 / 55.0 | 82.6 / 62.0 | 92.1 / 72.2 | 99.3 / 90.2 |
+| libsvtav1 | G10 full | 95.9 / 84.0 | 98.5 / 90.7 | 99.5 / 93.0 | 99.9 / 95.8 |
+| libsvtav1 | G10 crop | 97.7 / 89.9 | 99.0 / 92.8 | 99.5 / 95.2 | 99.8 / 97.0 |
+| libsvtav1 | G10b full | 94.4 / 85.1 | 99.4 / 94.4 | 100.0 / 99.4 | 100.0 / 100.0 |
+| libsvtav1 | G10b crop | 89.2 / 74.0 | 96.1 / 86.6 | 99.2 / 92.5 | 100.0 / 100.0 |
+
+* **3× for H.264 and HEVC.** Going from 2× to 3× still adds up to 7.4 points. Going from 3× to 4× with H.264 VT added at most 1.1 (G10b crop) and 0.5 elsewhere. HEVC VT needs the same multiple as H.264 VT.
+* **2× for AV1.** Going to 3× adds at most 0.8.
+* **1× is enough for G48**, at 0.39 bits per pixel. A flat 3× would plan 146 Mbps for it. The compressed clips level off at 0.23–0.31 bits per pixel, so the ceiling only goes above the source rate up to 0.3 (0.2 for AV1).
+* **Frame rate scales linearly.** At 30 fps and half the 3× bitrate, G10 and G10b scored 99.3 and 98.8.
+* **Downscaling doesn't.** At 1280×720 a linear share scored 96.6 and 95.8. Raising the size ratio to the power 0.75 gave 98.5 and 98.3, so the planner uses that. Cropping stays linear.
+* **AV1 sources get 1.5× more.** H.264 VT at 3× scored 97.5 for a 6.4 Mbps AV1 copy of G48, and 99.9 at 4.5×. An HEVC copy at 8.5 Mbps already reached 99.4 at 3×, so HEVC sources keep the normal multiple.
+* **At least 0.02 bits per pixel**, because VideoToolbox misses its target below that. This is 3.7× for U07, which scored 95.9.
+
+```text
+matched = source video bit/s × cropped area share × resize ratio^0.75 (or ^1 when upscaling) × frame rate ratio
+ceiling = max(0.02 × P, min(M × matched, max(matched, E × P)))   # P = output pixels/s, M = 3 or 2, E = 0.3 or 0.2
+video   = min(budget, ceiling)
+```
+
+The two cases from issue 17, exported from the same G10 file as a 608×1080 crop with H.264 VT. The ceiling is 9.04 Mbps in each case. The old rate was encoded separately at the bitrate the budget allowed.
+
+| Clip | Limit | Size before | Size now | VMAF before | VMAF now | Difference |
+|---|---:|---:|---:|---:|---:|---:|
+| 12 s | 50 MB | about 49 MB | 14.0 MB | 99.98 | 98.92 | −1.06 |
+| 5.7 s | 10 MB | 9.94 MB | 6.7 MB | 99.88 | 99.16 | −0.72 |
+| 6.35 s | 10 MB | 9.99 MB | 7.5 MB | 99.83 | 98.71 | −1.12 |
+
+Sizes before come from the issue. The estimates now read 13.8, 6.6 and 7.3 MB. When the budget is below the ceiling, the plan is identical to before: same encoder, bitrate, viability and retries. A missing source bitrate, or one no larger than the audio alone, disables both the ceiling and the quality cap.

@@ -491,6 +491,11 @@ describe("L5: fallback built-in presets match Rust defaults", () => {
     expect(prores?.settings.codec).toBe("proRes");
     expect(prores?.settings.container).toBe("mov");
 
+    expect(boot.builtInPresets[0].name).toBe("Match Source — H.264");
+    expect(boot.builtInPresets[0].settings.rateControl).toEqual({
+      quality: "balanced",
+    });
+
     const web1080 = boot.builtInPresets.find(
       (p) => p.name === "Web 1080p H.264"
     );

@@ -12,7 +12,7 @@ pub struct Preset {
 pub fn built_in_presets() -> Vec<Preset> {
     use VideoCodec::*;
     [
-        ("Match Source — H.264 High", ExportSettings::default()),
+        ("Match Source — H.264", ExportSettings::default()),
         (
             "Match Source — Compact HEVC",
             ExportSettings {
@@ -97,7 +97,12 @@ mod tests {
     fn builtins() {
         let presets = built_in_presets();
         assert_eq!(presets.len(), 5);
+        assert_eq!(presets[0].name, "Match Source — H.264");
         assert_eq!(presets[0].settings, ExportSettings::default());
+        assert_eq!(
+            presets[0].settings.rate_control,
+            RateControl::Quality(QualityStop::Balanced)
+        );
         assert_eq!(presets[4].settings.container, ContainerFormat::Mov);
         assert_eq!(presets[4].name, "ProRes 422");
         assert!(presets.iter().all(|p|matches!(&p.settings.audio,AudioSelection::Tracks{track_mode:AudioTrackMode::First,audio_indices,..} if audio_indices.is_empty())));

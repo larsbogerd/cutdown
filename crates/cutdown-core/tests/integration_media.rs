@@ -326,6 +326,68 @@ async fn odd_crop_before_scale() {
     let v = probe_media(paths(), &r.output_path).unwrap().video;
     assert_eq!((v.display_width, v.display_height), (320, 180));
 }
+/// A noisy clip that is already squeezed to about 1.5 Mbps, as shared clips are.
+fn compressed(path: &Path) -> MediaInfo {
+    checked(
+        ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=60:duration=4,noise=alls=14:allf=t+u:all_seed=11",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-b:v",
+                "1500k",
+                "-maxrate",
+                "1500k",
+                "-bufsize",
+                "1500k",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(path),
+    );
+    probe_media(paths(), path).unwrap()
+}
+
+#[tokio::test]
+async fn default_quality_never_outgrows_a_compressed_source() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("compressed.mp4");
+    let source = compressed(&path);
+    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+        let settings = ExportSettings {
+            codec,
+            ..Default::default()
+        };
+        let estimate = estimate_export(&source, &settings, caps()).unwrap();
+        let size = export(&path, settings).await.size_bytes;
+        eprintln!("{codec:?}: {} -> {size} bytes", source.size_bytes);
+        assert!(size <= source.size_bytes);
+        let range = estimate.estimated_bytes_min.unwrap()..=estimate.estimated_bytes_max.unwrap();
+        assert!(range.contains(&size), "{size} outside {range:?}");
+    }
+}
+
+#[tokio::test]
+async fn fit_stays_well_below_a_roomy_limit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("compressed.mp4");
+    let source = compressed(&path);
+    for max_quality in [false, true] {
+        let settings = fit(50, max_quality);
+        let estimate = estimate_export(&source, &settings, caps()).unwrap();
+        let size = export(&path, settings).await.size_bytes;
+        eprintln!("{} -> {size} bytes", source.size_bytes);
+        assert!(size < source.size_bytes * 7 / 2);
+        // The estimate shows the expected size, not the limit.
+        assert!(size.abs_diff(estimate.estimated_bytes) < estimate.estimated_bytes / 5);
+    }
+}
+
 fn tracks(mix_down: bool) -> AudioSelection {
     AudioSelection::Tracks {
         audio_indices: vec![0, 1],

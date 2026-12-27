@@ -64,10 +64,10 @@ An independent verification suite passes with zero manual judgement:
   - **Color / HDR** (auto-switches to SDR tone-mapping with a clear note when 8-bit H.264 cannot preserve HDR)
   - Top-level **"Match Source"** reset button; **Presets and Batch Queue items store `Match Source` per field** so presets adapt dynamically to any source resolution/fps/crop.
 - **Presets & Rate Control (Q16, Q17):**
-  - **Codec-focused Presets** (built-in + user-saved JSON): *Match Source — H.264 High*, *Match Source — Compact HEVC*, *Web 1080p H.264*, *Compact AV1*, *ProRes 422*, plus user-created custom presets.
+  - **Codec-focused Presets** (built-in + user-saved JSON): *Match Source — H.264*, *Match Source — Compact HEVC*, *Web 1080p H.264*, *Compact AV1*, *ProRes 422*, plus user-created custom presets.
   - **3 Rate-Control Modes:**
-    1. **Quality:** Non-technical stops/slider (*Low / Balanced / High / Near-Lossless*).
-    2. **Fit to Size:** Custom MB input + menu of common sizes (`10 / 25 / 50 / 100 / 500 MB`). Enforces strict **decimal MB** (`target_mb * 1,000,000` bytes). Reserves 128 kbps AAC stereo (or source bitrate if lower), automatically stepping down to 96k/64k only if audio exceeds 25% of total budget. Includes calibrated safety margin + automatic post-encode size-check backoff retry so output is guaranteed `< target_bytes`.
+    1. **Quality:** Non-technical stops/slider (*Low / Balanced / High / Near-Lossless*). *Balanced* is the default. *Low* and *Balanced* stay within the source's size unless the resolution or frame rate is raised. *High* and *Near-Lossless* may exceed it, with a warning.
+    2. **Fit to Size:** Custom MB input + menu of common sizes (`10 / 25 / 50 / 100 / 500 MB`). Enforces strict **decimal MB** (`target_mb * 1,000,000` bytes). Reserves 128 kbps AAC stereo (or source bitrate if lower), automatically stepping down to 96k/64k only if audio exceeds 25% of total budget. Includes calibrated safety margin + automatic post-encode size-check backoff retry so output is guaranteed `< target_bytes`. The limit is a maximum, not a goal: bitrate stops at a measured multiple of the source's bits per pixel.
     3. **Target Bitrate:** Explicit `Mbps` control, with a warning when the bitrate may look soft.
   - **Live Green / Amber / Red Viability Feedback in Fit-to-Size** (recalculates live as trim handles move):
     - **Green:** Comfortable bits-per-pixel for codec/resolution/fps.
