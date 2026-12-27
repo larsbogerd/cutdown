@@ -78,12 +78,14 @@ impl VideoCodec {
     }
     /// The requested container, or this codec's default if they can't be combined.
     pub fn container(self, requested: ContainerFormat) -> ContainerFormat {
-        use ContainerFormat::*;
-        match (self, requested) {
-            (Self::ProRes, _) => Mov,
-            (Self::H264 | Self::Hevc, Webm) => Mp4,
-            (Self::Vp9, Mp4 | Mov) => Webm,
-            _ => requested,
+        if requested.codecs().contains(&self) {
+            return requested;
+        }
+        // Older presets and callers may still request an incompatible pair.
+        match self {
+            Self::ProRes => ContainerFormat::Mov,
+            Self::Vp9 => ContainerFormat::Webm,
+            Self::H264 | Self::Hevc | Self::Av1 => ContainerFormat::Mp4,
         }
     }
 }
@@ -97,6 +99,18 @@ pub enum ContainerFormat {
     Webm,
 }
 impl ContainerFormat {
+    /// Supported video codecs in picker order, preferred fallback first.
+    pub fn codecs(self) -> &'static [VideoCodec] {
+        use VideoCodec::*;
+        match self {
+            Self::Mp4 => &[H264, Hevc, Av1],
+            Self::Webm => &[Vp9, Av1],
+            // FFmpeg's MOV muxer rejects AV1.
+            Self::Mov => &[H264, Hevc, ProRes],
+            Self::Mkv => &[H264, Hevc, Vp9, Av1],
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",

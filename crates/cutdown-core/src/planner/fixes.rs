@@ -119,10 +119,12 @@ fn candidates(
         rates.push((2, COST_HALVE_FPS, Some(FixChange::Fps(fps))));
     }
     let mut codecs = vec![(0, 0, None)];
-    if matches!(s.codec, VideoCodec::H264 | VideoCodec::Vp9) {
+    let allowed = current.container.codecs();
+    if allowed.contains(&VideoCodec::Hevc) && matches!(s.codec, VideoCodec::H264 | VideoCodec::Vp9)
+    {
         codecs.push((1, COST_HEVC, Some(FixChange::Codec(VideoCodec::Hevc))));
     }
-    if s.codec != VideoCodec::Av1 {
+    if allowed.contains(&VideoCodec::Av1) && s.codec != VideoCodec::Av1 {
         codecs.push((2, COST_AV1, Some(FixChange::Codec(VideoCodec::Av1))));
     }
     let mut mixes = vec![(0, 0, None)];

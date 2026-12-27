@@ -12,44 +12,34 @@ pub struct Preset {
 pub fn built_in_presets() -> Vec<Preset> {
     use VideoCodec::*;
     [
-        ("Match Source — H.264", ExportSettings::default()),
+        ("Everyday sharing", ExportSettings::default()),
         (
-            "Match Source — Compact HEVC",
+            "Smaller MP4",
             ExportSettings {
                 codec: Hevc,
-                rate_control: RateControl::Quality(QualityStop::Balanced),
                 ..Default::default()
             },
         ),
         (
-            "Web 1080p H.264",
+            "Fit under 10 MB",
             ExportSettings {
-                resolution: Resolution::Custom(Dimensions {
-                    width: 1920,
-                    height: 1080,
-                }),
+                rate_control: RateControl::FitToSize {
+                    target_mb: 10.0,
+                    max_quality: false,
+                },
                 ..Default::default()
             },
         ),
         (
-            "Compact AV1",
-            ExportSettings {
-                codec: Av1,
-                rate_control: RateControl::Quality(QualityStop::Balanced),
-                ..Default::default()
-            },
-        ),
-        (
-            "Web — Compact WebM",
+            "Web playback",
             ExportSettings {
                 codec: Vp9,
                 container: ContainerFormat::Webm,
-                rate_control: RateControl::Quality(QualityStop::Balanced),
                 ..Default::default()
             },
         ),
         (
-            "ProRes 422",
+            "Video editing",
             ExportSettings {
                 codec: ProRes,
                 container: ContainerFormat::Mov,
@@ -75,13 +65,17 @@ pub fn load_presets(file: &Path) -> Result<Vec<Preset>> {
 }
 pub fn save_preset(file: &Path, mut preset: Preset) -> Result<()> {
     preset.name = preset.name.trim().to_owned();
-    if preset.name.is_empty() || built_in_presets().iter().any(|p| p.name == preset.name) {
+    let mut list = load_presets(file)?;
+    // A user could have saved this name before it became a built-in.
+    let existing = list.iter_mut().find(|p| p.name == preset.name);
+    if preset.name.is_empty()
+        || (existing.is_none() && built_in_presets().iter().any(|p| p.name == preset.name))
+    {
         return Err(CutdownError::new(
             "Choose a preset name that isn't already built in.",
         ));
     }
-    let mut list = load_presets(file)?;
-    if let Some(old) = list.iter_mut().find(|p| p.name == preset.name) {
+    if let Some(old) = existing {
         *old = preset;
     } else {
         list.push(preset);
@@ -105,35 +99,36 @@ mod tests {
     #[test]
     fn builtins() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 6);
-        assert_eq!(presets[0].name, "Match Source — H.264");
-        assert_eq!(presets[0].settings, ExportSettings::default());
-        assert_eq!(
-            presets[0].settings.rate_control,
-            RateControl::Quality(QualityStop::Balanced)
-        );
-        assert_eq!(presets[4].name, "Web — Compact WebM");
-        assert_eq!(
-            presets[4].settings,
-            ExportSettings {
-                codec: VideoCodec::Vp9,
-                container: ContainerFormat::Webm,
-                resolution: Resolution::MatchSource,
-                fps: Fps::MatchSource,
-                rate_control: RateControl::Quality(QualityStop::Balanced),
-                hardware_acceleration: true,
-                ..Default::default()
-            }
-        );
-        assert_eq!(presets[5].settings.container, ContainerFormat::Mov);
-        assert_eq!(presets[5].name, "ProRes 422");
-        // No preset may ask for a combination that the planner would change.
-        assert!(
-            presets
-                .iter()
-                .all(|p| p.settings.codec.container(p.settings.container) == p.settings.container)
-        );
-        assert!(presets.iter().all(|p|matches!(&p.settings.audio,AudioSelection::Tracks{track_mode:AudioTrackMode::First,audio_indices,..} if audio_indices.is_empty())));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/formats.json")).unwrap();
+        let expected: Vec<Preset> = serde_json::from_value(fixture["presets"].clone()).unwrap();
+        assert_eq!(presets, expected);
+        let defaults: ExportSettings = serde_json::from_value(fixture["defaults"].clone()).unwrap();
+        assert_eq!(presets[0].settings, defaults);
+        for preset in presets {
+            let s = preset.settings;
+            assert_eq!(s.codec.container(s.container), s.container);
+        }
+    }
+
+    #[test]
+    fn legacy_custom_presets_load_without_rewriting_them() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("presets.json");
+        let data = r#"[{"name":"Smaller MP4","settings":{"codec":"av1","container":"mov"}}]"#;
+        fs::write(&file, data).unwrap();
+        let loaded = load_presets(&file).unwrap();
+        assert_eq!(loaded[0].name, "Smaller MP4");
+        let s = &loaded[0].settings;
+        assert_eq!(s.codec, VideoCodec::Av1);
+        assert_eq!(s.codec.container(s.container), ContainerFormat::Mp4);
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+        let mut edited = loaded[0].clone();
+        edited.settings.container = ContainerFormat::Mp4;
+        save_preset(&file, edited.clone()).unwrap();
+        assert_eq!(load_presets(&file).unwrap(), [edited.clone()]);
+        assert!(delete_preset(&file, &edited.name).unwrap());
+        assert!(save_preset(&file, edited).is_err());
     }
     #[test]
     fn json_roundtrip_edit_delete() {

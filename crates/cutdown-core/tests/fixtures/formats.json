@@ -1,0 +1,38 @@
+{
+  "codecs": {
+    "mp4": ["h264", "hevc", "av1"],
+    "webm": ["vp9", "av1"],
+    "mov": ["h264", "hevc", "proRes"],
+    "mkv": ["h264", "hevc", "vp9", "av1"]
+  },
+  "defaults": {
+    "trimIn": 0,
+    "trimOut": null,
+    "crop": null,
+    "resolution": "matchSource",
+    "fps": "matchSource",
+    "codec": "h264",
+    "container": "mp4",
+    "proResProfile": "standard",
+    "rateControl": { "quality": "balanced" },
+    "hdrHandling": "matchSource",
+    "audio": {
+      "tracks": {
+        "audioIndices": [],
+        "trackMode": "first",
+        "mixDown": true,
+        "sampleRate": "matchSource",
+        "channels": "matchSource",
+        "bitrateKbps": null
+      }
+    },
+    "hardwareAcceleration": true
+  },
+  "presets": [
+    { "name": "Everyday sharing", "settings": {} },
+    { "name": "Smaller MP4", "settings": { "codec": "hevc" } },
+    { "name": "Fit under 10 MB", "settings": { "rateControl": { "fitToSize": { "targetMb": 10, "maxQuality": false } } } },
+    { "name": "Web playback", "settings": { "container": "webm", "codec": "vp9" } },
+    { "name": "Video editing", "settings": { "container": "mov", "codec": "proRes" } }
+  ]
+}
