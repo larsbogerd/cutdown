@@ -81,6 +81,10 @@ fn high_bitrate_sources_use_hardware_just_below_the_source() {
             assert_eq!(p.estimate.encoder, codec.software_encoder());
             assert!(args(&p, 1).contains("-crf 18 -maxrate:v 4"));
             assert!(!p.outgrew_source(u64::MAX));
+            // On high-bitrate sources, CPU MatchSource is allowed up to the source cap (or 0.4 bpp).
+            if let Some(max_bps) = p.estimate.max_video_bps {
+                assert!(max_bps > 45_000_000, "{max_bps}");
+            }
         }
         // Hardware can't hold a bitrate on very short clips.
         for (trim_out, encoder) in [(3.9, codec.software_encoder()), (4.0, encoder)] {
