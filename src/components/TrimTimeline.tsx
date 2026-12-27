@@ -48,6 +48,7 @@ interface TrimTimelineProps {
   onSetOut: () => void;
   onSplitAtPlayhead: () => void;
   onZoomChange: (nextZoom: number) => void;
+  onTrackWidthChange?: (widthPx: number) => void;
   onSeek: (time: number) => void;
   onEditDrag: (active: boolean) => void;
   onTrimChange: (nextIn: number, nextOut: number | null) => void;
@@ -98,6 +99,7 @@ export function TrimTimeline({
   onSetOut,
   onSplitAtPlayhead,
   onZoomChange,
+  onTrackWidthChange,
   onSeek,
   onEditDrag,
   onTrimChange,
@@ -281,6 +283,10 @@ export function TrimTimeline({
     const scrollEl = scrollRef.current;
     if (scrollEl) setViewportWidth(scrollEl.clientWidth - TRACK_PADDING_PX * 2);
   }, []);
+
+  useLayoutEffect(() => {
+    onTrackWidthChange?.(viewportWidth * zoom);
+  }, [viewportWidth, zoom, onTrackWidthChange]);
 
   // Refresh zoomed filmstrip on container resize or clip change
   useEffect(() => {

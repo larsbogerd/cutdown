@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { resolvePlaybackStart } from "./lib/playback";
 import { playExportSound } from "./lib/exportSound";
 import {
   syncClipHistory,
@@ -164,6 +165,7 @@ export default function App() {
   const [shuttleRate, setShuttleRate] = useState(0);
   const [loopTrimRange, setLoopTrimRange] = useState(true);
   const [timelineZoom, setTimelineZoom] = useState(1);
+  const [trackWidthPx, setTrackWidthPx] = useState(0);
   const [cropMode, setCropMode] = useState(false);
   const [cropAspect, setCropAspect] = useState<CropAspectPreset>("free");
   const [customCropAspectRatio, setCustomCropAspectRatio] = useState<
@@ -995,6 +997,8 @@ export default function App() {
       settings.trimIn,
       clampedOut >= clipDuration - 1e-4 ? null : clampedOut
     );
+    // Set Out rounds down. Stay on that boundary even late in the frame.
+    if (currentTime > clampedOut) seekTo(clampedOut);
   }, [
     media,
     frameDuration,
@@ -1002,35 +1006,46 @@ export default function App() {
     settings.trimIn,
     currentTime,
     handleTrimChange,
+    seekTo,
+  ]);
+
+  const stopPlayback = useCallback(() => {
+    setPlaying(false);
+    setShuttleRate(0);
+  }, []);
+
+  const playForward = useCallback((rate: number) => {
+    if (!media || !preview?.ready) return;
+    // Increasing shuttle speed during playback should leave the playhead alone.
+    if (!playing || shuttleRate < 0) {
+      const start = resolvePlaybackStart({
+        currentTime, trimIn, trimOut, duration: clipDuration, frameDuration, trackWidthPx,
+      });
+      if (start !== currentTime) seekTo(start);
+    }
+    setShuttleRate(rate);
+    setPlaying(true);
+  }, [
+    media, preview?.ready, playing, shuttleRate, currentTime, trimIn, trimOut,
+    clipDuration, frameDuration, trackWidthPx, seekTo,
   ]);
 
   const handleTogglePlay = useCallback(() => {
-    if (!media || !preview?.ready) return;
-    setShuttleRate(0);
-    setPlaying((wasPlaying) => {
-      if (
-        !wasPlaying &&
-        trimOut > trimIn &&
-        (currentTime < trimIn || currentTime >= trimOut - 0.02)
-      ) {
-        seekTo(trimIn);
-      }
-      return !wasPlaying;
-    });
-  }, [media, preview?.ready, trimIn, trimOut, currentTime, seekTo]);
+    if (playing) stopPlayback();
+    else playForward(0);
+  }, [playing, stopPlayback, playForward]);
 
   const handleStepFrame = useCallback(
     (deltaFrames: number) => {
       if (!media) return;
-      setPlaying(false);
-      setShuttleRate(0);
+      stopPlayback();
       const fps = frameDuration > 0 ? 1 / frameDuration : 60;
       const currentFrame = Math.floor(currentTime * fps + 1e-4);
       const maxFrame = Math.max(0, Math.floor(clipDuration * fps) - 1);
       const nextFrame = Math.max(0, Math.min(maxFrame, currentFrame + deltaFrames));
       seekTo(nextFrame / fps);
     },
-    [media, currentTime, clipDuration, frameDuration, seekTo]
+    [media, currentTime, clipDuration, frameDuration, seekTo, stopPlayback]
   );
 
   const handleJumpSeconds = useCallback(
@@ -1363,18 +1378,12 @@ export default function App() {
         case "k":
         case "K":
           e.preventDefault();
-          setPlaying(false);
-          setShuttleRate(0);
+          stopPlayback();
           break;
         case "l":
         case "L":
           e.preventDefault();
-          if (preview?.ready) {
-            setShuttleRate((prev) =>
-              prev <= 0 ? 1 : prev === 1 ? 2 : prev === 2 ? 4 : 4
-            );
-            setPlaying(true);
-          }
+          playForward(shuttleRate <= 0 ? 1 : Math.min(shuttleRate * 2, 4));
           break;
         case "j":
         case "J":
@@ -1404,6 +1413,9 @@ export default function App() {
     handleOpenClip,
     handleCloseClip,
     handleTogglePlay,
+    playForward,
+    stopPlayback,
+    shuttleRate,
     handleSetIn,
     handleSetOut,
     handleRequestSplit,
@@ -2039,7 +2051,7 @@ export default function App() {
               isDragOver={dragOverTarget === "monitor"}
               onOpenClip={() => void handleOpenClip()}
               onTimeUpdate={setCurrentTime}
-              onPlayingChange={setPlaying}
+              onStop={stopPlayback}
               onToggleCropMode={handleToggleCropMode}
               onEditDrag={setEditDragging}
               onCropChange={handleCropChange}
@@ -2077,9 +2089,9 @@ export default function App() {
             onSetOut={handleSetOut}
             onSplitAtPlayhead={handleRequestSplit}
             onZoomChange={setTimelineZoom}
+            onTrackWidthChange={setTrackWidthPx}
             onSeek={(t) => {
-              setPlaying(false);
-              setShuttleRate(0);
+              if (shuttleRate < 0) stopPlayback();
               seekTo(t);
             }}
             onEditDrag={setEditDragging}
