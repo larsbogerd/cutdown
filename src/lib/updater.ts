@@ -27,7 +27,7 @@ export type UpdaterState =
   | { status: "restarting"; version: string }
   | { status: "error"; phase: "check" | "install" | "restart"; message: string };
 
-const BROWSER_VERSION = "0.2.3";
+const BROWSER_VERSION = "0.3.0";
 const CHECK_TIMEOUT_MS = 20_000;
 /** Progress step when the server does not report the download size. */
 const UNSIZED_STEP_BYTES = 1_000_000;

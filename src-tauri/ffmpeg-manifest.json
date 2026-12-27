@@ -7,8 +7,8 @@
   "platforms": {
     "macos-aarch64": {
       "file": "cutdown-ffmpeg-9.1-1-macos-aarch64.tar.xz",
-      "size": 21358560,
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 21358548,
+      "sha256": "ac93ad0c3c8bcb55ca63e59de404d0245b905f62528c6d7bb7cf2d6e4c4ddcd7",
       "files": {
         "ffmpeg": {
           "size": 66848272,
@@ -22,8 +22,8 @@
     },
     "windows-x86_64": {
       "file": "cutdown-ffmpeg-9.1-1-windows-x86_64.tar.xz",
-      "size": 51947800,
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 51947792,
+      "sha256": "7b6ae4a4482cd03b8dbf45b99fbfd533070bf013aba424badf30883fa5d86f51",
       "files": {
         "ffmpeg": {
           "size": 172224512,
@@ -37,8 +37,8 @@
     },
     "linux-x86_64": {
       "file": "cutdown-ffmpeg-9.1-1-linux-x86_64.tar.xz",
-      "size": 56199264,
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 56199260,
+      "sha256": "0f949fa106687419f49d39d470215ad72afe77566e69a0704ca3e31e1718dcfe",
       "files": {
         "ffmpeg": {
           "size": 179052144,
