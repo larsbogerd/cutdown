@@ -108,6 +108,16 @@ impl BatchQueue {
         item.status = QueueItemStatus::Pending;
         Ok(())
     }
+    /// Shows the format found for a job that matches its source, once it is known.
+    pub fn set_matched_format(&mut self, id: u64, matched: &ExportSettings) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id)
+            && item.settings.match_format
+        {
+            item.settings.codec = matched.codec;
+            item.settings.container = matched.container;
+            item.settings.pro_res_profile = matched.pro_res_profile;
+        }
+    }
     pub fn next_pending(&self) -> Option<&QueueItem> {
         if self
             .items
@@ -188,6 +198,36 @@ mod tests {
         assert_eq!(q.next_pending().unwrap().settings.trim_in, 3.0);
         q.remove(ids[1]).unwrap();
         assert_eq!(q.items()[0].settings, Default::default());
+    }
+
+    #[test]
+    fn matched_formats_differ_per_job_and_leave_fixed_ones_alone() {
+        let mut q = BatchQueue::default();
+        let template = ExportSettings {
+            match_format: true,
+            ..Default::default()
+        };
+        let ids = q.bulk_add(["a".into(), "b".into()], &template);
+        let fixed = q.add("c".into(), Default::default());
+        let mov = ExportSettings {
+            codec: VideoCodec::Hevc,
+            container: ContainerFormat::Mov,
+            trim_in: 9.0,
+            ..Default::default()
+        };
+        q.set_matched_format(ids[0], &mov);
+        q.set_matched_format(fixed, &mov);
+        q.set_matched_format(99, &mov);
+        assert_eq!(
+            q.items()[0].settings,
+            ExportSettings {
+                match_format: true,
+                trim_in: 0.0,
+                ..mov
+            }
+        );
+        assert_eq!(q.items()[1].settings, template);
+        assert_eq!(q.items()[2].settings, Default::default());
     }
 
     #[test]

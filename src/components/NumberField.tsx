@@ -15,6 +15,9 @@ export interface NumberFieldProps {
   /** Shown inside the field, after the number. */
   unit?: string;
   className?: string;
+  inputClassName?: string;
+  /** Dragging sideways changes the number. Without it, dragging selects text. */
+  scrub?: boolean;
   "aria-label"?: string;
   formatValue?: (val: number) => string;
 }
@@ -30,6 +33,8 @@ export function NumberField({
   disabled = false,
   unit,
   className = "",
+  inputClassName = "",
+  scrub = true,
   "aria-label": ariaLabel,
   formatValue,
 }: NumberFieldProps) {
@@ -39,6 +44,10 @@ export function NumberField({
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => format(value));
   const skipNextBlurRef = useRef(false);
+  /** Typed since the last commit. An untouched field keeps following `value`. */
+  const typedRef = useRef(false);
+  /** True from the press that focuses a field without `scrub` until its release. */
+  const clickFocusedRef = useRef(false);
   const dragRef = useRef<{
     startX: number;
     startValue: number;
@@ -47,7 +56,7 @@ export function NumberField({
   } | null>(null);
 
   useEffect(() => {
-    if (!focused) {
+    if (!focused || !typedRef.current) {
       setDraft(format(value));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -71,7 +80,8 @@ export function NumberField({
 
   const commitDraft = () => {
     // Leaving a field untouched must not rewrite a value it shows rounded.
-    if (draft === format(value)) return;
+    if (!typedRef.current || draft === format(value)) return;
+    typedRef.current = false;
     const parsed = parseDraft();
     if (parsed === null) {
       setDraft(format(value));
@@ -99,7 +109,8 @@ export function NumberField({
         value={draft}
         aria-label={ariaLabel}
         onPointerDown={(e) => {
-          if (focused || disabled || e.button !== 0) return;
+          clickFocusedRef.current = !scrub && !focused;
+          if (!scrub || focused || disabled || e.button !== 0) return;
           // Wait for the release to tell a click (type) from a drag (change).
           e.preventDefault();
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -126,17 +137,30 @@ export function NumberField({
           }
         }}
         onPointerUp={endDrag}
+        onMouseUp={(e) => {
+          // The first click selects the number, unless it dragged over a part.
+          const { selectionStart, selectionEnd } = e.currentTarget;
+          if (clickFocusedRef.current && selectionStart === selectionEnd) {
+            // Otherwise WebKit puts the cursor back after this.
+            e.preventDefault();
+            e.currentTarget.select();
+          }
+          clickFocusedRef.current = false;
+        }}
         onPointerCancel={endDrag}
         onFocus={(e) => {
           setFocused(true);
+          typedRef.current = false;
           setDraft(format(value));
-          e.currentTarget.select();
+          if (!clickFocusedRef.current) e.currentTarget.select();
         }}
         onChange={(e) => {
+          typedRef.current = true;
           setDraft(e.target.value);
         }}
         onBlur={() => {
           setFocused(false);
+          clickFocusedRef.current = false;
           if (skipNextBlurRef.current) {
             skipNextBlurRef.current = false;
             return;
@@ -159,13 +183,14 @@ export function NumberField({
             const next = clamp(
               (parseDraft() ?? value) + direction * step * (e.shiftKey ? 10 : 1)
             );
+            typedRef.current = false;
             onCommit(next);
             setDraft(format(next));
           }
         }}
         className={`well w-full pl-2 ${unit ? "pr-10" : "pr-2"} ${
-          focused ? "cursor-text" : "cursor-ew-resize"
-        }`}
+          focused || !scrub ? "cursor-text" : "cursor-ew-resize"
+        } ${inputClassName}`}
       />
       {unit && (
         <span className="absolute right-2 top-1.5 leading-4 text-ui text-ink-3 pointer-events-none">

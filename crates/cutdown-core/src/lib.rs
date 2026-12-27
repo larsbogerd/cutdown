@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub mod error;
 pub mod ffmpeg;
+pub mod match_source;
 pub mod model;
 pub mod naming;
 pub mod planner;
@@ -14,6 +15,7 @@ pub mod runner;
 pub use capabilities::{HardwareCapabilities, ToneMapStrategy, probe_capabilities};
 pub use error::{CutdownError, ErrorKind, Result};
 pub use ffmpeg::FfmpegPaths;
+pub use match_source::match_source_format;
 pub use model::*;
 pub use planner::{ExportPlan, estimate_export, plan_export};
 pub use probe::{MediaInfo, probe_media};

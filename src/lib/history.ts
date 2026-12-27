@@ -73,6 +73,26 @@ export function redo(history: EditHistory): EditHistory {
   };
 }
 
+/**
+ * Rewrite the settings in every snapshot without adding an edit, for values that
+ * follow from the clip and only became known after it was opened.
+ */
+export function mapSettings(
+  history: EditHistory,
+  change: (settings: ExportSettings) => ExportSettings
+): EditHistory {
+  const map = (snapshot: EditSnapshot) => {
+    const settings = change(snapshot.settings);
+    return settings === snapshot.settings ? snapshot : { ...snapshot, settings };
+  };
+  return {
+    past: history.past.map(map),
+    present: map(history.present),
+    future: history.future.map(map),
+    transaction: history.transaction && map(history.transaction),
+  };
+}
+
 // A probe returns a fresh object for each open or queue load, even for the
 // same path. Closing the clip drops both stacks and any unfinished drag.
 export interface ClipHistory {

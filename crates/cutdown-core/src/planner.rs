@@ -42,8 +42,18 @@ pub struct ExportPlan {
     ceiling: Option<u64>,
     /// Quality: video bitrate that keeps the export from outgrowing the source.
     quality_cap: Option<u64>,
+    /// Match source: the size this part of the source has itself.
+    source_bytes: Option<u64>,
 }
 impl ExportPlan {
+    fn matches_source(&self) -> bool {
+        self.rate_control == RateControl::Quality(QualityStop::MatchSource)
+    }
+    /// The encoder divides a bitrate over the clip instead of holding a quality
+    /// level, so a short sample can only estimate how the full export will look.
+    pub fn follows_bitrate(&self) -> bool {
+        self.estimate.video_bps.is_some() || self.quality_cap_as_bitrate().is_some()
+    }
     pub fn is_hardware(&self) -> bool {
         self.estimate.encoder != self.codec.software_encoder()
     }
@@ -53,10 +63,15 @@ impl ExportPlan {
     pub fn codec(&self) -> VideoCodec {
         self.codec
     }
+    /// Hardware overshoots its bitrate on some clips. The CPU holds its limit.
+    pub(crate) fn outgrew_source(&self, size: u64) -> bool {
+        self.is_hardware() && self.source_bytes.is_some_and(|source| size > source)
+    }
     pub(crate) fn backoff(&mut self, total: u64, video: u64) -> Result<()> {
         let t = self
             .estimate
             .target_bytes
+            .or(self.source_bytes)
             .ok_or_else(CutdownError::infeasible)?;
         let b = self
             .estimate
@@ -89,6 +104,10 @@ impl ExportPlan {
         self.estimate.encoder = cpu.into();
         self.device = None;
         self.constant_bit_rate = false;
+        if self.matches_source() {
+            // The CPU can hold a quality level below the same limit.
+            self.estimate.video_bps = None;
+        }
         if self.estimate.target_bytes.is_some() {
             self.passes = match self.codec {
                 VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Vp9 => 2,
@@ -193,6 +212,7 @@ fn audio_outputs(
     duration_us: u64,
     target: Option<u64>,
     opus: bool,
+    match_source: bool,
 ) -> Result<Vec<AudioOutput>> {
     let AudioSelection::Tracks {
         audio_indices,
@@ -258,14 +278,21 @@ fn audio_outputs(
         } else {
             128_000
         };
-        let mut bps = bitrate_kbps.map_or(usual, |kbps| u64::from(kbps) * 1000);
+        let known = indices
+            .iter()
+            .filter_map(|&i| m.audio_tracks[i].bitrate)
+            .max();
+        let auto = match known {
+            // AAC allows no more than six bits per sample.
+            Some(known) if match_source && !opus => known
+                .clamp(usual, 320_000)
+                .min(6 * u64::from(rate) * u64::from(channels)),
+            _ => usual,
+        };
+        let mut bps = bitrate_kbps.map_or(auto, |kbps| u64::from(kbps) * 1000);
         if target.is_some() {
             bps = bps.min(usual);
-            if let Some(known) = indices
-                .iter()
-                .filter_map(|&i| m.audio_tracks[i].bitrate)
-                .max()
-            {
+            if let Some(known) = known {
                 bps = bps.min(known);
             }
         }
@@ -353,34 +380,42 @@ fn overhead_rate(fps: Rational, tracks: usize, container: ContainerFormat) -> u6
             0
         }
 }
+/// What Match source needs to know about the source to pick an encoder.
+#[derive(Clone, Copy)]
+struct SourceMatch {
+    /// The source bitrate is known, so hardware doesn't need a quality mode.
+    known: bool,
+    /// That bitrate is high enough for a hardware encoder to look the same.
+    roomy: bool,
+}
 fn choose_encoder(
     s: &ExportSettings,
     caps: &HardwareCapabilities,
     hdr: bool,
     mode: RateControl,
+    source: SourceMatch,
 ) -> Result<String> {
-    if s.hardware_acceleration
-        && !matches!(
-            mode,
-            RateControl::FitToSize {
-                max_quality: true,
-                ..
-            }
-        )
-    {
+    let cpu = s.codec.software_encoder();
+    let prores = s.codec == VideoCodec::ProRes;
+    let (hardware, needs_quality) = match mode {
+        RateControl::Quality(QualityStop::MatchSource) => {
+            (source.roomy || !caps.supports(cpu), !source.known)
+        }
+        RateControl::Quality(_) => (true, !prores),
+        RateControl::FitToSize { max_quality, .. } => (!max_quality, false),
+        RateControl::TargetBitrate { .. } => (true, false),
+    };
+    if s.hardware_acceleration && hardware {
         for family in ["videotoolbox", "nvenc", "amf", "qsv", "vaapi"] {
             let name = format!("{}_{family}", s.codec.name());
             if let Some(info) = caps.encoders.get(&name)
-                && (!hdr || s.codec == VideoCodec::ProRes || info.main10)
-                && (s.codec == VideoCodec::ProRes
-                    || !matches!(mode, RateControl::Quality(_))
-                    || info.quality)
+                && (!hdr || prores || info.main10)
+                && (!needs_quality || info.quality)
             {
                 return Ok(name);
             }
         }
     }
-    let cpu = s.codec.software_encoder();
     if caps.supports(cpu) {
         Ok(cpu.into())
     } else {
@@ -390,6 +425,37 @@ fn choose_encoder(
         )))
     }
 }
+/// ProRes has no other rate control than its profile.
+fn rate_mode(s: &ExportSettings) -> RateControl {
+    if s.codec == VideoCodec::ProRes {
+        RateControl::default()
+    } else {
+        s.rate_control
+    }
+}
+fn preserves_hdr(m: &MediaInfo, s: &ExportSettings) -> bool {
+    m.video.is_hdr && s.hdr_handling != HdrHandling::ToneMapSdr && s.codec != VideoCodec::H264
+}
+/// Whether this FFmpeg can write the chosen codec and container at all.
+pub(crate) fn can_encode(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> bool {
+    let hdr = preserves_hdr(m, s);
+    let has_audio = match &s.audio {
+        AudioSelection::Mute => false,
+        AudioSelection::Tracks {
+            track_mode: AudioTrackMode::Explicit,
+            audio_indices,
+            ..
+        } => !audio_indices.is_empty(),
+        AudioSelection::Tracks { .. } => !m.audio_tracks.is_empty(),
+    };
+    let source = SourceMatch {
+        known: SourceRate::new(m).is_some(),
+        roomy: true,
+    };
+    (!m.video.is_hdr || hdr || caps.tone_map != ToneMapStrategy::Unavailable)
+        && (s.container != ContainerFormat::Webm || !has_audio || caps.supports("libopus"))
+        && choose_encoder(s, caps, hdr, rate_mode(s), source).is_ok()
+}
 
 /// Estimates include blocked plans so the inspector can show actionable fixes.
 pub fn estimate_export(
@@ -397,15 +463,18 @@ pub fn estimate_export(
     s: &ExportSettings,
     caps: &HardwareCapabilities,
 ) -> Result<ExportEstimate> {
-    let plan = resolve(media, s, caps)?;
-    Ok(fixes::advise(plan, media, s, caps))
+    let (s, note) = match_source_format(media, s, caps);
+    let mut plan = resolve(media, &s, caps)?;
+    plan.estimate.notes.extend(note.map(Into::into));
+    Ok(fixes::advise(plan, media, &s, caps))
 }
 pub fn plan_export(
     media: &MediaInfo,
     s: &ExportSettings,
     caps: &HardwareCapabilities,
 ) -> Result<ExportPlan> {
-    let plan = resolve(media, s, caps)?;
+    let (s, _) = match_source_format(media, s, caps);
+    let plan = resolve(media, &s, caps)?;
     if plan.estimate.viability == ViabilityLevel::Red {
         return Err(CutdownError::infeasible());
     }
@@ -445,13 +514,9 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let mut notes = Vec::new();
     let prores = s.codec == VideoCodec::ProRes;
     let container = s.codec.container(s.container);
-    let mode = if prores {
-        RateControl::default()
-    } else {
-        s.rate_control
-    };
-    let preserve_hdr =
-        m.video.is_hdr && s.hdr_handling != HdrHandling::ToneMapSdr && s.codec != VideoCodec::H264;
+    let mode = rate_mode(s);
+    let match_source = mode == RateControl::Quality(QualityStop::MatchSource);
+    let preserve_hdr = preserves_hdr(m, s);
     if m.video.is_hdr && !preserve_hdr {
         if caps.tone_map == ToneMapStrategy::Unavailable {
             return Err(CutdownError::new(
@@ -480,7 +545,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         _ => None,
     };
     let opus = container == ContainerFormat::Webm;
-    let audio = audio_outputs(m, &s.audio, duration_us, target, opus)?;
+    let audio = audio_outputs(m, &s.audio, duration_us, target, opus, match_source)?;
     if opus && !audio.is_empty() && !caps.supports("libopus") {
         return Err(CutdownError::new(
             "This FFmpeg build can't create Opus audio, which WebM needs. Remove the audio, or choose MP4 or MKV.",
@@ -491,10 +556,20 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         8192 + (u128::from(overhead) * u128::from(duration_us)).div_ceil(1_000_000) as u64;
     let fixed = audio_bytes(&audio, duration_us) + u128::from(overhead_bytes);
     let remaining = u128::from(target.unwrap_or(0)).saturating_sub(1 + fixed) as u64;
-    let encoder = choose_encoder(s, caps, preserve_hdr, mode)?;
-    let device = caps.encoders[&encoder].device.clone();
     let pixels = dimensions.width as f64 * dimensions.height as f64 * fps.as_f64();
     let moving = moving_pixels(m, dimensions, fps);
+    let source = SourceRate::new(m);
+    let source_cap = source
+        .as_ref()
+        .map(|source| source.quality_cap(pixels, fixed as f64 * 8.0 / duration));
+    let may_outgrow = |stop, cap| quality_bpp(s.codec, stop) * pixels * BUSY > cap;
+    let source_match = SourceMatch {
+        known: source.is_some(),
+        roomy: duration >= MATCH_HARDWARE_SECONDS
+            && source_cap.is_some_and(|cap| !may_outgrow(QualityStop::Balanced, cap)),
+    };
+    let encoder = choose_encoder(s, caps, preserve_hdr, mode, source_match)?;
+    let device = caps.encoders[&encoder].device.clone();
     let bpp = target.map(|_| remaining as f64 * 8.0 / duration / moving);
     let estimate = ExportEstimate {
         dimensions,
@@ -502,6 +577,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         duration_seconds: duration,
         encoder,
         video_bps: None,
+        max_video_bps: None,
         audio_bps: audio.iter().map(|a| a.bps).collect(),
         overhead_bytes,
         estimated_bytes: 0,
@@ -547,7 +623,6 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             filter
         })
     };
-    let source = SourceRate::new(m);
     let mut plan = ExportPlan {
         estimate,
         needs_scale,
@@ -573,6 +648,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         remaining,
         ceiling: None,
         quality_cap: None,
+        source_bytes: None,
     };
     if target.is_some() {
         let two_pass = matches!(
@@ -658,13 +734,27 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let video_bytes =
         |rate: f64| (u128::from(rate as u64) * u128::from(duration_us)).div_ceil(8_000_000);
     let total = |rate: f64| (fixed + video_bytes(rate)).min(u128::from(u64::MAX)) as u64;
-    if let (RateControl::Quality(stop), false) = (mode, prores) {
-        let cap = source
-            .as_ref()
-            .map(|source| source.quality_cap(pixels, fixed as f64 * 8.0 / duration));
+    if let (true, Some(source), Some(cap)) = (match_source, &source, source_cap) {
+        let limit = cap.min(moving * MATCH_MAX_BPP);
+        // Unlike the other stops, always hold the CPU to the limit.
+        plan.quality_cap = (s.codec != VideoCodec::Av1
+            || may_outgrow(QualityStop::MatchSource, cap))
+        .then_some((limit * duration / (duration + 1.0)) as u64);
+        if s.codec == VideoCodec::Vp9 {
+            plan.passes = 2;
+        }
+        if plan.is_hardware() {
+            let ceiling = source.fit_ceiling(m, crop, dimensions, fps, s.codec) as f64;
+            plan.estimate.video_bps = Some((limit * 0.95).min(ceiling) as u64);
+            plan.source_bytes = Some(total(cap / CAP_MARGIN));
+        }
+    }
+    if let (RateControl::Quality(stop), false, None) = (mode, prores, plan.estimate.video_bps) {
+        let cap = source_cap;
         let range = |stop| quality_range(s.codec, stop, pixels, source.as_ref(), cap);
-        if let Some(cap) = cap.filter(|_| is_capped(stop)) {
-            let may_outgrow = quality_bpp(s.codec, stop) * pixels * BUSY > cap;
+        if let Some(cap) = cap.filter(|_| matches!(stop, QualityStop::Low | QualityStop::Balanced))
+        {
+            let may_outgrow = may_outgrow(stop, cap);
             // VideoToolbox can't limit its quality mode. On busy clips a plain bitrate there
             // scored lower than the CPU at the same size, and it wastes space on easy ones.
             let cpu = s.codec.software_encoder();
@@ -687,6 +777,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         plan.estimate.estimated_bytes = total(typical);
         plan.estimate.estimated_bytes_min = Some(total(min));
         plan.estimate.estimated_bytes_max = Some(total(max));
+        plan.estimate.max_video_bps = Some(max as u64);
         if let Some(source) = &source {
             let source_bytes = source.total_bps * duration / 8.0;
             // Upscales and higher frame rates need more data anyway.
@@ -696,9 +787,19 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 typical > source.video_bps * 1.15
             };
             if pixels <= source.pixels * 1.05 && grows {
-                let smaller = [QualityStop::Balanced, QualityStop::Low]
-                    .into_iter()
-                    .filter(|&other| (other as usize) < stop as usize)
+                let stops = [
+                    QualityStop::MatchSource,
+                    QualityStop::Balanced,
+                    QualityStop::Low,
+                ];
+                // Every stop that promises to stay smaller, below the current one.
+                let below = match stops.iter().position(|&other| other == stop) {
+                    Some(current) => &stops[current + 1..],
+                    None => &stops,
+                };
+                let smaller = below
+                    .iter()
+                    .copied()
                     .find(|&other| total(range(other).2) as f64 <= source_bytes);
                 plan.estimate
                     .notes
@@ -759,7 +860,7 @@ impl SourceRate {
             .video_bps
             .min(self.total_bps - other_bps)
             .max(self.video_bps / 2.0);
-        video * 0.97 * (pixels / self.pixels).max(1.0)
+        video * CAP_MARGIN * (pixels / self.pixels).max(1.0)
     }
 
     /// Measured in docs/PHASE0_ENCODER_FINDINGS.md: the rate where VMAF levels off.
@@ -808,13 +909,23 @@ impl SourceRate {
     }
 }
 
-/// Low and Balanced promise not to outgrow the source. The higher stops only warn.
+/// These stops promise not to outgrow the source. The others only warn.
 fn is_capped(stop: QualityStop) -> bool {
-    matches!(stop, QualityStop::Low | QualityStop::Balanced)
+    matches!(
+        stop,
+        QualityStop::Low | QualityStop::Balanced | QualityStop::MatchSource
+    )
 }
 
 /// The busiest calibration footage needed almost twice the typical rate.
 const BUSY: f64 = 2.0;
+/// Match source: enough for any clip. Sources made for editing can use far more.
+const MATCH_MAX_BPP: f64 = 0.4;
+/// Match source: VideoToolbox starts high and spent almost three times its bitrate on
+/// shorter clips. They take the CPU a moment anyway.
+const MATCH_HARDWARE_SECONDS: f64 = 4.0;
+/// How far below the source a capped export stays.
+const CAP_MARGIN: f64 = 0.97;
 
 fn quality_bpp(codec: VideoCodec, stop: QualityStop) -> f64 {
     let efficiency = match codec {
@@ -823,7 +934,13 @@ fn quality_bpp(codec: VideoCodec, stop: QualityStop) -> f64 {
         VideoCodec::Av1 => 0.58,
         _ => 1.0,
     };
-    [0.045, 0.095, 0.145, 0.27][stop as usize] * efficiency
+    // Match source uses a lower CRF than High for HEVC. Four steps are 1.6 times the size.
+    let matched = if codec == VideoCodec::Hevc {
+        0.23
+    } else {
+        0.145
+    };
+    [0.045, 0.095, 0.145, 0.27, matched][stop as usize] * efficiency
 }
 
 /// Rough lowest, typical and highest video bitrate for a quality export.
@@ -857,6 +974,7 @@ fn quality_range(
 /// Only names a stop when its whole estimate stays below the source.
 fn bloat_note(source: &SourceRate, source_bytes: f64, smaller: Option<QualityStop>) -> String {
     let stop = match smaller {
+        Some(QualityStop::MatchSource) => "Match source, or ",
         Some(QualityStop::Balanced) => "Balanced, or ",
         Some(_) => "Low, or ",
         None => "",

@@ -42,12 +42,18 @@ import {
   formatTimeLeft,
   isHardwareEncoder,
   isOverSizeLimit,
+  matchSourceFormat,
   rationalToNumber,
   resolveSelectedAudioIndices,
   shortEncoderLabel,
   snapEvenFloor,
   snapEvenRound,
+  sourceFormat,
+  staysWithinSource,
 } from "../lib/format";
+import { MATCH_SOURCE_PRESET } from "../lib/clipActions";
+import { rememberedRate, type RateMemory } from "../lib/rateMemory";
+import { BitrateControl } from "./BitrateControl";
 import {
   Button,
   CheckField,
@@ -64,7 +70,15 @@ import { NumberField } from "./NumberField";
 interface ExportInspectorProps {
   media: MediaInfo | null;
   settings: ExportSettings;
+  rateMemory: RateMemory;
   estimate: ExportEstimate | null;
+  /**
+   * The same export set by Quality or Fit to size. Differs from `estimate` for a
+   * custom bitrate. Null until it is known for exactly these settings.
+   */
+  autoEstimate: ExportEstimate | null;
+  /** The bitrate of the last automatic estimate, kept while a new one is made. */
+  baselineMbps: number | null;
   estimateError: string | null;
   estimating: boolean;
   capabilities: HardwareCapabilities | null;
@@ -84,6 +98,8 @@ interface ExportInspectorProps {
   lastExportError: CutdownError | null;
   editingQueueItemId: number | null;
   onSettingsChange: (next: ExportSettings) => void;
+  /** Everything between true and false becomes one Undo step. */
+  onEditDrag: (active: boolean) => void;
   onCustomResolutionCommit: (
     width: number,
     height: number,
@@ -126,6 +142,7 @@ const FPS_PRESETS: Array<{ id: string; label: string; rational: Rational }> = [
 ];
 
 const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
+  { id: "matchSource", label: "Match source" },
   { id: "low", label: "Low" },
   { id: "balanced", label: "Balanced" },
   { id: "high", label: "High" },
@@ -156,25 +173,15 @@ const HDR_OPTIONS: Array<{ id: HdrHandling; label: string }> = [
 const RATE_MODES = [
   { id: "quality", label: "Quality" },
   { id: "fitToSize", label: "Fit to size" },
-  { id: "targetBitrate", label: "Bitrate" },
 ] as const;
-
-// The slider is logarithmic: 1 to 2 Mbps matters as much as 20 to 40.
-const MIN_MBPS = 0.5;
-const MAX_MBPS = 100;
-const mbpsToSlider = (mbps: number) =>
-  (Math.log(Math.max(MIN_MBPS, Math.min(MAX_MBPS, mbps)) / MIN_MBPS) /
-    Math.log(MAX_MBPS / MIN_MBPS)) *
-  100;
-const sliderToMbps = (position: number) => {
-  const mbps = MIN_MBPS * (MAX_MBPS / MIN_MBPS) ** (position / 100);
-  return Number(mbps.toPrecision(2));
-};
 
 export function ExportInspector({
   media,
   settings,
+  rateMemory,
   estimate,
+  autoEstimate,
+  baselineMbps,
   estimateError,
   estimating,
   capabilities,
@@ -194,6 +201,7 @@ export function ExportInspector({
   lastExportError,
   editingQueueItemId,
   onSettingsChange,
+  onEditDrag,
   onCustomResolutionCommit,
   onToggleAspectRatioLock,
   onSelectPreset,
@@ -215,60 +223,45 @@ export function ExportInspector({
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
   const [customSizeSelected, setCustomSizeSelected] = useState(false);
 
+  // Match source stands on its own above the groups.
+  const matchSourcePreset = builtInPresets.find(
+    (p) => p.name === MATCH_SOURCE_PRESET.name
+  );
   const presetGroups = [
-    { label: "Built in", builtIn: true, presets: builtInPresets },
-    { label: "Yours", builtIn: false, presets: customPresets },
+    {
+      label: "Built in",
+      builtIn: true,
+      presets: builtInPresets.filter((p) => p !== matchSourcePreset),
+    },
+    { label: "Saved", builtIn: false, presets: customPresets },
   ];
   const activePresetName = activePreset?.name;
   const unavailable = (candidate: ExportSettings) =>
     codecUnavailableReason(candidate, capabilities, media);
 
-  const handleMatchAllSource = () => {
-    const nextAudio =
-      settings.audio === "mute"
-        ? "mute"
-        : {
-            tracks: {
-              ...settings.audio.tracks,
-              sampleRate: "matchSource" as const,
-              channels: "matchSource" as const,
-            },
-          };
-    onSettingsChange({
-      ...settings,
-      resolution: "matchSource",
-      fps: "matchSource",
-      hdrHandling: "matchSource",
-      audio: nextAudio,
-    });
+  const presetOption = (preset: Preset, builtIn: boolean) => {
+    // Keep saved presets editable even if the encoder is gone.
+    const candidate = { ...preset.settings, audio: settings.audio };
+    const reason = builtIn
+      ? unavailable(matchSourceFormat(candidate, media, capabilities).settings)
+      : null;
+    return (
+      <option
+        key={preset.name}
+        value={presetKey(preset.name, builtIn)}
+        disabled={!!reason}
+      >
+        {preset.name}{reason && ` (${reason})`}
+      </option>
+    );
   };
 
-  const rateMode: "quality" | "fitToSize" | "targetBitrate" =
-    "fitToSize" in settings.rateControl
-      ? "fitToSize"
-      : "targetBitrate" in settings.rateControl
-        ? "targetBitrate"
-        : "quality";
-
-  const handleRateModeSwitch = (mode: "quality" | "fitToSize" | "targetBitrate") => {
-    if (mode === rateMode) return;
-    if (mode === "quality") {
-      onSettingsChange({ ...settings, rateControl: { quality: "balanced" } });
-    } else if (mode === "fitToSize") {
-      onSettingsChange({
-        ...settings,
-        rateControl: { fitToSize: { targetMb: 50, maxQuality: false } },
-      });
-    } else {
-      const defaultKbps = estimate?.videoBps
-        ? Math.max(500, Math.round(estimate.videoBps / 1000))
-        : 8000;
-      onSettingsChange({
-        ...settings,
-        rateControl: { targetBitrate: { videoKbps: defaultKbps } },
-      });
-    }
-  };
+  const source = sourceFormat(media);
+  const matched = matchSourceFormat(settings, media, capabilities);
+  // Before a clip is open there is no format yet, and every queued file gets its own.
+  const formatPending = !media && settings.matchFormat;
+  const setRate = (rateControl: ExportSettings["rateControl"]) =>
+    onSettingsChange({ ...settings, rateControl });
 
   const audioMuted = settings.audio === "mute";
   const audioTracksConfig = settings.audio === "mute" ? null : settings.audio.tracks;
@@ -354,6 +347,31 @@ export function ExportInspector({
       ? settings.rateControl.fitToSize.targetMb
       : null;
 
+  // ProRes ignores every rate control.
+  const customKbps =
+    settings.codec !== "proRes" && "targetBitrate" in settings.rateControl
+      ? settings.rateControl.targetBitrate.videoKbps
+      : null;
+  // A custom bitrate leaves the mode it replaced in place, so that nothing above
+  // the slider moves during a drag and the way back stays in view.
+  const fitShown =
+    fitTargetMb !== null ||
+    (customKbps !== null && rateMemory.auto === "fitToSize");
+  const fitOverridden = fitShown && customKbps !== null;
+  const fit = rateMemory.fit;
+
+  const visibleNotes = (from: ExportEstimate | null) =>
+    (from?.notes ?? []).filter((note) => note !== matched.note);
+  const sizeNotes = visibleNotes(
+    customKbps === null ? (autoEstimate ?? estimate) : autoEstimate
+  );
+  const customNotes =
+    customKbps === null
+      ? []
+      : visibleNotes(estimate).filter(
+          (note) => !(fitShown && sizeNotes.includes(note))
+        );
+
   const estimateTitle =
     estimate?.estimatedBytesMin != null && estimate.estimatedBytesMax != null
       ? `Typical ~${formatBytes(estimate.estimatedBytes)} (range ${formatBytesRange(
@@ -416,14 +434,6 @@ export function ExportInspector({
       ].filter((detail): detail is string => Boolean(detail))
     : [];
 
-  const isMatchingSource =
-    settings.resolution === "matchSource" &&
-    settings.fps === "matchSource" &&
-    settings.hdrHandling === "matchSource" &&
-    (settings.audio === "mute" ||
-      (settings.audio.tracks.sampleRate === "matchSource" &&
-        settings.audio.tracks.channels === "matchSource"));
-
   const updateAudio = (
     patch: Partial<Exclude<ExportSettings["audio"], "mute">["tracks"]>
   ) => {
@@ -434,23 +444,8 @@ export function ExportInspector({
     });
   };
 
-  const updateFit = (patch: { targetMb?: number; maxQuality?: boolean }) => {
-    if (!("fitToSize" in settings.rateControl)) return;
-    onSettingsChange({
-      ...settings,
-      rateControl: {
-        fitToSize: { ...settings.rateControl.fitToSize, ...patch },
-      },
-    });
-  };
-
-  const updateBitrate = (mbps: number) =>
-    onSettingsChange({
-      ...settings,
-      rateControl: {
-        targetBitrate: { videoKbps: Math.max(100, Math.round(mbps * 1000)) },
-      },
-    });
+  const updateFit = (patch: { targetMb?: number; maxQuality?: boolean }) =>
+    setRate({ fitToSize: { ...fit, ...patch } });
 
   const heightForWidth = (w: number) =>
     Math.max(16, snapEvenRound(w / activeAspectRatio));
@@ -517,8 +512,8 @@ export function ExportInspector({
                 activePreset ? presetKey(activePreset.name, activePreset.builtIn) : ""
               }
               onChange={(e) => {
-                for (const { presets, builtIn } of presetGroups) {
-                  const found = presets.find(
+                for (const builtIn of [true, false]) {
+                  const found = (builtIn ? builtInPresets : customPresets).find(
                     (p) => presetKey(p.name, builtIn) === e.target.value
                   );
                   if (found) return onSelectPreset(found, builtIn);
@@ -526,23 +521,10 @@ export function ExportInspector({
               }}
             >
               {!activePreset && <option value="">Custom settings</option>}
+              {matchSourcePreset && presetOption(matchSourcePreset, true)}
               {presetGroups.map(({ label, builtIn, presets }) => presets.length > 0 && (
                 <optgroup key={label} label={label}>
-                  {presets.map((p) => {
-                    // Keep saved presets editable even if the encoder is gone.
-                    const reason = builtIn
-                      ? unavailable({ ...p.settings, audio: settings.audio })
-                      : null;
-                    return (
-                      <option
-                        key={p.name}
-                        value={presetKey(p.name, builtIn)}
-                        disabled={!!reason}
-                      >
-                        {p.name}{reason && ` (${reason})`}
-                      </option>
-                    );
-                  })}
+                  {presets.map((p) => presetOption(p, builtIn))}
                 </optgroup>
               ))}
             </Select>
@@ -614,12 +596,13 @@ export function ExportInspector({
                     onSettingsChange({
                       ...settings,
                       proResProfile: e.target.value as ProResProfile,
+                      matchFormat: false,
                     })
                   }
                 >
                   {PRORES_PROFILES.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.label}
+                      {p.label}{p.id === source.proResProfile && " (source)"}
                     </option>
                   ))}
                 </Select>
@@ -627,48 +610,63 @@ export function ExportInspector({
               <p className="text-note text-ink-2">
                 {fitTargetMb !== null
                   ? `ProRes ignores the ${fitTargetMb} MB limit. Choose another codec to restore it.`
-                  : "ProRes files are large and made for editing. The profile sets their size."}
+                  : "The profile sets the size."}
               </p>
             </>
           ) : (
             <>
               <Segments
                 label="How to set the file size"
-                value={rateMode}
+                value={fitShown ? "fitToSize" : "quality"}
+                overridden={fitOverridden}
                 options={RATE_MODES}
-                onChange={handleRateModeSwitch}
+                onChange={(mode) => {
+                  // From Quality, a custom bitrate already shows as Quality.
+                  if (fitOverridden || (mode === "fitToSize") !== fitShown) {
+                    setRate(rememberedRate(rateMemory, mode));
+                  }
+                }}
               />
 
-              {"quality" in settings.rateControl && (
-                <Row label="Quality">
-                  <Select
-                    aria-label="Quality"
-                    className="flex-1"
-                    value={settings.rateControl.quality}
-                    onChange={(e) =>
-                      onSettingsChange({
-                        ...settings,
-                        rateControl: { quality: e.target.value as QualityStop },
-                      })
-                    }
-                  >
-                    {QUALITY_STOPS.map((stop) => (
-                      <option key={stop.id} value={stop.id}>
-                        {stop.label}
-                      </option>
-                    ))}
-                  </Select>
-                </Row>
+              {!fitShown && (
+                <>
+                  <Row label="Quality">
+                    <Select
+                      aria-label="Quality"
+                      className="flex-1"
+                      value={customKbps === null ? rateMemory.quality : "custom"}
+                      onChange={(e) =>
+                        setRate({ quality: e.target.value as QualityStop })
+                      }
+                    >
+                      {customKbps !== null && <option value="custom">Custom</option>}
+                      {QUALITY_STOPS.map((stop) => (
+                        <option key={stop.id} value={stop.id}>
+                          {stop.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </Row>
+                  {rateMemory.quality === "matchSource" &&
+                    staysWithinSource(media, autoEstimate) && (
+                      // Not true for a custom bitrate, but keep its space.
+                      <p
+                        className={`text-note text-ink-2 ${customKbps === null ? "" : "invisible"}`}
+                      >
+                        Stays within the original&apos;s size.
+                      </p>
+                    )}
+                </>
               )}
 
-              {"fitToSize" in settings.rateControl && (
-                <>
+              {fitShown && (
+                <div className={`space-y-2 ${fitOverridden ? "overridden" : ""}`}>
                   <Row label="Maximum size">
                     <NumberField
                       min={0.1}
                       allowDecimal
                       unit="MB"
-                      value={settings.rateControl.fitToSize.targetMb}
+                      value={fit.targetMb}
                       onCommit={(targetMb) => updateFit({ targetMb })}
                       aria-label="Maximum size"
                       className="w-22 shrink-0"
@@ -695,67 +693,297 @@ export function ExportInspector({
                   <CheckField
                     label="Best quality, slower export"
                     hint="Uses the CPU. Helps at tight limits."
-                    checked={settings.rateControl.fitToSize.maxQuality}
+                    checked={fit.maxQuality}
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
 
-                  {media && estimate && !estimating && (
+                  {media && autoEstimate && autoEstimate.viability !== "green" && (
                     <SizeAdvice
-                      estimate={estimate}
-                      targetMb={settings.rateControl.fitToSize.targetMb}
+                      estimate={autoEstimate}
+                      targetMb={fit.targetMb}
+                      disabled={fitOverridden}
                       onApplyFix={onApplyFix}
                     />
                   )}
-                </>
-              )}
-
-              {"targetBitrate" in settings.rateControl && (
-                <>
-                  <Row label="Video bitrate">
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      step={1}
-                      aria-label="Video bitrate slider"
-                      aria-valuetext={`${settings.rateControl.targetBitrate.videoKbps / 1000} Mbps`}
-                      value={mbpsToSlider(
-                        settings.rateControl.targetBitrate.videoKbps / 1000
-                      )}
-                      onChange={(e) =>
-                        updateBitrate(sliderToMbps(Number(e.target.value)))
-                      }
-                      className="slider flex-1 min-w-0"
-                    />
-                    <NumberField
-                      min={0.2}
-                      max={200}
-                      step={0.5}
-                      allowDecimal
-                      unit="Mbps"
-                      value={settings.rateControl.targetBitrate.videoKbps / 1000}
-                      formatValue={(v) => String(Number(v.toFixed(2)))}
-                      onCommit={updateBitrate}
-                      className="w-24 shrink-0"
-                      aria-label="Video bitrate"
-                    />
-                  </Row>
-                  {media && estimate?.viability === "amber" && (
-                    <Notice tone="warn">This may look soft.</Notice>
-                  )}
-                </>
+                </div>
               )}
             </>
           )}
 
-          {estimate?.notes.map((note) => (
-            <p key={note} className="text-note text-ink-2">
-              {note}
-            </p>
-          ))}
+          {sizeNotes.length > 0 && (
+            <div
+              className={`space-y-2 ${
+                fitOverridden ? "overridden" : customKbps === null ? "" : "invisible"
+              }`}
+            >
+              <Notes notes={sizeNotes} />
+            </div>
+          )}
         </section>
 
         <section className="px-4 py-2.5 bg-panel space-y-2">
+          <SectionTitle>Video</SectionTitle>
+
+          <Row label="File type">
+            <Select
+              aria-label="File type"
+              className="flex-1"
+              value={formatPending ? "matchSource" : settings.container}
+              onChange={(e) => {
+                const container = e.target.value as ContainerFormat;
+                onSettingsChange(
+                  applyContainerChange(settings, container, capabilities, media)
+                );
+              }}
+            >
+              {formatPending && <option value="matchSource">Match source</option>}
+              {FILE_TYPES.map((container) => {
+                const reason = containerUnavailableReason(
+                  settings, container, capabilities, media
+                );
+                return (
+                  <option key={container} value={container} disabled={!!reason}>
+                    {fileTypeLabel(container)}
+                    {container === source.container && " (source)"}
+                    {reason && ` (${reason})`}
+                  </option>
+                );
+              })}
+            </Select>
+          </Row>
+          <Row label="Codec">
+            <Select
+              aria-label="Codec"
+              className="flex-1"
+              value={formatPending ? "matchSource" : settings.codec}
+              onChange={(e) => {
+                const codec = e.target.value as VideoCodec;
+                onSettingsChange(applyCodecChange(settings, codec, capabilities, media));
+              }}
+            >
+              {formatPending && <option value="matchSource">Match source</option>}
+              {CONTAINER_CODECS[settings.container].map((codec) => {
+                const reason = unavailable({ ...settings, codec });
+                return (
+                  <option key={codec} value={codec} disabled={!!reason}>
+                    {codecDisplayName(codec)}
+                    {codec === source.codec && " (source)"}
+                    {reason && ` (${reason})`}
+                  </option>
+                );
+              })}
+            </Select>
+          </Row>
+          {(matched.note ?? formatNote) && (
+            <p role="status" className="text-note text-ink-2">
+              {matched.note ?? formatNote}
+            </p>
+          )}
+
+          <Row label="Resolution">
+            <Select
+              aria-label="Resolution"
+              className="flex-1"
+              value={
+                settings.resolution === "matchSource"
+                  ? "matchSource"
+                  : customSizeSelected
+                    ? "custom"
+                    : activeResolutionPresetId
+              }
+              onChange={(e) => handleResolutionSelect(e.target.value)}
+            >
+              <option value="matchSource">
+                {!media
+                  ? "Match source"
+                  : `${settings.crop ? "Match crop" : "Match source"} (${activeSourceW}×${activeSourceH})`}
+              </option>
+              {RESOLUTION_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}, {widthForHeight(p.height)}×{p.height}
+                </option>
+              ))}
+              <option value="custom">Custom</option>
+            </Select>
+          </Row>
+
+          {settings.resolution !== "matchSource" && (
+            <Row label="">
+              <NumberField
+                min={16}
+                step={2}
+                value={settings.resolution.custom.width}
+                onCommit={(raw) => {
+                  if (settings.resolution === "matchSource") return;
+                  const width = Math.max(16, snapEvenRound(raw));
+                  if (aspectRatioLocked) {
+                    onCustomResolutionCommit(width, heightForWidth(width), false);
+                  } else {
+                    onCustomResolutionCommit(
+                      width,
+                      settings.resolution.custom.height,
+                      true
+                    );
+                  }
+                }}
+                className="flex-1 min-w-0"
+                aria-label="Output width"
+              />
+              <IconButton
+                label="Keep the shape when changing one side"
+                pressed={aspectRatioLocked}
+                onClick={onToggleAspectRatioLock}
+              >
+                {aspectRatioLocked ? (
+                  <Link2 className="w-4 h-4" />
+                ) : (
+                  <Unlink2 className="w-4 h-4" />
+                )}
+              </IconButton>
+              <NumberField
+                min={16}
+                step={2}
+                value={settings.resolution.custom.height}
+                onCommit={(raw) => {
+                  if (settings.resolution === "matchSource") return;
+                  const height = Math.max(16, snapEvenRound(raw));
+                  if (aspectRatioLocked) {
+                    onCustomResolutionCommit(widthForHeight(height), height, false);
+                  } else {
+                    onCustomResolutionCommit(
+                      settings.resolution.custom.width,
+                      height,
+                      true
+                    );
+                  }
+                }}
+                className="flex-1 min-w-0"
+                aria-label="Output height"
+              />
+            </Row>
+          )}
+
+          <Row label="Frame rate">
+            <Select
+              aria-label="Frame rate"
+              className="flex-1"
+              value={
+                settings.fps === "matchSource" ? "matchSource" : activeFpsSelectValue
+              }
+              onChange={(e) => handleFpsSelect(e.target.value)}
+            >
+              <option value="matchSource">
+                Match source
+                {media ? ` (${formatFps(media.video.rFrameRate)})` : ""}
+              </option>
+              {FPS_PRESETS.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.label}
+                </option>
+              ))}
+              <option value="custom">Custom</option>
+            </Select>
+            {settings.fps !== "matchSource" && activeFpsSelectValue === "custom" && (
+              <NumberField
+                min={1}
+                max={240}
+                allowDecimal
+                unit="fps"
+                value={rationalToNumber(settings.fps.custom) || 30}
+                formatValue={(v) => String(Number(v.toFixed(3)))}
+                onCommit={(fpsVal) => {
+                  const clamped = Math.max(1, Math.min(240, fpsVal));
+                  const isInt = Math.abs(clamped - Math.round(clamped)) < 1e-4;
+                  const rational: Rational = isInt
+                    ? { num: Math.round(clamped), den: 1 }
+                    : { num: Math.round(clamped * 1000), den: 1000 };
+                  onSettingsChange({ ...settings, fps: { custom: rational } });
+                }}
+                aria-label="Custom frame rate"
+                className="w-24 shrink-0"
+              />
+            )}
+          </Row>
+
+          {media?.video.isVfr && settings.fps === "matchSource" && (
+            <p className="text-note text-ink-2">
+              This clip&apos;s frame rate varies. The export uses a steady one.
+            </p>
+          )}
+
+          {settings.codec !== "proRes" && (
+            <BitrateControl
+              customMbps={customKbps === null ? null : customKbps / 1000}
+              baselineMbps={baselineMbps}
+              onChange={(mbps) =>
+                setRate({
+                  targetBitrate: { videoKbps: Math.max(1, Math.round(mbps * 1000)) },
+                })
+              }
+              onReset={() => setRate(rememberedRate(rateMemory, rateMemory.auto))}
+              onDragStateChange={onEditDrag}
+            />
+          )}
+          {customKbps !== null && media && estimate?.viability === "amber" && (
+            <Notice tone="warn">This may look soft.</Notice>
+          )}
+          <Notes notes={customNotes} />
+
+          {media?.video.isHdr && (
+            <Row label="Color">
+              {settings.codec === "h264" ? (
+                <span className="text-ink-2">Convert HDR to SDR for H.264</span>
+              ) : (
+                <Select
+                  aria-label="Color"
+                  className="flex-1"
+                  value={settings.hdrHandling}
+                  onChange={(e) =>
+                    onSettingsChange({
+                      ...settings,
+                      hdrHandling: e.target.value as HdrHandling,
+                    })
+                  }
+                >
+                  {HDR_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Row>
+          )}
+
+          <div className="min-h-7 flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 whitespace-nowrap cursor-pointer">
+              <Checkbox
+                checked={settings.hardwareAcceleration}
+                onChange={(e) =>
+                  onSettingsChange({
+                    ...settings,
+                    hardwareAcceleration: e.target.checked,
+                  })
+                }
+              />
+              Hardware acceleration
+            </label>
+            <span
+              className="min-w-0 truncate text-ink-2"
+              title={estimate?.encoder ?? undefined}
+            >
+              {capabilitiesProbing
+                ? "Checking…"
+                : hardwareUnused
+                  ? "Using CPU for this size"
+                  : estimate
+                    ? shortEncoderLabel(estimate.encoder)
+                    : null}
+            </span>
+          </div>
+        </section>
+
+        <section className="flex-1 px-4 py-2.5 bg-panel space-y-2">
           <SectionTitle
             action={
               audioCount > 0 && (
@@ -909,257 +1137,6 @@ export function ExportInspector({
               )}
             </>
           )}
-        </section>
-
-        <section className="flex-1 px-4 py-2.5 bg-panel space-y-2">
-          <SectionTitle
-            action={
-              !isMatchingSource && (
-                <Button
-                  variant="quiet"
-                  className="-mr-2.5"
-                  onClick={handleMatchAllSource}
-                  title="Use the clip's own resolution, frame rate, color and audio format"
-                >
-                  Match source
-                </Button>
-              )
-            }
-          >
-            Video
-          </SectionTitle>
-
-          <Row label="File type">
-            <Select
-              aria-label="File type"
-              className="flex-1"
-              value={settings.container}
-              onChange={(e) => {
-                const container = e.target.value as ContainerFormat;
-                onSettingsChange(
-                  applyContainerChange(settings, container, capabilities, media)
-                );
-              }}
-            >
-              {FILE_TYPES.map((container) => {
-                const reason = containerUnavailableReason(
-                  settings, container, capabilities, media
-                );
-                return (
-                  <option key={container} value={container} disabled={!!reason}>
-                    {fileTypeLabel(container)}{reason && ` (${reason})`}
-                  </option>
-                );
-              })}
-            </Select>
-          </Row>
-          <Row label="Codec">
-            <Select
-              aria-label="Codec"
-              className="flex-1"
-              value={settings.codec}
-              onChange={(e) => {
-                const codec = e.target.value as VideoCodec;
-                onSettingsChange(applyCodecChange(settings, codec, capabilities, media));
-              }}
-            >
-              {CONTAINER_CODECS[settings.container].map((codec) => {
-                const reason = unavailable({ ...settings, codec });
-                return (
-                  <option key={codec} value={codec} disabled={!!reason}>
-                    {codecDisplayName(codec)}{reason && ` (${reason})`}
-                  </option>
-                );
-              })}
-            </Select>
-          </Row>
-          {formatNote && (
-            <p role="status" className="text-note text-ink-2">{formatNote}</p>
-          )}
-
-          <Row label="Resolution">
-            <Select
-              aria-label="Resolution"
-              className="flex-1"
-              value={
-                settings.resolution === "matchSource"
-                  ? "matchSource"
-                  : customSizeSelected
-                    ? "custom"
-                    : activeResolutionPresetId
-              }
-              onChange={(e) => handleResolutionSelect(e.target.value)}
-            >
-              <option value="matchSource">
-                {!media
-                  ? "Match source"
-                  : `${settings.crop ? "Match crop" : "Match source"} (${activeSourceW}×${activeSourceH})`}
-              </option>
-              {RESOLUTION_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}, {widthForHeight(p.height)}×{p.height}
-                </option>
-              ))}
-              <option value="custom">Custom</option>
-            </Select>
-          </Row>
-
-          {settings.resolution !== "matchSource" && (
-            <Row label="">
-              <NumberField
-                min={16}
-                step={2}
-                value={settings.resolution.custom.width}
-                onCommit={(raw) => {
-                  if (settings.resolution === "matchSource") return;
-                  const width = Math.max(16, snapEvenRound(raw));
-                  if (aspectRatioLocked) {
-                    onCustomResolutionCommit(width, heightForWidth(width), false);
-                  } else {
-                    onCustomResolutionCommit(
-                      width,
-                      settings.resolution.custom.height,
-                      true
-                    );
-                  }
-                }}
-                className="flex-1 min-w-0"
-                aria-label="Output width"
-              />
-              <IconButton
-                label="Keep the shape when changing one side"
-                pressed={aspectRatioLocked}
-                onClick={onToggleAspectRatioLock}
-              >
-                {aspectRatioLocked ? (
-                  <Link2 className="w-4 h-4" />
-                ) : (
-                  <Unlink2 className="w-4 h-4" />
-                )}
-              </IconButton>
-              <NumberField
-                min={16}
-                step={2}
-                value={settings.resolution.custom.height}
-                onCommit={(raw) => {
-                  if (settings.resolution === "matchSource") return;
-                  const height = Math.max(16, snapEvenRound(raw));
-                  if (aspectRatioLocked) {
-                    onCustomResolutionCommit(widthForHeight(height), height, false);
-                  } else {
-                    onCustomResolutionCommit(
-                      settings.resolution.custom.width,
-                      height,
-                      true
-                    );
-                  }
-                }}
-                className="flex-1 min-w-0"
-                aria-label="Output height"
-              />
-            </Row>
-          )}
-
-          <Row label="Frame rate">
-            <Select
-              aria-label="Frame rate"
-              className="flex-1"
-              value={
-                settings.fps === "matchSource" ? "matchSource" : activeFpsSelectValue
-              }
-              onChange={(e) => handleFpsSelect(e.target.value)}
-            >
-              <option value="matchSource">
-                Match source
-                {media ? ` (${formatFps(media.video.rFrameRate)})` : ""}
-              </option>
-              {FPS_PRESETS.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.label}
-                </option>
-              ))}
-              <option value="custom">Custom</option>
-            </Select>
-            {settings.fps !== "matchSource" && activeFpsSelectValue === "custom" && (
-              <NumberField
-                min={1}
-                max={240}
-                allowDecimal
-                unit="fps"
-                value={rationalToNumber(settings.fps.custom) || 30}
-                formatValue={(v) => String(Number(v.toFixed(3)))}
-                onCommit={(fpsVal) => {
-                  const clamped = Math.max(1, Math.min(240, fpsVal));
-                  const isInt = Math.abs(clamped - Math.round(clamped)) < 1e-4;
-                  const rational: Rational = isInt
-                    ? { num: Math.round(clamped), den: 1 }
-                    : { num: Math.round(clamped * 1000), den: 1000 };
-                  onSettingsChange({ ...settings, fps: { custom: rational } });
-                }}
-                aria-label="Custom frame rate"
-                className="w-24 shrink-0"
-              />
-            )}
-          </Row>
-
-          {media?.video.isVfr && settings.fps === "matchSource" && (
-            <p className="text-note text-ink-2">
-              This clip&apos;s frame rate varies. The export uses a steady one.
-            </p>
-          )}
-
-          {media?.video.isHdr && (
-            <Row label="Color">
-              {settings.codec === "h264" ? (
-                <span className="text-ink-2">Convert HDR to SDR for H.264</span>
-              ) : (
-                <Select
-                  aria-label="Color"
-                  className="flex-1"
-                  value={settings.hdrHandling}
-                  onChange={(e) =>
-                    onSettingsChange({
-                      ...settings,
-                      hdrHandling: e.target.value as HdrHandling,
-                    })
-                  }
-                >
-                  {HDR_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </Select>
-              )}
-            </Row>
-          )}
-
-          <div className="min-h-7 flex items-center justify-between gap-2">
-            <label className="flex items-center gap-2 whitespace-nowrap cursor-pointer">
-              <Checkbox
-                checked={settings.hardwareAcceleration}
-                onChange={(e) =>
-                  onSettingsChange({
-                    ...settings,
-                    hardwareAcceleration: e.target.checked,
-                  })
-                }
-              />
-              Hardware acceleration
-            </label>
-            <span
-              className="min-w-0 truncate text-ink-2"
-              title={estimate?.encoder ?? undefined}
-            >
-              {capabilitiesProbing
-                ? "Checking…"
-                : hardwareUnused
-                  ? "Using CPU for this size"
-                  : estimate
-                    ? shortEncoderLabel(estimate.encoder)
-                    : null}
-            </span>
-          </div>
         </section>
       </div>
 
@@ -1366,24 +1343,25 @@ function ExportingBar({
   );
 }
 
+function Notes({ notes }: { notes: string[] }) {
+  return notes.map((note) => (
+    <p key={note} className="text-note text-ink-2">
+      {note}
+    </p>
+  ));
+}
+
 function SizeAdvice({
   estimate,
   targetMb,
+  disabled,
   onApplyFix,
 }: {
   estimate: ExportEstimate;
   targetMb: number;
+  disabled: boolean;
   onApplyFix: (fix: ViabilityFix) => void;
 }) {
-  if (estimate.viability === "green") {
-    return (
-      <p className="text-ink-2">
-        Looks sharp
-        {estimate.videoBps ? ` at about ${formatBitrate(estimate.videoBps)}` : ""}.
-      </p>
-    );
-  }
-
   const { message, hint } = describeSizeWarning(estimate, targetMb);
   return (
     <div className="space-y-2">
@@ -1399,6 +1377,7 @@ function SizeAdvice({
               <Button
                 key={action}
                 className="w-full h-auto! min-h-7 py-1 justify-between! gap-3!"
+                disabled={disabled}
                 onClick={() => onApplyFix(fix)}
               >
                 <span>{action}</span>
