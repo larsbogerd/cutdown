@@ -3,10 +3,11 @@ import { resolvePlaybackStart } from "./lib/playback";
 import { playExportSound } from "./lib/exportSound";
 import {
   mapSettings,
+  revertCropEdits,
+  stepClipHistory,
   syncClipHistory,
-  redo,
-  undo,
   type ClipHistory,
+  type EditSnapshot,
   type PresetSelection,
 } from "./lib/history";
 import {
@@ -191,7 +192,9 @@ export default function App() {
   const [loopTrimRange, setLoopTrimRange] = useState(true);
   const [timelineZoom, setTimelineZoom] = useState(1);
   const [trackWidthPx, setTrackWidthPx] = useState(0);
-  const [cropMode, setCropMode] = useState(false);
+  // The edit to go back to when cropping is cancelled. Null while Crop mode is closed.
+  const [cropBefore, setCropBefore] = useState<EditSnapshot | null>(null);
+  const cropMode = cropBefore !== null;
   const [cropAspect, setCropAspect] = useState<CropAspectPreset>("free");
   const [customCropAspectRatio, setCustomCropAspectRatio] = useState<
     number | null
@@ -224,11 +227,13 @@ export default function App() {
   // never overwrite presets, subsequent clips, or batch templates.
   const baseResolutionRef = useRef<Resolution>("matchSource");
   const historyRef = useRef<ClipHistory | null>(null);
+  const liveEditRef = useRef<EditSnapshot | null>(null);
+  const cropDragStartRef = useRef<EditSnapshot | null>(null);
   const [editDragging, setEditDragging] = useState(false);
 
   // Capture a single snapshot after React batches all parts of an edit.
   useLayoutEffect(() => {
-    const snapshot = {
+    const snapshot: EditSnapshot = {
       settings,
       cropAspect,
       customCropAspectRatio,
@@ -236,8 +241,9 @@ export default function App() {
       baseResolution: baseResolutionRef.current,
       activePreset,
     };
+    liveEditRef.current = snapshot;
     historyRef.current = syncClipHistory(
-      historyRef.current, media, snapshot, editDragging
+      historyRef.current, media, snapshot, editDragging, cropBefore
     );
   }, [
     media,
@@ -247,6 +253,7 @@ export default function App() {
     aspectRatioLocked,
     activePreset,
     editDragging,
+    cropBefore,
   ]);
 
   // The encoder check may finish after the clip has opened. That can change which
@@ -255,27 +262,69 @@ export default function App() {
     const match = (value: ExportSettings) =>
       matchSourceFormat(value, media, capabilities).settings;
     if (historyRef.current) {
-      const { clip, edits } = historyRef.current;
-      historyRef.current = { clip, edits: mapSettings(edits, match) };
+      const { clip, edits, crop } = historyRef.current;
+      historyRef.current = {
+        clip,
+        edits: mapSettings(edits, match),
+        crop: crop
+          ? {
+              before: { ...crop.before, settings: match(crop.before.settings) },
+              steps: mapSettings(crop.steps, match),
+            }
+          : null,
+      };
     }
     setSettings(match);
   }, [media, capabilities]);
 
+  const applyEdit = useCallback((edit: EditSnapshot) => {
+    baseResolutionRef.current = edit.baseResolution;
+    setSettings(edit.settings);
+    setCropAspect(edit.cropAspect);
+    setCustomCropAspectRatio(edit.customCropAspectRatio);
+    setAspectRatioLocked(edit.aspectRatioLocked);
+    setActivePreset(edit.activePreset);
+    setFormatNote(null);
+  }, []);
+
   const restoreEdit = useCallback((action: "undo" | "redo") => {
     const history = historyRef.current;
     if (!history) return;
-    const next = action === "undo" ? undo(history.edits) : redo(history.edits);
-    if (next === history.edits) return;
-    historyRef.current = { ...history, edits: next };
-    const snapshot = next.present;
-    baseResolutionRef.current = snapshot.baseResolution;
-    setSettings(snapshot.settings);
-    setCropAspect(snapshot.cropAspect);
-    setCustomCropAspectRatio(snapshot.customCropAspectRatio);
-    setAspectRatioLocked(snapshot.aspectRatioLocked);
-    setActivePreset(snapshot.activePreset);
-    setFormatNote(null);
+    const next = stepClipHistory(history, action);
+    if (!next) return;
+    historyRef.current = next.history;
+    applyEdit(next.present);
+  }, [applyEdit]);
+
+  // An open session keeps its first checkpoint, whatever opens Crop mode again.
+  const openCropSession = useCallback(() => {
+    const live = liveEditRef.current;
+    setCropBefore((before) => before ?? live);
   }, []);
+
+  // The crop is already in the settings, so applying it only drops the checkpoint.
+  const applyCropSession = useCallback(() => setCropBefore(null), []);
+
+  const cropBeforeRef = useRef(cropBefore);
+  cropBeforeRef.current = cropBefore;
+  const cancelCropSession = useCallback(() => {
+    const before = cropBeforeRef.current;
+    if (!before || !liveEditRef.current) return;
+    applyEdit(revertCropEdits(liveEditRef.current, before));
+    setCropBefore(null);
+  }, [applyEdit]);
+
+  const handleCropDrag = useCallback(
+    (active: boolean, revert = false) => {
+      const start = cropDragStartRef.current;
+      if (revert && start && liveEditRef.current) {
+        applyEdit(revertCropEdits(liveEditRef.current, start));
+      }
+      cropDragStartRef.current = active ? liveEditRef.current : null;
+      setEditDragging(active);
+    },
+    [applyEdit]
+  );
 
   const splitInFlightRef = useRef(false);
   const lastShortcutDispatchRef = useRef<{ action: MenuAction; at: number } | null>(
@@ -574,21 +623,22 @@ export default function App() {
       setClipLoadError(null);
       setPlaying(false);
       setShuttleRate(0);
-      setTimelineZoom(1);
-      setSoloAudioTrackIndex(null);
-      setCropMode(false);
       setSplitModalOpen(false);
-      setLastExportResult(null);
-      setLastExportError(null);
-      setEstimate(null);
-      setEstimateError(null);
-      setPreview(null);
-      setPreviewError(null);
 
       try {
         const probed = await probeClip(path);
         if (seq !== loadSeqRef.current) return;
 
+        // Until here the open clip stays as it is, in case the new one fails.
+        cancelCropSession();
+        setTimelineZoom(1);
+        setSoloAudioTrackIndex(null);
+        setLastExportResult(null);
+        setLastExportError(null);
+        setEstimate(null);
+        setEstimateError(null);
+        setPreview(null);
+        setPreviewError(null);
         setEditDragging(false);
         setCropAspect("free");
         setCustomCropAspectRatio(null);
@@ -673,7 +723,7 @@ export default function App() {
         setClipLoadError(norm.summary);
       }
     },
-    [appSettings]
+    [appSettings, cancelCropSession]
   );
 
   // Automatic proxy fallback when WebView fails to decode a non-proxy stream (H11)
@@ -718,6 +768,7 @@ export default function App() {
     previewSessionRef.current = null;
     proxyFallbackAttemptedRef.current = false;
 
+    cancelCropSession();
     setEditDragging(false);
     setMedia(null);
     setFormatNote(null);
@@ -731,7 +782,6 @@ export default function App() {
     setShuttleRate(0);
     setCurrentTime(0);
     setTimelineZoom(1);
-    setCropMode(false);
     setCropAspect("free");
     setCustomCropAspectRatio(null);
     setSoloAudioTrackIndex(null);
@@ -742,7 +792,7 @@ export default function App() {
     setOutputFolder("");
     setSplitModalOpen(false);
     setSettings((prev) => withoutClipEdits(prev, baseResolutionRef.current));
-  }, [exporting]);
+  }, [exporting, cancelCropSession]);
 
   const handleCloseClip = useCallback(() => {
     if (hasClip) requestChange(closeClip);
@@ -1003,7 +1053,8 @@ export default function App() {
         } else {
           // Keep baseResolutionRef unchanged so Reset/1:1/later clips never inherit
           // a mismatched aspect-locked target box.
-          setCropMode(true);
+          // Cancel goes back to the size and crop from before the typed value.
+          openCropSession();
           setCropAspect("free");
           setCustomCropAspectRatio(evenW / evenH);
           setSettings((prev) => ({
@@ -1021,7 +1072,7 @@ export default function App() {
         resolution: { custom: { width: evenW, height: evenH } },
       }));
     },
-    [media, preview, settings.crop]
+    [media, preview, settings.crop, openCropSession]
   );
 
   const handleTrimChange = useCallback(
@@ -1139,6 +1190,7 @@ export default function App() {
       return;
     }
     if (isOverSizeLimit(settings, estimate)) return;
+    applyCropSession();
 
     const destination = joinPath(
       outputFolder || folderFromPath(media.path),
@@ -1203,6 +1255,7 @@ export default function App() {
     outputFolder,
     settings,
     estimate,
+    applyCropSession,
   ]);
 
   const handleStartExportRef = useRef(handleStartExport);
@@ -1216,6 +1269,7 @@ export default function App() {
     async (splitTime: number, dontAskAgain: boolean) => {
       if (!media || splitInFlightRef.current) return;
       splitInFlightRef.current = true;
+      applyCropSession();
       const folder = outputFolder || folderFromPath(media.path);
       const baseStem =
         stripKnownVideoExtension(outputFileStem).trim() ||
@@ -1260,7 +1314,15 @@ export default function App() {
         splitInFlightRef.current = false;
       }
     },
-    [media, outputFolder, outputFileStem, settings, trimIn, appSettings]
+    [
+      media,
+      outputFolder,
+      outputFileStem,
+      settings,
+      trimIn,
+      appSettings,
+      applyCropSession,
+    ]
   );
 
   const handleRequestSplit = useCallback(() => {
@@ -1392,6 +1454,25 @@ export default function App() {
       if (!media || mod || e.altKey) return;
 
       switch (e.key) {
+        case "Enter":
+          // Enter still presses a focused button.
+          if (
+            !cropMode ||
+            editDragging ||
+            logOpen ||
+            e.repeat ||
+            (e.target instanceof HTMLElement && e.target.closest("button, a, summary"))
+          ) {
+            return;
+          }
+          e.preventDefault();
+          applyCropSession();
+          break;
+        case "Escape":
+          if (!cropMode || editDragging) return;
+          e.preventDefault();
+          cancelCropSession();
+          break;
         case "m":
         case "M":
           if (e.shiftKey || e.repeat || logOpen) return;
@@ -1485,6 +1566,10 @@ export default function App() {
     shortcutsOpen,
     pendingChange,
     logOpen,
+    cropMode,
+    editDragging,
+    applyCropSession,
+    cancelCropSession,
     handleOpenClip,
     handleCloseClip,
     handleTogglePlay,
@@ -1633,6 +1718,7 @@ export default function App() {
       setSaveError("Adjust the export size before adding this clip to the queue.");
       return false;
     }
+    applyCropSession();
     const fullName = buildOutputFileName(outputFileStem, settings.container);
     const dest = fullName
       ? joinPath(outputFolder || folderFromPath(media.path), fullName)
@@ -1656,6 +1742,7 @@ export default function App() {
   const handleUpdateQueueItem = async () => {
     if (!media || editingQueueItemId === null || formatError) return;
     if (isOverSizeLimit(settings, estimate)) return;
+    applyCropSession();
     const fullName = buildOutputFileName(outputFileStem, settings.container);
     const dest = fullName
       ? joinPath(outputFolder || folderFromPath(media.path), fullName)
@@ -1840,11 +1927,15 @@ export default function App() {
       case "toggle-queue":
         setQueueExpanded((v) => !v);
         break;
-      case "toggle-crop":
-        if (media) {
-          setCropMode((v) => !v);
-        }
+      case "toggle-crop": {
+        // Finish a typed value first. The crop frame can then take the focus.
+        const active = document.activeElement;
+        if (active instanceof HTMLElement) active.blur();
+        window.setTimeout(() => {
+          if (mediaRef.current) toggleCropModeRef.current();
+        }, 0);
         break;
+      }
       case "toggle-log":
         setLogOpen((v) => !v);
         break;
@@ -1852,16 +1943,11 @@ export default function App() {
   };
 
   const handleToggleCropMode = () => {
-    setCropMode((prev) => !prev);
+    if (cropMode) cancelCropSession();
+    else openCropSession();
   };
-
-  const handleCropAspectChange = (preset: CropAspectPreset) => {
-    setCustomCropAspectRatio(null);
-    setCropAspect(preset);
-    if (preset === "free") {
-      setAspectRatioLocked(false);
-    }
-  };
+  const toggleCropModeRef = useRef(handleToggleCropMode);
+  toggleCropModeRef.current = handleToggleCropMode;
 
   const handleCropChange = (
     nextCrop: CropRect | null,
@@ -1886,9 +1972,6 @@ export default function App() {
 
     if (options?.nextAspectPreset !== undefined) {
       setCropAspect(options.nextAspectPreset);
-      if (options.nextAspectPreset === "free" && normalizedCrop !== null) {
-        setAspectRatioLocked(false);
-      }
     }
 
     const clearingMatched =
@@ -1952,16 +2035,6 @@ export default function App() {
       };
     });
   };
-
-  // Only constrain Free crop drags when the user has a custom output resolution
-  // with Aspect Ratio Lock enabled (so Match Source Free crop is always unconstrained).
-  const lockedCropAspectRatio = useMemo(() => {
-    if (!aspectRatioLocked || settings.resolution === "matchSource") {
-      return null;
-    }
-    const { width, height } = settings.resolution.custom;
-    return height > 0 ? width / height : null;
-  }, [aspectRatioLocked, settings.resolution]);
 
   const matchedOutputLabel =
     customCropAspectRatio !== null && settings.resolution !== "matchSource"
@@ -2114,8 +2187,6 @@ export default function App() {
               cropMode={cropMode}
               cropAspect={cropAspect}
               customCropAspectRatio={customCropAspectRatio}
-              aspectRatioLocked={aspectRatioLocked}
-              lockedAspectRatio={lockedCropAspectRatio}
               matchedOutputLabel={matchedOutputLabel}
               soloAudioTrackIndex={soloAudioTrackIndex}
               isDragOver={dragOverTarget === "monitor"}
@@ -2123,9 +2194,10 @@ export default function App() {
               onTimeUpdate={setCurrentTime}
               onStop={stopPlayback}
               onToggleCropMode={handleToggleCropMode}
-              onEditDrag={setEditDragging}
+              onApplyCrop={applyCropSession}
+              onCancelCrop={cancelCropSession}
+              onCropDrag={handleCropDrag}
               onCropChange={handleCropChange}
-              onCropAspectChange={handleCropAspectChange}
               onClearSoloAudio={() => setSoloAudioTrackIndex(null)}
               onRequestProxyFallback={() => void handleRequestProxyFallback()}
               onRetryPreview={() => void handleRetryPreview()}

@@ -83,14 +83,14 @@ The `.deb` package requires manual updates. For each update, download the new pa
 
 1. Drop a video onto the window.
 2. Press `I` at the start of the section you want. Press `O` at the end.
-3. To change the frame, select **Crop**.
+3. To change the frame, select **Crop**. Drag the borders, then select **Apply crop**.
 4. New clips use **Match source**, which keeps the format and stays within the original's size. For a smaller file, pick another **Quality** or enter a limit in MB under **Fit to size**.
 5. Select **Export** or **Add to queue**.
 
 <details>
 <summary>Keyboard shortcuts</summary>
 
-On macOS, use `Cmd` instead of `Ctrl`.
+On macOS, use `Cmd` instead of `Ctrl` and `Option` instead of `Alt`.
 
 | Shortcut | Action |
 |---|---|
@@ -101,6 +101,9 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `J` / `K` / `L` | Play backward, pause or play forward |
 | `S` | Split at the playhead |
 | `+` / `-` | Zoom in or out on the timeline |
+| `Enter` / `Esc` | Apply or cancel the crop |
+| `Alt` or `Ctrl` + drag | Scale the crop from its center |
+| `Shift` + drag | Keep the shape of the crop, or move it in a straight line |
 | `Ctrl` + `O` / `Ctrl` + `N` | Open or close a clip |
 | `Ctrl` + `E` | Export |
 | `Ctrl` + `Shift` + `O` | Queue the current clip or choose files if no clip is open |
