@@ -971,7 +971,7 @@ export function createDefaultSettings(): ExportSettings {
     codec: "h264",
     container: "mp4",
     proResProfile: "standard",
-    rateControl: { quality: "high" },
+    rateControl: { quality: "balanced" },
     hdrHandling: "matchSource",
     audio: {
       tracks: {

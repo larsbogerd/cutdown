@@ -234,7 +234,7 @@ export function ExportInspector({
   const handleRateModeSwitch = (mode: "quality" | "fitToSize" | "targetBitrate") => {
     if (mode === rateMode) return;
     if (mode === "quality") {
-      onSettingsChange({ ...settings, rateControl: { quality: "high" } });
+      onSettingsChange({ ...settings, rateControl: { quality: "balanced" } });
     } else if (mode === "fitToSize") {
       onSettingsChange({
         ...settings,
@@ -470,7 +470,8 @@ export function ExportInspector({
     onSettingsChange({ ...settings, fps: { custom: preset.rational } });
   };
 
-  // Hardware encoders overshoot tight limits, so the planner may pick the CPU.
+  // Hardware encoders overshoot tight limits and can't cap their quality mode, so
+  // the planner may pick the CPU.
   const hardwareUnused =
     settings.hardwareAcceleration &&
     estimate !== null &&

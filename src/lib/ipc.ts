@@ -99,7 +99,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
   },
   builtInPresets: [
     {
-      name: "Match Source — H.264 High",
+      name: "Match Source — H.264",
       settings: createDefaultSettings(),
     },
     {

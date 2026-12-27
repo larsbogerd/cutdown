@@ -104,8 +104,8 @@ pub enum ProResProfile {
 #[serde(rename_all = "camelCase")]
 pub enum QualityStop {
     Low,
-    Balanced,
     #[default]
+    Balanced,
     High,
     NearLossless,
 }
@@ -118,7 +118,7 @@ pub enum RateControl {
 }
 impl Default for RateControl {
     fn default() -> Self {
-        Self::Quality(QualityStop::High)
+        Self::Quality(QualityStop::Balanced)
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
