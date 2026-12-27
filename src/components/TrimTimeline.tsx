@@ -60,11 +60,11 @@ const TRACK_PADDING_PX = 16;
 const MIN_LABEL_WIDTH_PX = 64;
 
 /**
- * Timeline width from which every control fits on one row, including room for
- * the shuttle speed. Hour-long clips have a wider timecode.
+ * Budget for both 64px sliders, compact trim buttons, MM:SS:FFF and -4× speed.
+ * Hours add 32px to the playhead and 16px to each trim field.
  */
-const ONE_ROW_MIN_PX = 966;
-const ONE_ROW_LONG_CLIP_MIN_PX = 998;
+const ONE_ROW_MIN_PX = 984;
+const ONE_ROW_LONG_CLIP_MIN_PX = ONE_ROW_MIN_PX + 32 + 2 * 16;
 /** Narrower than this, two rows need shorter labels to keep the trim controls centred. */
 const FULL_LABELS_MIN_PX = 700;
 
@@ -544,7 +544,7 @@ export function TrimTimeline({
   const timelineWidth = viewportWidth + TRACK_PADDING_PX * 2;
   const oneRow =
     timelineWidth >= (isLongClip ? ONE_ROW_LONG_CLIP_MIN_PX : ONE_ROW_MIN_PX);
-  const shortLabels = !oneRow && timelineWidth < FULL_LABELS_MIN_PX;
+  const shortLabels = oneRow || timelineWidth < FULL_LABELS_MIN_PX;
   // Equal outer columns keep the middle one on the centre line of the timeline.
   const centredRow =
     "grid grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] items-center gap-x-2";
@@ -702,7 +702,6 @@ export function TrimTimeline({
           >
             <PreviewVolume
               audio={previewAudio}
-              inline={!oneRow}
               disabled={disabled}
               onToggleMute={onTogglePreviewMute}
               onVolumeChange={onPreviewVolumeChange}
@@ -716,7 +715,11 @@ export function TrimTimeline({
         </div>
 
         <div className={oneRow ? "flex items-center gap-3" : centredRow}>
-          <div className="col-start-2 flex items-center gap-1.5">
+          <div
+            className={`col-start-2 flex items-center gap-1.5 ${
+              oneRow ? "[&_button]:px-1.5" : ""
+            }`}
+          >
             <div className="flex">
               <Button
                 disabled={disabled}
