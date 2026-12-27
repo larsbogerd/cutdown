@@ -14,7 +14,7 @@ use std::{
     thread,
     time::Duration,
 };
-const SOFTWARE_TIMEOUT: Duration = Duration::from_secs(8);
+const SOFTWARE_TIMEOUT: Duration = Duration::from_secs(12);
 const HARDWARE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +238,7 @@ impl Probes<'_> {
         .into_iter()
         .find(|s| {
             self.probe(
-                HARDWARE_TIMEOUT,
+                SOFTWARE_TIMEOUT,
                 None,
                 PQ,
                 &["-vf".into(), s.filter().unwrap()],
