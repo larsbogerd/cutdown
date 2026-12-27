@@ -15,6 +15,7 @@ import {
   formatDurationCompactClock,
   formatTimecode,
   parseTimecode,
+  slideTrimRange,
   snapToFrameStart,
 } from "../lib/format";
 import { Button, IconButton } from "./controls";
@@ -95,6 +96,32 @@ export function TrimTimeline({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const [isSliding, setIsSliding] = useState(false);
+  const slideRef = useRef<{
+    pointerId: number;
+    downX: number;
+    downY: number;
+    clientX: number;
+    moved: boolean;
+    startIn: number;
+    startOut: number;
+    startPlayhead: number;
+    anchorTime: number | null;
+    timer: number;
+  } | null>(null);
+  const finishSlide = useCallback(() => {
+    const slide = slideRef.current;
+    if (!slide) return;
+    slideRef.current = null;
+    window.clearTimeout(slide.timer);
+    if (slide.anchorTime !== null) {
+      onEditDrag(false);
+      setIsSliding(false);
+    }
+  }, [onEditDrag]);
+
+  useLayoutEffect(() => finishSlide, [finishSlide, disabled, duration]);
+
   const dragRef = useRef<DragTarget | null>(null);
   useEffect(() => () => {
     if (dragRef.current) onEditDrag(false);
@@ -317,11 +344,66 @@ export function TrimTimeline({
     }
   };
 
+  const isTrimmed = duration > 0 && (trimIn > 0.005 || trimOut < duration - 0.005);
+  const canSlide = isTrimmed && !disabled;
+  const startSlide = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!canSlide || dragRef.current || slideRef.current || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { pointerId, clientX, clientY } = e;
+    e.currentTarget.setPointerCapture(pointerId);
+    slideRef.current = {
+      pointerId,
+      downX: clientX,
+      downY: clientY,
+      clientX,
+      moved: false,
+      startIn: trimIn,
+      startOut: trimOut,
+      startPlayhead: currentTime,
+      anchorTime: null,
+      timer: window.setTimeout(() => {
+        const slide = slideRef.current;
+        if (!slide) return;
+        slide.anchorTime = timeFromClientX(slide.clientX);
+        onEditDrag(true);
+        setIsSliding(true);
+      }, 110),
+    };
+  };
+
+  const moveSlide = (e: React.PointerEvent<HTMLDivElement>) => {
+    const slide = slideRef.current;
+    if (!slide || slide.pointerId !== e.pointerId) return;
+    slide.clientX = e.clientX;
+    if (slide.anchorTime === null) {
+      slide.moved ||= Math.hypot(e.clientX - slide.downX, e.clientY - slide.downY) > 5;
+      return;
+    }
+    const delta = timeFromClientX(e.clientX) - slide.anchorTime;
+    const { nextIn, nextOut } = slideTrimRange(slide.startIn, slide.startOut, delta, duration, fps);
+    onTrimChange(nextIn, nextOut);
+    const shifted = slide.startPlayhead + (nextIn - slide.startIn);
+    onSeek(Math.max(nextIn, Math.min(nextOut ?? duration, shifted)));
+  };
+
+  const endSlide = (e: React.PointerEvent<HTMLDivElement>) => {
+    const slide = slideRef.current;
+    if (!slide || slide.pointerId !== e.pointerId) return;
+    finishSlide();
+    if (
+      e.type === "pointerup" && slide.anchorTime === null && !slide.moved &&
+      Math.hypot(e.clientX - slide.downX, e.clientY - slide.downY) <= 5
+    ) {
+      onSeek(timeFromClientX(e.clientX));
+    }
+  };
+
   const startDrag = (
     e: React.PointerEvent<HTMLElement>,
     target: DragTarget
   ) => {
-    if (disabled || duration <= 0) return;
+    if (disabled || duration <= 0 || slideRef.current) return;
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -415,7 +497,6 @@ export function TrimTimeline({
   }, [duration, zoom]);
 
   const trimDuration = Math.max(0, trimOut - trimIn);
-  const isTrimmed = duration > 0 && (trimIn > 0.005 || trimOut < duration - 0.005);
 
   const keptWidthPx =
     ((pct(trimOut) - pct(trimIn)) / 100) * viewportWidth * zoom;
@@ -665,7 +746,17 @@ export function TrimTimeline({
             <div className="relative h-4.5">
               {duration > 0 && (
                 <div
-                  className="absolute inset-y-0 bg-marker flex items-center justify-center"
+                  onPointerDown={startSlide}
+                  onPointerMove={moveSlide}
+                  onPointerUp={endSlide}
+                  onPointerCancel={endSlide}
+                  onLostPointerCapture={endSlide}
+                  title={canSlide ? "Hold and drag to move the kept range" : undefined}
+                  role={canSlide ? "group" : undefined}
+                  aria-label={canSlide ? "Move the kept range" : undefined}
+                  className={`absolute inset-y-0 flex items-center justify-center ${
+                    isSliding ? "bg-marker-hover cursor-grabbing" : "bg-marker"
+                  } ${canSlide ? "touch-none" : ""} ${canSlide && !isSliding ? "cursor-grab" : ""}`}
                   style={{
                     left: `${pct(trimIn)}%`,
                     width: `${Math.max(0, pct(trimOut) - pct(trimIn))}%`,
@@ -675,7 +766,7 @@ export function TrimTimeline({
                     className={
                       labelFits
                         ? "text-note font-semibold text-marker-ink whitespace-nowrap"
-                        : `absolute text-note font-semibold text-ink whitespace-nowrap ${
+                        : `absolute pointer-events-none text-note font-semibold text-ink whitespace-nowrap ${
                             labelOnLeft ? "right-full mr-4.5" : "left-full ml-4.5"
                           }`
                     }
@@ -743,7 +834,10 @@ export function TrimTimeline({
               className="absolute top-4 bottom-0 z-20 -translate-x-1/2 flex flex-col items-center pointer-events-none"
               style={{ left: `${pct(currentTime)}%` }}
             >
-              <div className="w-2.5 h-2 shrink-0 bg-ink [clip-path:polygon(0_0,100%_0,50%_100%)]" />
+              <div
+                onPointerDown={(e) => startDrag(e, "playhead")}
+                className="pointer-events-auto touch-none cursor-ew-resize w-2.5 h-2 shrink-0 bg-ink [clip-path:polygon(0_0,100%_0,50%_100%)]"
+              />
               <div className="flex-1 w-0.5 -mt-0.5 bg-ink outline outline-black/60" />
             </div>
           )}

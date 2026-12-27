@@ -33,6 +33,7 @@ import {
   replaceFileExtension,
   resolveSelectedAudioIndices,
   shortEncoderLabel,
+  slideTrimRange,
   snapToFrameStart,
   stripKnownVideoExtension,
   suggestionLabel,
@@ -746,5 +747,37 @@ describe("labels in the export panel and queue", () => {
       "H.264",
       "Up to 10 MB",
     ]);
+  });
+});
+
+describe("slideTrimRange", () => {
+  it.each<[number, number, number | null]>([
+    [1.039, 3, 6],
+    [-0.51, 1.48, 4.48],
+    [-9, 0, 3],
+    [4.97, 6.96, 9.96],
+    [4.99, 7, null],
+    [12, 7, null],
+  ])("slides by %s seconds at 25 fps", (delta, nextIn, nextOut) => {
+    expect(slideTrimRange(2, 5, delta, 10, 25)).toEqual({ nextIn, nextOut });
+  });
+
+  it("preserves the frame count at fractional frame rates", () => {
+    const fps = 30000 / 1001;
+    for (let frame = -30; frame <= 90; frame++) {
+      const { nextIn, nextOut } = slideTrimRange(30 / fps, 103 / fps, frame / fps, 10, fps);
+      expect(nextIn * fps).toBeCloseTo(30 + frame, 10);
+      expect((nextOut! - nextIn) * fps).toBeCloseTo(73, 10);
+    }
+  });
+
+  it("uses the clip end even for a partial final frame", () => {
+    expect(slideTrimRange(1, 4, 20, 10.03, 25)).toEqual({ nextIn: 7, nextOut: null });
+  });
+
+  it("handles empty, full and zero-length ranges", () => {
+    expect(slideTrimRange(0, 0, 1, 0, 24)).toEqual({ nextIn: 0, nextOut: null });
+    expect(slideTrimRange(0, 10, -5, 10, 24)).toEqual({ nextIn: 0, nextOut: null });
+    expect(slideTrimRange(2, 2, 1, 10, 24)).toEqual({ nextIn: 3, nextOut: 3 });
   });
 });

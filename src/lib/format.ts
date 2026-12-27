@@ -986,3 +986,22 @@ export function createDefaultSettings(): ExportSettings {
     hardwareAcceleration: true,
   };
 }
+
+export function slideTrimRange(
+  startIn: number,
+  startOut: number,
+  deltaSec: number,
+  duration: number,
+  fps: number
+): { nextIn: number; nextOut: number | null } {
+  const span = Math.max(0, startOut - startIn);
+  const lastIn = Math.max(0, duration - span);
+  const clampedIn = Math.min(lastIn, Math.max(0, startIn + deltaSec));
+  const halfFrame = fps > 0 ? 0.5 / fps : 0;
+  // Check before rounding down so a partial final frame can reach the end.
+  if (clampedIn + span >= duration - halfFrame) {
+    return { nextIn: snapToFrameStart(lastIn, fps), nextOut: null };
+  }
+  const nextIn = snapToFrameStart(clampedIn, fps);
+  return { nextIn, nextOut: Math.min(duration, nextIn + span) };
+}
