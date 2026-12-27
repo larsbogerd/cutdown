@@ -699,11 +699,11 @@ describe("formatBytesMax", () => {
     [1_070_000_000, "1.07 GB"],
     [1_440_000_001, "1.45 GB"],
   ])("rounds %s bytes up to %s", (bytes, expected) => {
-    expect(formatBytesMax(bytes)).toBe(`Up to ~${expected}`);
+    expect(formatBytesMax(bytes)).toBe(`Up to ${expected}`);
   });
 
   it.each([-1, NaN, Infinity, -Infinity])("treats %s as zero", (bytes) => {
-    expect(formatBytesMax(bytes)).toBe("Up to ~0 B");
+    expect(formatBytesMax(bytes)).toBe("Up to 0 B");
   });
 });
 

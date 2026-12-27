@@ -426,7 +426,9 @@ export function ExportInspector({
           (audioMuted || selectedTrackIndices.length === 0
             ? "No audio"
             : audioCount === 1
-              ? "With audio"
+              ? isWebm
+                ? "Opus"
+                : "AAC"
               : `${selectedTrackIndices.length} of ${audioCount} audio tracks`),
       ].filter((detail): detail is string => Boolean(detail))
     : [];
@@ -935,7 +937,11 @@ export function ExportInspector({
           )}
 
           <div className="min-h-7 flex items-center justify-between gap-2">
-            <label className="flex items-center gap-2 whitespace-nowrap cursor-pointer">
+            <label
+              className={`flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                settings.codec === "vp9" || hardwareUnused ? "opacity-50" : ""
+              }`}
+            >
               <Checkbox
                 checked={settings.hardwareAcceleration}
                 onChange={(e) =>
@@ -1131,22 +1137,11 @@ export function ExportInspector({
                 Can&apos;t fit in {fitTargetMb} MB
               </Notice>
             ) : estimate ? (
-              <>
-                <span className="text-readout font-medium">
-                  {estimate.estimatedBytesMax != null
-                    ? formatBytesMax(estimate.estimatedBytesMax)
-                    : fitTargetMb !== null && settings.codec !== "proRes"
-                      ? `~${formatSizeUnderLimit(estimate.estimatedBytes)}`
-                      : `~${formatBytes(estimate.estimatedBytes)}`}
-                </span>
-                <span className="text-ink-2">
-                  {estimate.estimatedBytesMax != null
-                    ? "usually smaller"
-                    : fitTargetMb !== null && settings.codec !== "proRes"
-                      ? `of ${fitTargetMb} MB`
-                      : "estimated"}
-                </span>
-              </>
+              <span className="text-readout font-medium">
+                {estimate.estimatedBytesMax != null
+                  ? formatBytesMax(estimate.estimatedBytesMax)
+                  : `~${formatBytes(estimate.estimatedBytes)}`}
+              </span>
             ) : (
               <span className="text-ink-2">
                 {estimating
