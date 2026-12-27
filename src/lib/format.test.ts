@@ -3,7 +3,7 @@ import {
   applyCodecChange,
   applyContainerChange,
   applyCropAspect,
-  applyViabilitySuggestion,
+  applyViabilityFix,
   buildOutputFileName,
   codecDisplayName,
   computeAspectMatchedCrop,
@@ -13,7 +13,9 @@ import {
   createDefaultSettings,
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
+  describeFix,
   describeQueueItem,
+  describeSizeWarning,
   folderFromPath,
   formatBitrate,
   formatBytes,
@@ -40,15 +42,16 @@ import {
   slideTrimRange,
   snapToFrameStart,
   stripKnownVideoExtension,
-  suggestionLabel,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
 import type {
   ContainerFormat,
   ExportEstimate,
   ExportSettings,
+  FixChange,
   MediaInfo,
   QueueItemView,
+  ViabilityFix,
   VideoCodec,
 } from "../types/ipc";
 
@@ -189,49 +192,172 @@ describe("applyCropAspect", () => {
   });
 });
 
-describe("applyViabilitySuggestion", () => {
-  it("only flips the affected Match Source field on dropResolution", () => {
+const fixOf = (
+  changes: FixChange[],
+  rest: Partial<ViabilityFix> = {}
+): ViabilityFix => ({
+  changes,
+  resultingViability: "green",
+  slower: false,
+  ...rest,
+});
+const to720p: FixChange = { resolution: { width: 1280, height: 720 } };
+const to30fps: FixChange = { fps: { num: 30, den: 1 } };
+
+describe("applyViabilityFix", () => {
+  it("changes only the settings the fix names", () => {
     const base = createDefaultSettings();
-    const updated = applyViabilitySuggestion(base, mockMedia, {
-      dropResolution: { width: 1280, height: 720 },
+    expect(applyViabilityFix(base, fixOf([to720p]))).toEqual({
+      ...base,
+      resolution: { custom: { width: 1280, height: 720 } },
     });
-    expect(updated.resolution).toEqual({ custom: { width: 1280, height: 720 } });
-    expect(updated.fps).toBe("matchSource");
-    expect(updated.codec).toBe("h264");
+    expect(applyViabilityFix(base, fixOf([to30fps]))).toEqual({
+      ...base,
+      fps: { custom: { num: 30, den: 1 } },
+    });
   });
 
-  it("applies dropFps, switchCodec, trimUnderSeconds, and raiseLimitMb", () => {
-    const base = {
+  it("applies every change of a combined fix and keeps the rest", () => {
+    const tracks = {
+      audioIndices: [0, 2],
+      trackMode: "explicit" as const,
+      mixDown: false,
+      sampleRate: "matchSource" as const,
+      channels: "matchSource" as const,
+      bitrateKbps: null,
+    };
+    const base: ExportSettings = {
       ...createDefaultSettings(),
       trimIn: 10,
       trimOut: 250,
+      // The planner checked HEVC in this file type, so it must not change.
+      container: "mov",
       rateControl: { fitToSize: { targetMb: 10, maxQuality: true } },
+      audio: { tracks },
     };
+    const before = structuredClone(base);
+    expect(
+      applyViabilityFix(
+        base,
+        fixOf([{ codec: "hevc" }, to720p, to30fps, "mixAudio"])
+      )
+    ).toEqual({
+      ...base,
+      codec: "hevc",
+      resolution: { custom: { width: 1280, height: 720 } },
+      fps: { custom: { num: 30, den: 1 } },
+      audio: { tracks: { ...tracks, mixDown: true } },
+    });
+    // Undo restores the old object, so it has to stay as it was.
+    expect(base).toEqual(before);
+  });
+});
 
-    const fpsRes = applyViabilitySuggestion(base, mockMedia, {
-      dropFps: { num: 30, den: 1 },
-    });
-    expect(fpsRes.fps).toEqual({ custom: { num: 30, den: 1 } });
-    expect(fpsRes.resolution).toBe("matchSource");
+describe("Fit to size warnings", () => {
+  const estimateOf = (rest: Partial<ExportEstimate>) =>
+    ({
+      viability: "amber",
+      dimensions: { width: 1920, height: 1080 },
+      fps: { num: 60, den: 1 },
+      durationSeconds: 160,
+      audioBps: [128_000],
+      fixes: [],
+      longestFittingSeconds: null,
+      smallestLimitMb: null,
+      ...rest,
+    }) as ExportEstimate;
 
-    const codecRes = applyViabilitySuggestion(base, mockMedia, {
-      switchCodec: "hevc",
+  it.each<[FixChange[], Partial<ViabilityFix>, string, string]>([
+    [[{ codec: "hevc" }], { slower: true }, "Switch to HEVC", "Slower, plays on most devices"],
+    [[{ codec: "hevc" }], {}, "Switch to HEVC", "Plays on most devices"],
+    [[{ codec: "av1" }], { slower: true }, "Switch to AV1", "Slower, plays on newer devices"],
+    [[to720p], {}, "Use 720p", "Smaller frame, keeps 60 fps"],
+    [[to30fps], {}, "Use 30 fps", "Keeps 1080p, less smooth motion"],
+    [[{ codec: "hevc" }, to720p], { slower: true }, "Use HEVC at 720p", "Slower, smaller frame"],
+    [[{ codec: "hevc" }, to720p, to30fps], {}, "Use HEVC at 720p, 30 fps", "Smaller, less smooth"],
+    [["mixAudio"], {}, "Mix audio into one track", "One track instead of 3"],
+    [[to720p, "mixAudio"], {}, "Use 720p", "Smaller frame, keeps 60 fps, one audio track"],
+  ])("describes %j", (changes, rest, action, tradeOff) => {
+    const estimate = estimateOf({ audioBps: [64_000, 64_000, 64_000] });
+    expect(describeFix(fixOf(changes, rest), estimate)).toEqual({
+      action,
+      tradeOff,
     });
-    expect(codecRes.codec).toBe("hevc");
-    expect(codecRes.container).toBe("mp4");
+  });
 
-    const trimRes = applyViabilitySuggestion(base, mockMedia, {
-      trimUnderSeconds: 45,
-    });
-    expect(trimRes.trimIn).toBe(10);
-    expect(trimRes.trimOut).toBe(55);
+  it("names sizes in any shape", () => {
+    const action = (width: number, height: number) =>
+      describeFix(fixOf([{ resolution: { width, height } }]), estimateOf({})).action;
+    expect(action(720, 1280)).toBe("Use 720p");
+    expect(action(3840, 2160)).toBe("Use 4K");
+    expect(action(608, 1080)).toBe("Use 608×1080");
+  });
 
-    const mbRes = applyViabilitySuggestion(base, mockMedia, {
-      raiseLimitMb: 25,
+  it("calls a drop from 240 to 60 fps smooth", () => {
+    const estimate = estimateOf({ fps: { num: 240, den: 1 } });
+    const to60fps: FixChange = { fps: { num: 60, den: 1 } };
+    expect(describeFix(fixOf([to60fps]), estimate).tradeOff).toBe(
+      "Keeps 1080p, still smooth"
+    );
+    expect(describeFix(fixOf([to720p, to60fps]), estimate).tradeOff).toBe(
+      "Smaller frame"
+    );
+  });
+
+  it("introduces the fixes for a tight limit", () => {
+    const hint = (count: number) =>
+      describeSizeWarning(
+        estimateOf({ fixes: Array(count).fill(fixOf([to720p])) }),
+        100
+      );
+    expect(hint(3)).toEqual({
+      message: "100 MB is tight for this clip. Fast scenes may look blurry.",
+      hint: "Any of these should fix it:",
     });
-    expect(mbRes.rateControl).toEqual({
-      fitToSize: { targetMb: 25, maxQuality: true },
+    expect(hint(2).hint).toBe("Either of these should fix it:");
+    expect(hint(1).hint).toBe("This should fix it:");
+    expect(hint(0).hint).toBeNull();
+  });
+
+  it("says when fixes for a blocked export will look soft", () => {
+    const red = (...fixes: ViabilityFix[]) =>
+      describeSizeWarning(estimateOf({ viability: "red", fixes }), 10);
+    const soft = fixOf([to720p], { resultingViability: "amber" });
+    expect(red(soft, soft)).toEqual({
+      message: "This clip won't fit in 10 MB at 1080p, 60 fps.",
+      hint: "These fit, but will look soft:",
     });
+    expect(red(soft).hint).toBe("This fits, but will look soft:");
+    expect(red(fixOf([to720p])).hint).toBe("This fits:");
+    expect(red(fixOf([to720p]), fixOf([to30fps])).hint).toBe("These fit:");
+  });
+
+  it("explains a dead end in plain text", () => {
+    const deadEnd = (rest: Partial<ExportEstimate>) =>
+      describeSizeWarning(
+        estimateOf({
+          viability: "red",
+          durationSeconds: 600,
+          audioBps: [64_000],
+          longestFittingSeconds: 447,
+          smallestLimitMb: 14,
+          ...rest,
+        }),
+        10
+      );
+    expect(deadEnd({})).toEqual({
+      message: "This clip is too long for 10 MB.",
+      hint: "Keep 7:27 or less, or raise the limit to 14 MB.",
+    });
+    expect(deadEnd({ longestFittingSeconds: null }).hint).toBe(
+      "Raise the limit to 14 MB."
+    );
+    expect(deadEnd({ durationSeconds: 900 }).message).toBe(
+      "This clip is too long for 10 MB. Audio takes up most of that."
+    );
+    expect(deadEnd({ durationSeconds: 1500 }).message).toBe(
+      "The audio alone is too big for 10 MB."
+    );
   });
 });
 
@@ -684,7 +810,7 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
       )
     ).toEqual({ custom: { width: 1920, height: 1080 } });
 
-    // Inverting a dropResolution suggestion (360x638 on 4K 9:16 crop) recovers a 16:9 full-frame base
+    // Inverting a resolution fix (360x638 on 4K 9:16 crop) recovers a 16:9 full-frame base
     const droppedBase = deriveBaseResolutionFromCropped(
       { custom: { width: 360, height: 638 } },
       crop9x16,
@@ -758,13 +884,6 @@ describe("labels in the export panel and queue", () => {
     expect(formatTimeLeft(0.4)).toBe("Almost done");
     expect(formatTimeLeft(12.4)).toBe("12 s left");
     expect(formatTimeLeft(150)).toBe("3 min left");
-  });
-
-  it("names the exact result of a suggestion", () => {
-    expect(
-      suggestionLabel({ dropResolution: { width: 360, height: 638 } })
-    ).toBe("Use 360×638");
-    expect(suggestionLabel({ raiseLimitMb: 12 })).toBe("Allow 12 MB");
   });
 
   it("blocks only a size limit that can't be reached", () => {
@@ -894,7 +1013,6 @@ describe("Issue #22: WebM and VP9", () => {
 
   it("names VP9 and its encoder", () => {
     expect(codecDisplayName("vp9")).toBe("VP9");
-    expect(suggestionLabel({ switchCodec: "vp9" })).toBe("Switch to VP9");
     expect(friendlyEncoderLabel("libvpx-vp9")).toBe("CPU (VP9)");
   });
 });

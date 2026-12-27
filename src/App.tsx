@@ -22,10 +22,10 @@ import type {
   PreviewSession,
   QueueItemView,
   Resolution,
-  ViabilitySuggestion,
+  ViabilityFix,
 } from "./types/ipc";
 import {
-  applyViabilitySuggestion,
+  applyViabilityFix,
   buildOutputFileName,
   computeAspectMatchedCrop,
   computeCroppedOutputResolution,
@@ -1421,20 +1421,20 @@ export default function App() {
     }
   };
 
-  const handleApplySuggestion = (suggestion: ViabilitySuggestion) => {
+  const handleApplyFix = (fix: ViabilityFix) => {
     if (!media) return;
-    setSettings((prev) => {
-      const next = applyViabilitySuggestion(prev, media, suggestion);
-      if (next.resolution !== prev.resolution) {
-        baseResolutionRef.current = deriveBaseResolutionFromCropped(
-          next.resolution,
-          prev.crop,
-          media,
-          preview
-        );
-      }
-      return next;
-    });
+    const prev = settingsRef.current;
+    // One update for all changes, so one Undo step takes them all back.
+    const next = applyViabilityFix(prev, fix);
+    if (next.resolution !== prev.resolution) {
+      baseResolutionRef.current = deriveBaseResolutionFromCropped(
+        next.resolution,
+        prev.crop,
+        media,
+        preview
+      );
+    }
+    setSettings(next);
     setActivePresetName(null);
   };
 
@@ -2060,7 +2060,7 @@ export default function App() {
           onSelectPreset={handleSelectPreset}
           onSavePreset={(name) => void handleSavePreset(name)}
           onDeletePreset={(name) => void handleDeletePreset(name)}
-          onApplySuggestion={handleApplySuggestion}
+          onApplyFix={handleApplyFix}
           onToggleSoloAudio={(idx) =>
             setSoloAudioTrackIndex((prev) => (prev === idx ? null : idx))
           }

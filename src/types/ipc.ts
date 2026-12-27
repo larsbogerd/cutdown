@@ -74,12 +74,20 @@ export interface ExportSettings {
 
 export type ViabilityLevel = "green" | "amber" | "red";
 
-export type ViabilitySuggestion =
-  | { dropResolution: Dimensions }
-  | { dropFps: Rational }
-  | { switchCodec: VideoCodec }
-  | { trimUnderSeconds: number }
-  | { raiseLimitMb: number };
+/** One setting a fix changes. */
+export type FixChange =
+  | { codec: VideoCodec }
+  | { resolution: Dimensions }
+  | { fps: Rational }
+  | "mixAudio";
+
+/** A fix the planner has already tried. Its changes belong together. */
+export interface ViabilityFix {
+  changes: FixChange[];
+  resultingViability: ViabilityLevel;
+  /** Moves the export to a slower encoder. */
+  slower: boolean;
+}
 
 export interface ExportEstimate {
   dimensions: Dimensions;
@@ -95,8 +103,11 @@ export interface ExportEstimate {
   targetBytes: number | null;
   bitsPerPixel: number | null;
   viability: ViabilityLevel;
-  maxRecommendedSeconds: number | null;
-  suggestions: ViabilitySuggestion[];
+  /** Best first. Empty for exports that look sharp. */
+  fixes: ViabilityFix[];
+  /** These two are only set when no fix makes the export fit. */
+  longestFittingSeconds: number | null;
+  smallestLimitMb: number | null;
   notes: string[];
 }
 

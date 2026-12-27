@@ -127,8 +127,11 @@ fn blocked_and_advisory_estimates() {
             level == ViabilityLevel::Red
         );
         if level != ViabilityLevel::Green {
-            assert_eq!(e.suggestions.len(), 6);
-            assert!(e.max_recommended_seconds.unwrap() < seconds);
+            // Fifteen minutes in 10 MB leaves no room for any video.
+            let blocked = level == ViabilityLevel::Red;
+            assert_eq!(e.fixes.is_empty(), blocked);
+            assert_eq!(e.longest_fitting_seconds.is_some(), blocked);
+            assert_eq!(e.smallest_limit_mb.is_some(), blocked);
         }
     }
     for mb in [0, u64::MAX] {
@@ -526,7 +529,7 @@ fn fit_ceiling_leaves_tight_limits_and_unknown_sources_alone() {
             assert_eq!(before.video_bps, after.video_bps);
             assert_eq!(before.viability, after.viability);
             assert_eq!(before.encoder, after.encoder);
-            assert_eq!(before.suggestions, after.suggestions);
+            assert_eq!(before.fixes, after.fixes);
             assert_eq!(before.notes, after.notes);
         }
         let s = settings(10.0, 500, codec);
@@ -712,34 +715,6 @@ fn partial_sdr_metadata_only_defaults_unknown_tags() {
 }
 
 #[test]
-fn suggestions_preserve_portrait_orientation_and_ntsc_cadence() {
-    let mut m = media();
-    m.video.crop_width = 1080;
-    m.video.crop_height = 1920;
-    m.video.display_width = 1080;
-    m.video.display_height = 1920;
-    m.video.r_frame_rate = Rational {
-        num: 60000,
-        den: 1001,
-    };
-    let e = estimate_export(&m, &settings(45.0, 10, VideoCodec::H264), &caps()).unwrap();
-    assert!(
-        e.suggestions
-            .contains(&ViabilitySuggestion::DropResolution(Dimensions {
-                width: 720,
-                height: 1280
-            }))
-    );
-    assert!(
-        e.suggestions
-            .contains(&ViabilitySuggestion::DropFps(Rational {
-                num: 30000,
-                den: 1001
-            }))
-    );
-}
-
-#[test]
 fn low_target_bitrate_warns_without_blocking() {
     for (video_kbps, level) in [
         (300, ViabilityLevel::Amber),
@@ -879,7 +854,7 @@ fn vp9_rate_control_flags() {
 }
 
 #[test]
-fn vp9_tight_limits_suggest_av1_and_block() {
+fn vp9_tight_limits_warn_and_block() {
     let estimate = |seconds| {
         let s = ExportSettings {
             trim_out: Some(seconds),
@@ -887,17 +862,7 @@ fn vp9_tight_limits_suggest_av1_and_block() {
         };
         estimate_export(&media(), &s, &caps()).unwrap()
     };
-    let amber = estimate(45.0);
-    assert_eq!(amber.viability, ViabilityLevel::Amber);
-    let switches: Vec<_> = amber
-        .suggestions
-        .iter()
-        .filter(|s| matches!(s, ViabilitySuggestion::SwitchCodec(_)))
-        .collect();
-    assert_eq!(
-        switches,
-        [&ViabilitySuggestion::SwitchCodec(VideoCodec::Av1)]
-    );
+    assert_eq!(estimate(45.0).viability, ViabilityLevel::Amber);
     assert_eq!(estimate(900.0).viability, ViabilityLevel::Red);
 }
 
@@ -1003,3 +968,5 @@ fn opus_routing_mute_and_size_steps() {
     let flags = args(&plan_export(&m, &s, &c).unwrap(), 1);
     assert!(flags.contains("-an") && !flags.contains("opus"));
 }
+
+mod fixes;
