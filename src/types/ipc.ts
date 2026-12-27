@@ -222,6 +222,7 @@ export interface AppSettings {
   rememberLastOutputFolder: boolean;
   lastOutputFolder: string | null;
   skipSplitConfirmation: boolean;
+  playExportSound: boolean;
   checkUpdatesOnLaunch: boolean;
 }
 

@@ -96,6 +96,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
     skipSplitConfirmation: false,
+    playExportSound: true,
     checkUpdatesOnLaunch: true,
   },
   builtInPresets: [
@@ -389,6 +390,11 @@ export async function onPreviewReady(
   return listen<PreviewReadyEvent>("preview-ready", (event) => {
     handler(event.payload);
   });
+}
+
+export async function onExportCompleted(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen("export-completed", handler);
 }
 
 export async function onExportProgress(
