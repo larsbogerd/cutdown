@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Loader2 } from "lucide-react";
+import { parseReleaseNotes, type ReleaseSpan } from "../lib/releaseNotes";
 import { formatBytes } from "../lib/format";
 import {
   checkForUpdates,
@@ -24,6 +25,53 @@ function formatReleaseDate(date: string | null): string | null {
   return parsed && !Number.isNaN(parsed.getTime())
     ? parsed.toLocaleDateString(undefined, { dateStyle: "medium" })
     : null;
+}
+
+function renderSpans(spans: ReleaseSpan[]) {
+  return spans.map((span, i) => {
+    switch (span.type) {
+      case "text":
+        return span.text;
+      case "bold":
+        return <strong key={i} className="font-medium text-ink">{span.text}</strong>;
+      case "code":
+        return (
+          <code key={i} className="font-mono text-[11px] bg-stage/80 px-1 py-0.5 rounded text-ink">
+            {span.text}
+          </code>
+        );
+    }
+  });
+}
+
+function ReleaseNotes({ notes, version }: { notes: string; version: string }) {
+  const blocks = parseReleaseNotes(notes, version);
+  if (!blocks.length) return null;
+
+  return (
+    <div className="max-h-48 overflow-y-auto wrap-anywhere space-y-2 text-ink-2">
+      {blocks.map((block, i) => {
+        switch (block.type) {
+          case "heading":
+            return (
+              <h4 key={i} className="text-ink font-medium">
+                {renderSpans(block.spans)}
+              </h4>
+            );
+          case "paragraph":
+            return <p key={i}>{renderSpans(block.spans)}</p>;
+          case "list":
+            return (
+              <ul key={i} className="list-disc pl-4 space-y-1">
+                {block.items.map((item, j) => (
+                  <li key={j}>{renderSpans(item)}</li>
+                ))}
+              </ul>
+            );
+        }
+      })}
+    </div>
+  );
 }
 
 export function UpdatesSection({
@@ -124,9 +172,7 @@ export function UpdatesSection({
               </Button>
             </div>
             {updater.notes && (
-              <p className="max-h-32 overflow-y-auto whitespace-pre-wrap text-ink-2">
-                {updater.notes}
-              </p>
+              <ReleaseNotes notes={updater.notes} version={updater.version} />
             )}
           </>
         )}
