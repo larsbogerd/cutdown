@@ -205,18 +205,6 @@ export function formatBitrate(bps: number): string {
   return `${(safe / 1_000_000).toFixed(1)} Mbps`;
 }
 
-/** Short form for labels: "12 Mbps", "9.2 Mbps", "640 kbps". */
-export function formatMbps(bps: number): string {
-  return bps < 999_500 ? formatBitrate(bps) : `${Number((bps / 1e6).toFixed(1))} Mbps`;
-}
-
-/** The automatic video bitrate, for example "Auto (up to 9.2 Mbps)". */
-export function describeAutoBitrate(estimate: ExportEstimate | null): string {
-  if (estimate?.videoBps) return `Auto (${formatMbps(estimate.videoBps)})`;
-  if (estimate?.maxVideoBps) return `Auto (up to ${formatMbps(estimate.maxVideoBps)})`;
-  return "Auto";
-}
-
 export function rationalToNumber(r: Rational): number {
   if (!r || !Number.isFinite(r.num) || !Number.isFinite(r.den) || r.den <= 0) {
     return 0;

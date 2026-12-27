@@ -153,6 +153,24 @@ summary:focus-visible,
     cursor: not-allowed;
   }
 
+  /* Still shown, but something else decides for now. Using it takes over again. */
+  .overridden {
+    --color-ink: var(--color-ink-3);
+    --color-ink-2: var(--color-ink-3);
+    --color-warn: var(--color-ink-3);
+    --color-error: var(--color-ink-3);
+    color: var(--color-ink);
+  }
+
+  .overridden .check {
+    opacity: 0.55;
+  }
+
+  /* Already dimmed by its colors. */
+  .overridden .control:disabled {
+    opacity: 1;
+  }
+
   .slider {
     appearance: none;
     height: 16px;

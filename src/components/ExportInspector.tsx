@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { BookmarkPlus, Check, ChevronRight, Headphones, Link2, Trash2, Unlink2, X } from "lucide-react";
 import type {
   ContainerFormat,
@@ -27,7 +27,6 @@ import {
   CONTAINER_CODECS,
   containerUnavailableReason,
   cropToDisplayDimensions,
-  describeAutoBitrate,
   describeFix,
   describeSizeWarning,
   FILE_TYPES,
@@ -39,7 +38,6 @@ import {
   formatBytesRange,
   formatDurationShort,
   formatFps,
-  formatMbps,
   formatSizeUnderLimit,
   formatTimeLeft,
   isHardwareEncoder,
@@ -53,12 +51,9 @@ import {
   sourceFormat,
   staysWithinSource,
 } from "../lib/format";
-import {
-  customBitrate,
-  rememberedRate,
-  replacedLimitMb,
-  type RateMemory,
-} from "../lib/rateMemory";
+import { MATCH_SOURCE_PRESET } from "../lib/clipActions";
+import { rememberedRate, type RateMemory } from "../lib/rateMemory";
+import { BitrateControl } from "./BitrateControl";
 import {
   Button,
   CheckField,
@@ -77,6 +72,13 @@ interface ExportInspectorProps {
   settings: ExportSettings;
   rateMemory: RateMemory;
   estimate: ExportEstimate | null;
+  /**
+   * The same export set by Quality or Fit to size. Differs from `estimate` for a
+   * custom bitrate. Null until it is known for exactly these settings.
+   */
+  autoEstimate: ExportEstimate | null;
+  /** The bitrate of the last automatic estimate, kept while a new one is made. */
+  baselineMbps: number | null;
   estimateError: string | null;
   estimating: boolean;
   capabilities: HardwareCapabilities | null;
@@ -173,34 +175,13 @@ const RATE_MODES = [
   { id: "fitToSize", label: "Fit to size" },
 ] as const;
 
-const SLIDER_KEYS = [
-  "ArrowLeft",
-  "ArrowRight",
-  "ArrowUp",
-  "ArrowDown",
-  "Home",
-  "End",
-  "PageUp",
-  "PageDown",
-];
-
-// The slider is logarithmic: 1 to 2 Mbps matters as much as 20 to 40.
-const MIN_MBPS = 0.5;
-const MAX_MBPS = 100;
-const mbpsToSlider = (mbps: number) =>
-  (Math.log(Math.max(MIN_MBPS, Math.min(MAX_MBPS, mbps)) / MIN_MBPS) /
-    Math.log(MAX_MBPS / MIN_MBPS)) *
-  100;
-const sliderToMbps = (position: number) => {
-  const mbps = MIN_MBPS * (MAX_MBPS / MIN_MBPS) ** (position / 100);
-  return Number(mbps.toPrecision(2));
-};
-
 export function ExportInspector({
   media,
   settings,
   rateMemory,
   estimate,
+  autoEstimate,
+  baselineMbps,
   estimateError,
   estimating,
   capabilities,
@@ -241,31 +222,39 @@ export function ExportInspector({
   const [presetDraftName, setPresetDraftName] = useState("");
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
   const [customSizeSelected, setCustomSizeSelected] = useState(false);
-  const [bitrateDragging, setBitrateDragging] = useState(false);
 
-  useEffect(() => {
-    if (!bitrateDragging) return;
-    const events = ["pointerup", "pointercancel", "keyup", "blur"] as const;
-    const stop = () => setBitrateDragging(false);
-    for (const event of events) window.addEventListener(event, stop);
-    return () => {
-      for (const event of events) window.removeEventListener(event, stop);
-      onEditDrag(false);
-    };
-  }, [bitrateDragging, onEditDrag]);
-  // Start before the first change arrives, so that the drag includes it.
-  const startBitrateDrag = () => {
-    onEditDrag(true);
-    setBitrateDragging(true);
-  };
-
+  // Match source stands on its own above the groups.
+  const matchSourcePreset = builtInPresets.find(
+    (p) => p.name === MATCH_SOURCE_PRESET.name
+  );
   const presetGroups = [
-    { label: "Built in", builtIn: true, presets: builtInPresets },
-    { label: "Yours", builtIn: false, presets: customPresets },
+    {
+      label: "Built in",
+      builtIn: true,
+      presets: builtInPresets.filter((p) => p !== matchSourcePreset),
+    },
+    { label: "Saved", builtIn: false, presets: customPresets },
   ];
   const activePresetName = activePreset?.name;
   const unavailable = (candidate: ExportSettings) =>
     codecUnavailableReason(candidate, capabilities, media);
+
+  const presetOption = (preset: Preset, builtIn: boolean) => {
+    // Keep saved presets editable even if the encoder is gone.
+    const candidate = { ...preset.settings, audio: settings.audio };
+    const reason = builtIn
+      ? unavailable(matchSourceFormat(candidate, media, capabilities).settings)
+      : null;
+    return (
+      <option
+        key={preset.name}
+        value={presetKey(preset.name, builtIn)}
+        disabled={!!reason}
+      >
+        {preset.name}{reason && ` (${reason})`}
+      </option>
+    );
+  };
 
   const source = sourceFormat(media);
   const matched = matchSourceFormat(settings, media, capabilities);
@@ -363,14 +352,25 @@ export function ExportInspector({
     settings.codec !== "proRes" && "targetBitrate" in settings.rateControl
       ? settings.rateControl.targetBitrate.videoKbps
       : null;
-  const replacedMb = replacedLimitMb(rateMemory, settings.rateControl);
-  const notes = (estimate?.notes ?? [])
-    .filter((note) => note !== matched.note)
-    .map((note) => (
-      <p key={note} className="text-note text-ink-2">
-        {note}
-      </p>
-    ));
+  // A custom bitrate leaves the mode it replaced in place, so that nothing above
+  // the slider moves during a drag and the way back stays in view.
+  const fitShown =
+    fitTargetMb !== null ||
+    (customKbps !== null && rateMemory.auto === "fitToSize");
+  const fitOverridden = fitShown && customKbps !== null;
+  const fit = rateMemory.fit;
+
+  const visibleNotes = (from: ExportEstimate | null) =>
+    (from?.notes ?? []).filter((note) => note !== matched.note);
+  const sizeNotes = visibleNotes(
+    customKbps === null ? (autoEstimate ?? estimate) : autoEstimate
+  );
+  const customNotes =
+    customKbps === null
+      ? []
+      : visibleNotes(estimate).filter(
+          (note) => !(fitShown && sizeNotes.includes(note))
+        );
 
   const estimateTitle =
     estimate?.estimatedBytesMin != null && estimate.estimatedBytesMax != null
@@ -444,13 +444,8 @@ export function ExportInspector({
     });
   };
 
-  const updateFit = (patch: { targetMb?: number; maxQuality?: boolean }) => {
-    if (!("fitToSize" in settings.rateControl)) return;
-    setRate({ fitToSize: { ...settings.rateControl.fitToSize, ...patch } });
-  };
-
-  const updateBitrate = (mbps: number) =>
-    setRate({ targetBitrate: { videoKbps: Math.max(100, Math.round(mbps * 1000)) } });
+  const updateFit = (patch: { targetMb?: number; maxQuality?: boolean }) =>
+    setRate({ fitToSize: { ...fit, ...patch } });
 
   const heightForWidth = (w: number) =>
     Math.max(16, snapEvenRound(w / activeAspectRatio));
@@ -517,8 +512,8 @@ export function ExportInspector({
                 activePreset ? presetKey(activePreset.name, activePreset.builtIn) : ""
               }
               onChange={(e) => {
-                for (const { presets, builtIn } of presetGroups) {
-                  const found = presets.find(
+                for (const builtIn of [true, false]) {
+                  const found = (builtIn ? builtInPresets : customPresets).find(
                     (p) => presetKey(p.name, builtIn) === e.target.value
                   );
                   if (found) return onSelectPreset(found, builtIn);
@@ -526,26 +521,10 @@ export function ExportInspector({
               }}
             >
               {!activePreset && <option value="">Custom settings</option>}
+              {matchSourcePreset && presetOption(matchSourcePreset, true)}
               {presetGroups.map(({ label, builtIn, presets }) => presets.length > 0 && (
                 <optgroup key={label} label={label}>
-                  {presets.map((p) => {
-                    // Keep saved presets editable even if the encoder is gone.
-                    const candidate = { ...p.settings, audio: settings.audio };
-                    const reason = builtIn
-                      ? unavailable(
-                          matchSourceFormat(candidate, media, capabilities).settings
-                        )
-                      : null;
-                    return (
-                      <option
-                        key={p.name}
-                        value={presetKey(p.name, builtIn)}
-                        disabled={!!reason}
-                      >
-                        {p.name}{reason && ` (${reason})`}
-                      </option>
-                    );
-                  })}
+                  {presets.map((p) => presetOption(p, builtIn))}
                 </optgroup>
               ))}
             </Select>
@@ -638,36 +617,29 @@ export function ExportInspector({
             <>
               <Segments
                 label="How to set the file size"
-                value={fitTargetMb === null ? "quality" : "fitToSize"}
+                value={fitShown ? "fitToSize" : "quality"}
+                overridden={fitOverridden}
                 options={RATE_MODES}
                 onChange={(mode) => {
-                  // A custom bitrate already shows as Quality.
-                  if (mode === "fitToSize" ? fitTargetMb === null : fitTargetMb !== null) {
+                  // From Quality, a custom bitrate already shows as Quality.
+                  if (fitOverridden || (mode === "fitToSize") !== fitShown) {
                     setRate(rememberedRate(rateMemory, mode));
                   }
                 }}
               />
 
-              {fitTargetMb === null && (
+              {!fitShown && (
                 <>
                   <Row label="Quality">
                     <Select
                       aria-label="Quality"
                       className="flex-1"
-                      value={
-                        "quality" in settings.rateControl
-                          ? settings.rateControl.quality
-                          : "custom"
-                      }
+                      value={customKbps === null ? rateMemory.quality : "custom"}
                       onChange={(e) =>
                         setRate({ quality: e.target.value as QualityStop })
                       }
                     >
-                      {customKbps !== null && (
-                        <option value="custom">
-                          Custom ({formatMbps(customKbps * 1000)})
-                        </option>
-                      )}
+                      {customKbps !== null && <option value="custom">Custom</option>}
                       {QUALITY_STOPS.map((stop) => (
                         <option key={stop.id} value={stop.id}>
                           {stop.label}
@@ -675,24 +647,26 @@ export function ExportInspector({
                       ))}
                     </Select>
                   </Row>
-                  {"quality" in settings.rateControl &&
-                    settings.rateControl.quality === "matchSource" &&
-                    staysWithinSource(media, estimate) && (
-                      <p className="text-note text-ink-2">
+                  {rateMemory.quality === "matchSource" &&
+                    staysWithinSource(media, autoEstimate) && (
+                      // Not true for a custom bitrate, but keep its space.
+                      <p
+                        className={`text-note text-ink-2 ${customKbps === null ? "" : "invisible"}`}
+                      >
                         Stays within the original&apos;s size.
                       </p>
                     )}
                 </>
               )}
 
-              {"fitToSize" in settings.rateControl && (
-                <>
+              {fitShown && (
+                <div className={`space-y-2 ${fitOverridden ? "overridden" : ""}`}>
                   <Row label="Maximum size">
                     <NumberField
                       min={0.1}
                       allowDecimal
                       unit="MB"
-                      value={settings.rateControl.fitToSize.targetMb}
+                      value={fit.targetMb}
                       onCommit={(targetMb) => updateFit({ targetMb })}
                       aria-label="Maximum size"
                       className="w-22 shrink-0"
@@ -719,23 +693,32 @@ export function ExportInspector({
                   <CheckField
                     label="Best quality, slower export"
                     hint="Uses the CPU. Helps at tight limits."
-                    checked={settings.rateControl.fitToSize.maxQuality}
+                    checked={fit.maxQuality}
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
 
-                  {media && estimate && !estimating && (
+                  {media && autoEstimate && autoEstimate.viability !== "green" && (
                     <SizeAdvice
-                      estimate={estimate}
-                      targetMb={settings.rateControl.fitToSize.targetMb}
+                      estimate={autoEstimate}
+                      targetMb={fit.targetMb}
+                      disabled={fitOverridden}
                       onApplyFix={onApplyFix}
                     />
                   )}
-                </>
+                </div>
               )}
             </>
           )}
 
-          {customKbps === null && notes}
+          {sizeNotes.length > 0 && (
+            <div
+              className={`space-y-2 ${
+                fitOverridden ? "overridden" : customKbps === null ? "" : "invisible"
+              }`}
+            >
+              <Notes notes={sizeNotes} />
+            </div>
+          )}
         </section>
 
         <section className="px-4 py-2.5 bg-panel space-y-2">
@@ -929,76 +912,22 @@ export function ExportInspector({
           )}
 
           {settings.codec !== "proRes" && (
-            <Row label="Bitrate">
-              <Select
-                aria-label="Bitrate"
-                className="flex-1"
-                value={customKbps === null ? "auto" : "custom"}
-                onChange={(e) =>
-                  setRate(
-                    e.target.value === "auto"
-                      ? rememberedRate(rateMemory, rateMemory.auto)
-                      : customBitrate(rateMemory, estimate, media)
-                  )
-                }
-              >
-                <option value="auto">
-                  {customKbps === null ? describeAutoBitrate(estimate) : "Auto"}
-                </option>
-                <option value="custom">Custom</option>
-              </Select>
-              {customKbps !== null && (
-                <NumberField
-                  min={0.2}
-                  max={200}
-                  step={0.5}
-                  allowDecimal
-                  unit="Mbps"
-                  value={customKbps / 1000}
-                  formatValue={(v) => String(Number(v.toFixed(2)))}
-                  onCommit={updateBitrate}
-                  className="w-24 shrink-0"
-                  aria-label="Video bitrate"
-                />
-              )}
-            </Row>
+            <BitrateControl
+              customMbps={customKbps === null ? null : customKbps / 1000}
+              baselineMbps={baselineMbps}
+              onChange={(mbps) =>
+                setRate({
+                  targetBitrate: { videoKbps: Math.max(1, Math.round(mbps * 1000)) },
+                })
+              }
+              onReset={() => setRate(rememberedRate(rateMemory, rateMemory.auto))}
+              onDragStateChange={onEditDrag}
+            />
           )}
-
-          {customKbps !== null && (
-            <>
-              <Row label="">
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  step={1}
-                  aria-label="Video bitrate slider"
-                  aria-valuetext={`${customKbps / 1000} Mbps`}
-                  value={mbpsToSlider(customKbps / 1000)}
-                  onPointerDown={startBitrateDrag}
-                  onKeyDown={(e) => {
-                    if (!SLIDER_KEYS.includes(e.key)) return;
-                    // The arrow keys would also step through the clip's frames.
-                    e.stopPropagation();
-                    startBitrateDrag();
-                  }}
-                  onChange={(e) =>
-                    updateBitrate(sliderToMbps(Number(e.target.value)))
-                  }
-                  className="slider flex-1 min-w-0"
-                />
-              </Row>
-              {replacedMb !== null && (
-                <p className="text-note text-ink-2">
-                  Replaces the {replacedMb} MB limit.
-                </p>
-              )}
-              {media && estimate?.viability === "amber" && (
-                <Notice tone="warn">This may look soft.</Notice>
-              )}
-              {notes}
-            </>
+          {customKbps !== null && media && estimate?.viability === "amber" && (
+            <Notice tone="warn">This may look soft.</Notice>
           )}
+          <Notes notes={customNotes} />
 
           {media?.video.isHdr && (
             <Row label="Color">
@@ -1414,24 +1343,25 @@ function ExportingBar({
   );
 }
 
+function Notes({ notes }: { notes: string[] }) {
+  return notes.map((note) => (
+    <p key={note} className="text-note text-ink-2">
+      {note}
+    </p>
+  ));
+}
+
 function SizeAdvice({
   estimate,
   targetMb,
+  disabled,
   onApplyFix,
 }: {
   estimate: ExportEstimate;
   targetMb: number;
+  disabled: boolean;
   onApplyFix: (fix: ViabilityFix) => void;
 }) {
-  if (estimate.viability === "green") {
-    return (
-      <p className="text-ink-2">
-        Looks sharp
-        {estimate.videoBps ? ` at about ${formatBitrate(estimate.videoBps)}` : ""}.
-      </p>
-    );
-  }
-
   const { message, hint } = describeSizeWarning(estimate, targetMb);
   return (
     <div className="space-y-2">
@@ -1447,6 +1377,7 @@ function SizeAdvice({
               <Button
                 key={action}
                 className="w-full h-auto! min-h-7 py-1 justify-between! gap-3!"
+                disabled={disabled}
                 onClick={() => onApplyFix(fix)}
               >
                 <span>{action}</span>
