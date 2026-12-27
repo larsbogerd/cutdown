@@ -1,13 +1,25 @@
-# Cutdown
+<div align="center">
 
-Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It runs locally and uses FFmpeg.
+<img src="./docs/icon.png" alt="Cutdown icon" width="88" height="88">
+
+<h1>Cutdown</h1>
+
+Trim, crop, and compress video clips locally.
+
+**[Download](https://github.com/larsbogerd/cutdown/releases/latest)**
+
+<img src="./docs/screenshot.png" alt="Cutdown with a trimmed clip on the timeline and a 25 MB size limit">
+
+</div>
 
 - Trim to the frame or split a clip at the playhead.
 - Preview and mix multi-track audio.
 - Set a file size limit in MB or choose a quality level.
 - Queue multiple exports and keep the original files intact.
 
-## [Download Cutdown](https://github.com/larsbogerd/cutdown/releases/latest)
+FFmpeg is included.
+
+## Install
 
 | System | File |
 |---|---|
@@ -88,14 +100,14 @@ The `.deb` package requires manual updates. For each update, download the new pa
 
 1. Drop a video onto the window.
 2. Press `I` at the start of the section you want. Press `O` at the end.
-3. To change the frame, select **Crop**.
-4. Select **Quality** or enter a limit in MB under **Fit to size**.
+3. To change the frame, select **Crop**. Drag the borders, then select **Apply crop**.
+4. New clips use **Match source**, which keeps the format and stays within the original's size. For a smaller file, pick another **Quality** or enter a limit in MB under **Fit to size**.
 5. Select **Export** or **Add to queue**.
 
 <details>
 <summary>Keyboard shortcuts</summary>
 
-On macOS, use `Cmd` instead of `Ctrl`.
+On macOS, use `Cmd` instead of `Ctrl` and `Option` instead of `Alt`.
 
 | Shortcut | Action |
 |---|---|
@@ -106,6 +118,9 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `J` / `K` / `L` | Play backward, pause or play forward |
 | `S` | Split at the playhead |
 | `+` / `-` | Zoom in or out on the timeline |
+| `Enter` / `Esc` | Apply or cancel the crop |
+| `Alt` or `Ctrl` + drag | Scale the crop from its center |
+| `Shift` + drag | Keep the shape of the crop, or move it in a straight line |
 | `Ctrl` + `O` / `Ctrl` + `N` | Open or close a clip |
 | `Ctrl` + `E` | Export |
 | `Ctrl` + `Shift` + `O` | Queue the current clip or choose files if no clip is open |

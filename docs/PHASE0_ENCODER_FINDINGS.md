@@ -491,3 +491,38 @@ Through the planner and runner, 6 s at 1080p in WebM. The time is for three expo
 * **Overhead** at 24 / 60 / 120 / 240 fps with one track: 594 / 822 / 1,183 / 1,892 bytes per second. Three tracks at 60 fps: 1,566. The planner reserves 1,100, plus 7 per frame above 60 fps and 500 per extra track.
 
 VP9 on QSV and VAAPI isn't probed or used, because it could not be measured here. NVENC, AMF and VideoToolbox have no VP9 encoder.
+
+## Match source (issue 65)
+
+Measured on an Apple M4 with FFmpeg 9.0.2. **Match source** promises a file no larger than this part of the clip.
+
+### Compressed sources use the CPU
+
+VideoToolbox can't limit its quality mode, so a clip where Balanced already needs the CPU also uses it here. The CPU gets a CRF and a one-second limit at 97% of the source. This is an 8 s, 1080p60 clip at 9.2 Mbps:
+
+| Encoder | Size / source | VMAF | Seconds |
+|---|---:|---:|---:|
+| libx264 veryfast, CRF 23 | 0.88 | 58.1 | 1.7 |
+| libx264 veryfast, CRF 18 | 0.90 | 59.3 | 1.7 |
+| **libx264 medium, CRF 18** | 0.89 | 74.1 | 3.5 |
+| libx265 superfast, CRF 27 / 22 / 18 | 0.89 | 62.2–62.5 | 3.7 |
+
+* **x264 uses `medium` up to 1080p60**, and `veryfast` above that to stay quick.
+* **AV1 has no limit when the source has room**, because its expected rate is far lower. VP9 always takes two passes.
+
+### High-bitrate sources use hardware
+
+Hardware gets a plain bitrate at 95% of the limit. The limit is also at most **0.4 bits per pixel**, so ProRes sources don't turn into 1.7 Gbps H.264.
+
+VideoToolbox starts far above its bitrate and needs a few seconds to make up for it. These are the lowest and highest overshoots at 5, 10, 20 and 40 Mbps on a noisy 60 fps test pattern, the worst case found:
+
+| Encoder | 0.5 s | 1 s | 2 s | 4 s |
+|---|---:|---:|---:|---:|
+| H.264, 720p | 47–71% | 18–38% | 7–16% | 3–5% |
+| H.264, 1080p | 61–92% | 23–45% | 7–17% | 4–5% |
+| HEVC, 720p | 56–118% | 19–59% | 5–27% | 2–10% |
+| HEVC, 1080p | 152–178% | 62–87% | 17–40% | 4–14% |
+
+* **Clips under 4 s use the CPU.** They take a moment anyway.
+* **A hardware export that still outgrows the source is encoded again** on the CPU, which holds the limit.
+* **The quality preview** encodes 1.75 s before the shown frame instead of 1 s when a bitrate drives the export, and is marked as an estimate.

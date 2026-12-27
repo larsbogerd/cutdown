@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
+import formats from "../../crates/cutdown-core/tests/fixtures/formats.json";
 import {
   applyCodecChange,
   applyContainerChange,
-  applyCropAspect,
+  applyPreset,
   applyViabilityFix,
   buildOutputFileName,
   codecDisplayName,
+  codecSwitchNote,
+  codecUnavailableReason,
+  CONTAINER_CODECS,
+  containerUnavailableReason,
+  FILE_TYPES,
   computeAspectMatchedCrop,
   computeCroppedOutputResolution,
   computeSplitPoint,
   createBatchTemplate,
   createDefaultSettings,
+  createMatchSourceSettings,
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
   describeFix,
@@ -34,6 +41,7 @@ import {
   isOverSizeLimit,
   joinPath,
   KNOWN_VIDEO_EXTENSIONS,
+  matchSourceFormat,
   normalizeTemplateAudio,
   parseTimecode,
   replaceFileExtension,
@@ -41,6 +49,9 @@ import {
   shortEncoderLabel,
   slideTrimRange,
   snapToFrameStart,
+  sourceFormat,
+  sourceVideoBitrate,
+  staysWithinSource,
   stripKnownVideoExtension,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
@@ -49,6 +60,7 @@ import type {
   ExportEstimate,
   ExportSettings,
   FixChange,
+  HardwareCapabilities,
   MediaInfo,
   QueueItemView,
   ViabilityFix,
@@ -60,6 +72,7 @@ const mockMedia: MediaInfo = {
   durationSeconds: 300,
   sizeBytes: 1_250_000_000,
   format: "matroska,webm",
+  container: "mkv",
   bitrate: 33_000_000,
   video: {
     streamIndex: 0,
@@ -189,56 +202,6 @@ describe("formatBytes, formatBitrate, formatFps, friendlyEncoderLabel", () => {
     );
     expect(friendlyEncoderLabel("h264_nvenc")).toBe("NVIDIA NVENC (H.264)");
     expect(friendlyEncoderLabel("libx264")).toBe("CPU (x264)");
-  });
-});
-
-describe("applyCropAspect", () => {
-  it("snaps free crops to even pixels within source bounds", () => {
-    const result = applyCropAspect(
-      { x: 13, y: 7, width: 955, height: 539 },
-      "free",
-      1920,
-      1080
-    );
-    expect(result.x % 2).toBe(0);
-    expect(result.y % 2).toBe(0);
-    expect(result.width % 2).toBe(0);
-    expect(result.height % 2).toBe(0);
-    expect(result.x + result.width).toBeLessThanOrEqual(1920);
-    expect(result.y + result.height).toBeLessThanOrEqual(1080);
-  });
-
-  it("constrains 9:16 and 1:1 presets cleanly centered with even pixels", () => {
-    const vertical = applyCropAspect(
-      { x: 0, y: 0, width: 1920, height: 1080 },
-      "ratio9x16",
-      1920,
-      1080
-    );
-    expect(vertical).toEqual({ x: 656, y: 0, width: 608, height: 1080 });
-
-    const square = applyCropAspect(
-      { x: 0, y: 0, width: 1920, height: 1080 },
-      "ratio1x1",
-      1920,
-      1080
-    );
-    expect(square).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
-  });
-
-  it("keeps crops inside odd-dimension sources", () => {
-    const res = applyCropAspect(
-      { x: 5, y: 5, width: 1919, height: 1079 },
-      "ratio16x9",
-      1919,
-      1079
-    );
-    expect(res.x % 2).toBe(0);
-    expect(res.y % 2).toBe(0);
-    expect(res.width % 2).toBe(0);
-    expect(res.height % 2).toBe(0);
-    expect(res.x + res.width).toBeLessThanOrEqual(1918);
-    expect(res.y + res.height).toBeLessThanOrEqual(1078);
   });
 });
 
@@ -657,58 +620,65 @@ describe("M6 + L1: anamorphic crop bounds & non-shrinking aspect switching", () 
     };
     expect(getCropBounds(anamorphic)).toEqual({ width: 1440, height: 1080 });
   });
-
-  it("computes aspect switches from full frame without cumulative shrinking", () => {
-    const full = { x: 0, y: 0, width: 1920, height: 1080 };
-    const r916 = applyCropAspect(full, "ratio9x16", 1920, 1080);
-    const r169 = applyCropAspect(full, "ratio16x9", 1920, 1080);
-    const r11 = applyCropAspect(full, "ratio1x1", 1920, 1080);
-    expect(r916).toEqual({ x: 656, y: 0, width: 608, height: 1080 });
-    expect(r169).toEqual({ x: 0, y: 0, width: 1920, height: 1080 });
-    expect(r11).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
-  });
 });
 
-describe("L5: fallback built-in presets match Rust defaults", () => {
-  it("exposes ProRes 422 and Web 1080p H.264 with matchSource fps", async () => {
-    const boot = await getAppBootstrap();
-    const prores = boot.builtInPresets.find(
-      (p) => p.name === "ProRes 422"
+describe("export presets", () => {
+  it("matches the Rust presets and every default setting in order", async () => {
+    const { builtInPresets } = await getAppBootstrap();
+    expect(createDefaultSettings()).toEqual(formats.defaults);
+    expect(builtInPresets).toEqual(
+      formats.presets.map(({ name, settings }) => ({
+        name,
+        settings: { ...formats.defaults, ...settings },
+      }))
     );
-    expect(prores).toBeDefined();
-    expect(prores?.settings.codec).toBe("proRes");
-    expect(prores?.settings.container).toBe("mov");
+  });
 
-    const webm = boot.builtInPresets.find(
-      (p) => p.name === "Web — Compact WebM"
-    );
-    expect(webm?.settings).toEqual({
+  it("preserves clip edits, explicit track selection and mute for all built-ins", async () => {
+    const { builtInPresets } = await getAppBootstrap();
+    const settings: ExportSettings = {
       ...createDefaultSettings(),
-      codec: "vp9",
-      container: "webm",
-    });
-
-    expect(boot.builtInPresets[0].name).toBe("Match Source — H.264");
-    expect(boot.builtInPresets[0].settings.rateControl).toEqual({
-      quality: "balanced",
-    });
-
-    const web1080 = boot.builtInPresets.find(
-      (p) => p.name === "Web 1080p H.264"
-    );
-    expect(web1080).toBeDefined();
-    expect(web1080?.settings.fps).toBe("matchSource");
-    expect(web1080?.settings.resolution).toEqual({
-      custom: { width: 1920, height: 1080 },
-    });
-
-    for (const preset of boot.builtInPresets) {
-      expect(preset.settings.audio).not.toBe("mute");
-      if (preset.settings.audio !== "mute") {
-        expect(preset.settings.audio.tracks.trackMode).toBe("first");
-        expect(preset.settings.audio.tracks.audioIndices).toEqual([]);
+      trimIn: 4,
+      trimOut: 16,
+      crop: { x: 10, y: 30, width: 720, height: 720 },
+      audio: {
+        tracks: {
+          trackMode: "explicit",
+          audioIndices: [1, 2],
+          channels: "matchSource",
+          sampleRate: "matchSource",
+          bitrateKbps: null,
+          mixDown: false,
+        },
+      },
+    };
+    for (const preset of builtInPresets) {
+      for (const audio of [settings.audio, "mute"] as const) {
+        expect(
+          applyPreset({ ...settings, audio }, preset.settings, true, mockMedia)
+        ).toEqual({
+          ...matchSourceFormat(preset.settings, mockMedia, null).settings,
+          trimIn: settings.trimIn,
+          trimOut: settings.trimOut,
+          crop: settings.crop,
+          audio,
+        });
       }
     }
+  });
+
+  it("keeps a legacy custom preset's own audio and normalizes MOV with AV1", () => {
+    const saved: ExportSettings = {
+      ...createDefaultSettings(),
+      codec: "av1",
+      container: "mov",
+      audio: "mute",
+    };
+    expect(applyPreset(createDefaultSettings(), saved, false, mockMedia)).toEqual({
+      ...saved,
+      container: "mp4",
+    });
+    expect(saved.container).toBe("mov");
   });
 });
 
@@ -907,17 +877,6 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
       width: 576,
       height: 576,
     });
-
-    // applyCropAspect with 1:1 on anamorphic also yields 396x576
-    const presetSquare = applyCropAspect(
-      { x: 0, y: 0, width: 720, height: 576 },
-      "ratio1x1",
-      720,
-      576,
-      parX,
-      parY
-    );
-    expect(presetSquare).toEqual({ x: 162, y: 0, width: 396, height: 576 });
   });
 });
 
@@ -999,27 +958,33 @@ describe("slideTrimRange", () => {
   });
 });
 
-describe("Issue #22: WebM and VP9", () => {
-  const using = (codec: VideoCodec, container: ContainerFormat) => ({
+const capabilities = (...names: string[]): HardwareCapabilities => ({
+  encoders: Object.fromEntries(
+    names.map((name) => [name, { main10: true, quality: true, cbr: false, device: null }])
+  ),
+  toneMap: "perceptualScale",
+  version: "test",
+});
+
+describe("file type and codec", () => {
+  const using = (codec: VideoCodec, container: ContainerFormat): ExportSettings => ({
     ...createDefaultSettings(),
     codec,
     container,
   });
   const formatOf = ({ codec, container }: ExportSettings) => [codec, container];
 
-  it("switches the file type only when the new codec can't use it", () => {
-    for (const [from, codec, expected] of [
-      [using("h264", "mp4"), "vp9", "webm"],
-      [using("h264", "mkv"), "vp9", "mkv"],
-      [using("proRes", "mov"), "vp9", "webm"],
-      [using("vp9", "webm"), "av1", "webm"],
-      [using("vp9", "webm"), "h264", "mp4"],
-      [using("av1", "webm"), "hevc", "mp4"],
-      [using("vp9", "webm"), "proRes", "mov"],
-      [using("vp9", "mkv"), "hevc", "mkv"],
-      [using("proRes", "mov"), "av1", "mp4"],
-    ] as Array<[ExportSettings, VideoCodec, ContainerFormat]>) {
-      expect(formatOf(applyCodecChange(from, codec))).toEqual([codec, expected]);
+  it("matches Rust in order and never changes the file type on a codec edit", () => {
+    expect(FILE_TYPES).toEqual(Object.keys(formats.codecs));
+    expect(CONTAINER_CODECS).toEqual(formats.codecs);
+    for (const container of FILE_TYPES) {
+      const allowed = CONTAINER_CODECS[container];
+      const base = using(allowed[0], container);
+      for (const codec of ["h264", "hevc", "av1", "vp9", "proRes"] as const) {
+        const next = applyCodecChange(base, codec);
+        expect(next.container).toBe(container);
+        expect(next.codec).toBe(allowed.includes(codec) ? codec : base.codec);
+      }
     }
   });
 
@@ -1031,6 +996,9 @@ describe("Issue #22: WebM and VP9", () => {
       [using("vp9", "webm"), "mkv", "vp9"],
       [using("vp9", "webm"), "mp4", "h264"],
       [using("av1", "webm"), "mp4", "av1"],
+      [using("av1", "webm"), "mov", "h264"],
+      [using("hevc", "mp4"), "mov", "hevc"],
+      [using("proRes", "mov"), "mkv", "h264"],
     ] as Array<[ExportSettings, ContainerFormat, VideoCodec]>) {
       expect(formatOf(applyContainerChange(from, container))).toEqual([
         expected,
@@ -1039,20 +1007,81 @@ describe("Issue #22: WebM and VP9", () => {
     }
   });
 
-  it("leaves every other setting alone", () => {
+  it("explains automatic codec changes only", () => {
+    const base = createDefaultSettings();
+    const webm = applyContainerChange(base, "webm");
+    expect(codecSwitchNote(base, webm)).toBe(
+      "Switched to VP9 — WebM doesn't support H.264."
+    );
+    expect(codecSwitchNote(webm, base)).toBe(
+      "Switched to H.264 — MP4 doesn't support VP9."
+    );
+    const av1 = applyCodecChange(webm, "av1");
+    expect(codecSwitchNote(webm, av1)).toBeNull();
+    expect(codecSwitchNote(av1, applyContainerChange(av1, "mp4"))).toBeNull();
+  });
+
+  it("suspends Fit to size for ProRes and restores the exact limit on leaving MOV", async () => {
     const settings: ExportSettings = {
       ...createDefaultSettings(),
       trimIn: 3,
-      rateControl: { fitToSize: { targetMb: 10, maxQuality: true } },
+      rateControl: { fitToSize: { targetMb: 12.5, maxQuality: true } },
       audio: "mute",
     };
-    const expected = { ...settings, codec: "vp9", container: "webm" };
-    expect(applyCodecChange(settings, "vp9")).toEqual(expected);
-    expect(applyContainerChange(settings, "webm")).toEqual(expected);
+    const mov = applyContainerChange(settings, "mov");
+    const proRes = applyCodecChange(mov, "proRes");
+    expect(proRes).toEqual({ ...settings, codec: "proRes", container: "mov" });
+    expect(applyContainerChange(proRes, "mp4")).toEqual(settings);
+    expect(applyCodecChange(proRes, "hevc")).toEqual({ ...mov, codec: "hevc" });
+    const editing = (await getAppBootstrap()).builtInPresets[5];
+    expect(applyPreset(settings, editing.settings, true, mockMedia)).toEqual(proRes);
+  });
+
+  it("skips unavailable codecs and supports hardware-only and software-only options", () => {
+    const caps = capabilities("hevc_videotoolbox", "libsvtav1", "prores_ks");
+    const base = using("vp9", "webm");
+    expect(applyContainerChange(base, "mp4", caps)).toEqual(using("hevc", "mp4"));
+    expect(applyContainerChange(base, "mp4", null)).toEqual(createDefaultSettings());
+    expect(applyContainerChange(base, "mov", capabilities())).toBe(base);
+    const mov = using("hevc", "mov");
+    expect(codecUnavailableReason(createDefaultSettings(), caps, null)).toBe(
+      "unavailable"
+    );
+    expect(applyCodecChange(mov, "h264", caps)).toBe(mov);
+    expect(applyCodecChange(mov, "proRes", caps)).toEqual(using("proRes", "mov"));
+    expect(applyContainerChange(mov, "webm", caps)).toEqual(using("av1", "webm"));
+    const cpu = { ...mov, hardwareAcceleration: false };
+    const next = applyContainerChange(cpu, "mp4", caps);
+    expect(next.codec).toBe("av1");
+    expect(codecSwitchNote(cpu, next)).toBe("Switched to AV1 — HEVC is unavailable.");
+  });
+
+  it("requires Opus for WebM only when the clip includes selected audio", () => {
+    const caps = capabilities("libvpx-vp9", "libsvtav1");
+    const media = { ...mockMedia, audioTracks: [{ audioIndex: 0 }] } as MediaInfo;
+    const base = createDefaultSettings();
+    expect(containerUnavailableReason(base, "webm", caps, media)).toBe(
+      "Opus audio unavailable"
+    );
+    expect(containerUnavailableReason(base, "webm", caps, mockMedia)).toBeNull();
+    expect(applyContainerChange(base, "webm", caps, media)).toBe(base);
+    for (const codec of CONTAINER_CODECS.webm) {
+      const webm = using(codec, "webm");
+      expect(codecUnavailableReason(webm, caps, media)).toBe("Opus audio unavailable");
+      expect(codecUnavailableReason(webm, caps, mockMedia)).toBeNull();
+      expect(codecUnavailableReason({ ...webm, audio: "mute" }, caps, media)).toBeNull();
+      expect(
+        codecUnavailableReason(
+          webm,
+          capabilities(...Object.keys(caps.encoders), "libopus"),
+          media
+        )
+      ).toBeNull();
+    }
   });
 
   it("locks the file name to .webm", () => {
-    const { container } = applyCodecChange(createDefaultSettings(), "vp9");
+    const { container } = applyContainerChange(createDefaultSettings(), "webm");
     expect(buildOutputFileName("Match 1.2 highlights", container)).toBe(
       "Match 1.2 highlights.webm"
     );
@@ -1064,5 +1093,130 @@ describe("Issue #22: WebM and VP9", () => {
   it("names VP9 and its encoder", () => {
     expect(codecDisplayName("vp9")).toBe("VP9");
     expect(friendlyEncoderLabel("libvpx-vp9")).toBe("CPU (VP9)");
+  });
+});
+
+describe("matching the source format", () => {
+  const matching = createMatchSourceSettings();
+  const clip = (
+    container: ContainerFormat | null,
+    codec: string,
+    profile: string | null = null
+  ): MediaInfo => ({
+    ...mockMedia,
+    container,
+    video: { ...mockMedia.video, codec, profile },
+    audioTracks: [{ audioIndex: 0, bitrate: null }] as MediaInfo["audioTracks"],
+  });
+  const caps = (missing: string[] = []): HardwareCapabilities => ({
+    encoders: Object.fromEntries(
+      formats.encoders
+        .filter((name) => !missing.includes(name))
+        .map((name) => [name, { quality: false, main10: false, cbr: false, device: null }])
+    ),
+    toneMap: "unavailable",
+    version: "8.0",
+  });
+
+  it.each(formats.matching)("follows the table shared with Rust: $source", (row) => {
+    const { container, codec, profile } = row.source;
+    const media = clip(container as ContainerFormat | null, codec, profile);
+    expect(matchSourceFormat(matching, media, caps(row.missing))).toEqual({
+      settings: {
+        ...matching,
+        container: row.container,
+        codec: row.codec,
+        proResProfile: row.proResProfile ?? "standard",
+      },
+      note: row.note,
+    });
+  });
+
+  it("only touches settings that match the source", () => {
+    const media = clip("mov", "hevc");
+    const fixed = createDefaultSettings();
+    expect(matchSourceFormat(fixed, media, caps()).settings).toBe(fixed);
+    const { settings } = matchSourceFormat(matching, media, caps());
+    expect(settings).toMatchObject({ matchFormat: true, container: "mov", codec: "hevc" });
+    expect(matchSourceFormat(settings, media, caps()).settings).toBe(settings);
+  });
+
+  it("goes back to MP4 with H.264 without a clip", () => {
+    const { settings } = matchSourceFormat(matching, clip("mov", "prores", "HQ"), null);
+    expect(settings.codec).toBe("proRes");
+    expect(matchSourceFormat(settings, null, null)).toEqual({ settings: matching, note: null });
+  });
+
+  it("falls back when a setting rules out the clip's codec", () => {
+    const media = clip("mov", "hevc");
+    const hardwareOnly = caps(["libx265"]);
+    hardwareOnly.encoders.hevc_videotoolbox = {
+      quality: false, main10: true, cbr: true, device: null,
+    };
+    expect(matchSourceFormat(matching, media, hardwareOnly).settings.codec).toBe("hevc");
+    // Without the clip's bitrate, Match source needs a quality mode.
+    const unknown = { ...media, bitrate: null };
+    expect(matchSourceFormat(matching, unknown, hardwareOnly).settings.codec).toBe("h264");
+    const cpu = { ...matching, hardwareAcceleration: false };
+    expect(matchSourceFormat(cpu, media, hardwareOnly).settings.codec).toBe("h264");
+  });
+
+  it("stops matching when the user picks a file type or codec, or a fix does", () => {
+    const { settings } = matchSourceFormat(matching, clip("mov", "h264"), null);
+    expect(applyCodecChange(settings, "hevc").matchFormat).toBe(false);
+    expect(applyContainerChange(settings, "mkv").matchFormat).toBe(false);
+    const fix = (change: FixChange): ViabilityFix => ({
+      changes: [change], resultingViability: "green", slower: false,
+    });
+    expect(applyViabilityFix(settings, fix({ codec: "hevc" })).matchFormat).toBe(false);
+    expect(
+      applyViabilityFix(settings, fix({ fps: { num: 30, den: 1 } })).matchFormat
+    ).toBe(true);
+  });
+
+  it("resolves presets for the open clip", () => {
+    const media = clip("webm", "vp9");
+    const next = applyPreset(createDefaultSettings(), matching, true, media, caps());
+    expect(next).toEqual({ ...matching, container: "webm", codec: "vp9" });
+    // Bulk templates keep the choice, and every file then gets its own format.
+    expect(createBatchTemplate(next, media).matchFormat).toBe(true);
+  });
+
+  it("marks only values the clip really has as its own", () => {
+    expect(sourceFormat(null)).toEqual({ container: null, codec: null, proResProfile: null });
+    expect(sourceFormat(clip("mov", "prores", "LT"))).toEqual({
+      container: "mov", codec: "proRes", proResProfile: "lt",
+    });
+    expect(sourceFormat(clip("mov", "prores", "4444")).proResProfile).toBeNull();
+    expect(sourceFormat(clip("mov", "h264", "High")).proResProfile).toBeNull();
+    expect(sourceFormat(clip(null, "mpeg2video"))).toEqual({
+      container: null, codec: null, proResProfile: null,
+    });
+  });
+});
+
+describe("Match source size", () => {
+  const media: MediaInfo = {
+    ...mockMedia,
+    bitrate: 10_000_000,
+    audioTracks: [{ audioIndex: 0, bitrate: 200_000 }] as MediaInfo["audioTracks"],
+  };
+  const estimate = (bytes: number, max?: number) =>
+    ({ durationSeconds: 8, estimatedBytes: bytes, estimatedBytesMax: max }) as ExportEstimate;
+
+  it("reads the clip's video bitrate without its audio", () => {
+    expect(sourceVideoBitrate(media)).toBe(9_800_000);
+    expect(sourceVideoBitrate({ ...media, bitrate: null })).toBeNull();
+    expect(sourceVideoBitrate({ ...media, bitrate: 150_000 })).toBeNull();
+  });
+
+  it("promises to stay within the source only when that is certain", () => {
+    expect(staysWithinSource(null, null)).toBe(true);
+    expect(staysWithinSource(media, null)).toBe(true);
+    expect(staysWithinSource(media, estimate(6_000_000, 9_900_000))).toBe(true);
+    // A larger resolution needs more data than the source has.
+    expect(staysWithinSource(media, estimate(6_000_000, 10_100_000))).toBe(false);
+    expect(staysWithinSource(media, estimate(10_100_000))).toBe(false);
+    expect(staysWithinSource({ ...media, bitrate: null }, null)).toBe(false);
   });
 });

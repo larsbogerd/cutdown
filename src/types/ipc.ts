@@ -17,7 +17,7 @@ export type Fps = MatchOr<Rational>;
 export type VideoCodec = "h264" | "hevc" | "av1" | "vp9" | "proRes";
 export type ContainerFormat = "mp4" | "mkv" | "mov" | "webm";
 export type ProResProfile = "proxy" | "lt" | "standard" | "hq";
-export type QualityStop = "low" | "balanced" | "high" | "nearLossless";
+export type QualityStop = "low" | "balanced" | "high" | "nearLossless" | "matchSource";
 
 export type RateControl =
   | { quality: QualityStop }
@@ -66,6 +66,8 @@ export interface ExportSettings {
   codec: VideoCodec;
   container: ContainerFormat;
   proResProfile: ProResProfile;
+  /** Take the container, codec and ProRes profile from each source file. */
+  matchFormat: boolean;
   rateControl: RateControl;
   hdrHandling: HdrHandling;
   audio: AudioSelection;
@@ -95,6 +97,8 @@ export interface ExportEstimate {
   durationSeconds: number;
   encoder: string;
   videoBps: number | null;
+  /** Highest likely rate, when a quality level sets the size instead of a bitrate. */
+  maxVideoBps?: number | null;
   audioBps: number[];
   overheadBytes: number;
   estimatedBytes: number;
@@ -191,6 +195,8 @@ export interface MediaInfo {
   durationSeconds: number;
   sizeBytes: number;
   format: string;
+  /** Null for file types Cutdown can't write, such as TS and AVI. */
+  container: ContainerFormat | null;
   bitrate: number | null;
   video: VideoStream;
   audioTracks: AudioTrack[];
@@ -382,4 +388,6 @@ export interface QueueDuplicateResult {
 export interface QualitySample {
   source: string;
   sample: string;
+  /** The full export may distribute its bits differently. */
+  estimate: boolean;
 }

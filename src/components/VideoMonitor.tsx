@@ -1,5 +1,18 @@
 import type { PreviewAudio } from "../lib/previewAudio";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  resolvePlaybackBoundary,
+  resolvePlaybackBoundaryMode,
+  type PlaybackBoundaryMode,
+} from "../lib/playback";
 import { AlertTriangle, Crop, Headphones, Loader2, X } from "lucide-react";
 import type {
   CropAspectPreset,
@@ -9,13 +22,20 @@ import type {
   PreviewSession,
 } from "../types/ipc";
 import {
-  applyCropAspect,
+  cropToDisplayDimensions,
   getClipDuration,
   getCropBounds,
   getDisplayToCropScale,
-  snapEvenFloor,
   snapToFrameStart,
 } from "../lib/format";
+import {
+  cropPixelRatio,
+  evenFrame,
+  layoutPicture,
+  MIN_CROP_PX,
+  reshapeCrop,
+  setCropField,
+} from "../lib/cropGeometry";
 import { QualityPreview } from "./QualityPreview";
 import { CropOverlay } from "./CropOverlay";
 import { NumberField } from "./NumberField";
@@ -40,8 +60,6 @@ interface VideoMonitorProps {
   cropMode: boolean;
   cropAspect: CropAspectPreset;
   customCropAspectRatio?: number | null;
-  aspectRatioLocked?: boolean;
-  lockedAspectRatio?: number | null;
   matchedOutputLabel?: string | null;
   soloAudioTrackIndex: number | null;
   isDragOver: boolean;
@@ -49,9 +67,11 @@ interface VideoMonitorProps {
   setup: ReactNode;
   onOpenClip: () => void;
   onTimeUpdate: (t: number) => void;
-  onPlayingChange: (playing: boolean) => void;
+  onStop: () => void;
   onToggleCropMode: () => void;
-  onEditDrag: (active: boolean) => void;
+  onApplyCrop: () => void;
+  onCancelCrop: () => void;
+  onCropDrag: (active: boolean, revert?: boolean) => void;
   onCropChange: (
     crop: CropRect | null,
     options?: {
@@ -59,21 +79,36 @@ interface VideoMonitorProps {
       nextAspectPreset?: CropAspectPreset;
     }
   ) => void;
-  onCropAspectChange: (preset: CropAspectPreset) => void;
   onClearSoloAudio: () => void;
   onRequestProxyFallback: () => void;
   onRetryPreview: () => void;
 }
 
+// The monitor gets narrow next to the queue. The size matters more than the position.
+const CROP_FIELDS: Array<{
+  field: keyof CropRect;
+  label: string;
+  name: string;
+  className: string;
+}> = [
+  { field: "x", label: "X", name: "Crop left edge", className: "hidden @min-[860px]:flex" },
+  { field: "y", label: "Y", name: "Crop top edge", className: "hidden @min-[860px]:flex" },
+  { field: "width", label: "W", name: "Crop width", className: "hidden @min-[680px]:flex" },
+  { field: "height", label: "H", name: "Crop height", className: "hidden @min-[680px]:flex" },
+];
+
 const ASPECT_OPTIONS: Array<{ id: CropAspectPreset; label: string }> = [
-  { id: "free", label: "Any shape" },
-  { id: "original", label: "Same as source" },
+  { id: "free", label: "Free" },
+  { id: "original", label: "Source" },
   { id: "ratio16x9", label: "16:9" },
   { id: "ratio9x16", label: "9:16" },
   { id: "ratio1x1", label: "1:1" },
   { id: "ratio4x3", label: "4:3" },
   { id: "ratio4x5", label: "4:5" },
 ];
+
+/** Space around the picture, which also keeps the crop handles inside the monitor. */
+const MONITOR_PADDING_PX = 16;
 
 export function VideoMonitor({
   previewCacheVersion,
@@ -94,25 +129,26 @@ export function VideoMonitor({
   cropMode,
   cropAspect,
   customCropAspectRatio = null,
-  aspectRatioLocked = false,
-  lockedAspectRatio = null,
   matchedOutputLabel = null,
   soloAudioTrackIndex,
   isDragOver,
   setup,
   onOpenClip,
   onTimeUpdate,
-  onPlayingChange,
+  onStop,
   onToggleCropMode,
-  onEditDrag,
+  onApplyCrop,
+  onCancelCrop,
+  onCropDrag,
   onCropChange,
-  onCropAspectChange,
   onClearSoloAudio,
   onRequestProxyFallback,
   onRetryPreview,
 }: VideoMonitorProps) {
   const wellRef = useRef<HTMLDivElement | null>(null);
+  const shapeByKeyboardRef = useRef(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const boundaryMode = useRef<PlaybackBoundaryMode>("trim");
   const seekingRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
   const seekWatchdogRef = useRef<number | null>(null);
@@ -214,23 +250,31 @@ export function VideoMonitor({
   // Post-rotation, pre-SAR pixel dimensions for crop coordinates & bounds
   const { width: cropWidth, height: cropHeight } = getCropBounds(media, preview);
 
-  // Exact fitted video rectangle inside the monitor well (with small 16px padding)
-  const fittedRect = useMemo(() => {
-    const pad = 16;
-    const availW = Math.max(0, wellSize.width - pad * 2);
-    const availH = Math.max(0, wellSize.height - pad * 2);
-    if (availW <= 0 || availH <= 0 || displayWidth <= 0 || displayHeight <= 0) {
-      return { width: 0, height: 0 };
-    }
-    const aspect = displayWidth / displayHeight;
-    let w = availW;
-    let h = w / aspect;
-    if (h > availH) {
-      h = availH;
-      w = h * aspect;
-    }
-    return { width: Math.floor(w), height: Math.floor(h) };
-  }, [wellSize.width, wellSize.height, displayWidth, displayHeight]);
+  // Crop mode shows the full frame. Otherwise only the cropped part is visible,
+  // by moving and scaling the same <video>, so that playback goes on.
+  const shownCrop = cropMode ? null : crop;
+  const picture = useMemo(
+    () =>
+      layoutPicture(
+        {
+          width: wellSize.width - MONITOR_PADDING_PX * 2,
+          height: wellSize.height - MONITOR_PADDING_PX * 2,
+        },
+        { width: displayWidth, height: displayHeight },
+        { width: cropWidth, height: cropHeight },
+        shownCrop
+      ),
+    [
+      wellSize.width,
+      wellSize.height,
+      displayWidth,
+      displayHeight,
+      cropWidth,
+      cropHeight,
+      shownCrop,
+    ]
+  );
+  const pictureReady = picture.view.width > 0 && picture.view.height > 0;
 
   const soloTrackLabel = useMemo(() => {
     if (soloAudioTrackIndex === null || !media) return null;
@@ -297,16 +341,24 @@ export function VideoMonitor({
     const maxTime = Math.max(0, duration - 0.001);
     const frameIndex = Math.max(0, Math.floor(targetTime * fps + 1e-4));
     const midFrame = Math.min(maxTime, (frameIndex + 0.5) / fps);
-    if (Math.abs(vid.currentTime - midFrame) <= 0.002) return;
     if (seekingRef.current) {
       pendingSeekRef.current = midFrame;
       return;
     }
+    if (Math.abs(vid.currentTime - midFrame) <= 0.002) return;
     issueVideoSeek(vid, midFrame, false);
   };
 
+  // Classify the requested position before seeking to the frame midpoint.
+  // Normal time updates and forward speed changes keep the same boundary.
+  const playingForward = playing && shuttleRate >= 0;
+  useLayoutEffect(() => {
+    boundaryMode.current = resolvePlaybackBoundaryMode(currentTime, trimOut, 1 / fps);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playingForward, seekVersion, trimIn, trimOut, fps]);
+
   // Sync external seeks into <video>
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyVideoSeek(currentTime);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seekVersion]);
@@ -341,77 +393,58 @@ export function VideoMonitor({
       vid.playbackRate = Math.max(0.25, Math.min(8, forwardRate));
       if (playing && shuttleRate >= 0) {
         setSeekStalled(false);
-        void vid.play().catch(() => {
-          onPlayingChange(false);
-        });
+        void vid.play().catch(onStop);
       } else {
         const wasPlaying = !vid.paused;
         vid.pause();
         if (wasPlaying) onTimeUpdate(snapToFrameStart(vid.currentTime, fps));
       }
     }
-  }, [playing, shuttleRate, preview?.ready, fps, onPlayingChange, onTimeUpdate]);
+  }, [playing, shuttleRate, preview?.ready, fps, onStop, onTimeUpdate]);
 
-  // Tight rAF loop during forward playback for smooth playhead updates & frame-tight trim-Out looping
-  useEffect(() => {
-    if (!playing || shuttleRate < 0 || !preview?.ready) return;
-    let rafId = 0;
+  // The animation clock and native media events share one boundary decision.
+  const syncPlaybackTime = useCallback((vid: HTMLVideoElement) => {
+    if (shuttleRate < 0 || pendingSeekRef.current !== null) return;
+    const t = vid.currentTime;
+    if (!playing) {
+      // Paused seeks aim at frame midpoints. Keep exact stops at Out and clip end.
+      if (vid.ended || t >= duration) onTimeUpdate(duration);
+      else onTimeUpdate(t === trimOut ? t : snapToFrameStart(t, fps));
+      return;
+    }
 
+    const boundary = resolvePlaybackBoundary({
+      mode: boundaryMode.current, currentTime: t, ended: vid.ended,
+      trimIn, trimOut, duration, loopTrimRange,
+    });
+    if (!boundary) {
+      onTimeUpdate(t);
+      return;
+    }
+
+    if (boundary.action === "loop") {
+      vid.currentTime = boundary.time;
+      if (vid.paused) void vid.play().catch(onStop);
+    } else {
+      vid.pause();
+      if (t !== boundary.time && (!vid.ended || boundary.time < duration)) {
+        vid.currentTime = boundary.time;
+      }
+      onStop();
+    }
+    onTimeUpdate(boundary.time);
+  }, [shuttleRate, playing, duration, fps, trimIn, trimOut, loopTrimRange, onStop, onTimeUpdate]);
+
+  useLayoutEffect(() => {
+    if (!playingForward || !preview?.ready) return;
     const tick = () => {
       const vid = videoRef.current;
-      if (vid && !vid.paused) {
-        const t = vid.currentTime;
-        if (trimOut > trimIn && t >= trimOut - 0.004) {
-          if (loopTrimRange) {
-            vid.currentTime = trimIn;
-            onTimeUpdate(trimIn);
-          } else {
-            vid.pause();
-            vid.currentTime = trimOut;
-            onPlayingChange(false);
-            onTimeUpdate(trimOut);
-            return;
-          }
-        } else {
-          onTimeUpdate(t);
-        }
-      }
+      if (vid && !vid.paused) syncPlaybackTime(vid);
       rafId = requestAnimationFrame(tick);
     };
-
-    rafId = requestAnimationFrame(tick);
+    let rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [
-    playing,
-    shuttleRate,
-    preview?.ready,
-    trimIn,
-    trimOut,
-    loopTrimRange,
-    onTimeUpdate,
-    onPlayingChange,
-  ]);
-
-  const handleVideoTimeUpdate = () => {
-    if (shuttleRate < 0) return;
-    const vid = videoRef.current;
-    if (!vid) return;
-    const t = vid.currentTime;
-    if (loopTrimRange && playing && trimOut > trimIn && t >= trimOut) {
-      vid.currentTime = trimIn;
-      onTimeUpdate(trimIn);
-      return;
-    }
-    if (!loopTrimRange && playing && trimOut > trimIn && t >= trimOut) {
-      vid.pause();
-      onPlayingChange(false);
-      onTimeUpdate(trimOut);
-      return;
-    }
-    // Seeks aim at the middle of a frame. Report where that frame starts, so the
-    // paused time equals the time Set in, Set out and Split will use.
-    onTimeUpdate(playing ? t : snapToFrameStart(t, fps));
-  };
+  }, [playingForward, preview?.ready, syncPlaybackTime]);
 
   // Phase 0 finding: FFmpeg snapshots need (n - 0.5) / fps (opposite of <video>),
   // and snapshots are ONLY shown while proxy builds, if WebView decode/seek fails,
@@ -433,194 +466,197 @@ export function VideoMonitor({
     return `${preview.frameBaseUrl}${sep}t=${ffmpegTime.toFixed(3)}`;
   }, [showFrameImg, preview?.frameBaseUrl, debouncedCropSnapTime, currentTime, fps]);
 
-  const effectiveCrop: CropRect = crop ?? {
-    x: 0,
-    y: 0,
-    width: Math.max(2, snapEvenFloor(cropWidth)),
-    height: Math.max(2, snapEvenFloor(cropHeight)),
-  };
+  const frame = { width: cropWidth, height: cropHeight };
+  const maxCrop = evenFrame(frame);
+  const effectiveCrop: CropRect = crop ?? { x: 0, y: 0, ...maxCrop };
 
   const { parX, parY } = getDisplayToCropScale(media, preview);
-  const effectiveOverlayAspectRatio =
-    customCropAspectRatio != null
-      ? customCropAspectRatio
-      : cropAspect === "free" && aspectRatioLocked && lockedAspectRatio
-        ? lockedAspectRatio
-        : null;
+  const cropRatio = cropPixelRatio(
+    cropAspect,
+    customCropAspectRatio,
+    frame,
+    parX,
+    parY
+  );
+  const croppedSize = crop ? cropToDisplayDimensions(crop, media, preview) : null;
 
-  const handleCropNumericChange = (field: keyof CropRect, parsed: number) => {
-    if (!Number.isFinite(parsed)) return;
-    const next: CropRect = { ...effectiveCrop, [field]: Math.max(0, parsed) };
-    const constrained = applyCropAspect(
-      next,
-      "free",
-      cropWidth,
-      cropHeight,
-      parX,
-      parY
-    );
-    onCropChange(constrained, {
-      clearMatchedAspect: true,
-      nextAspectPreset: "free",
-    });
-  };
+  const outputShapeLabel = matchedOutputLabel ? `Output ${matchedOutputLabel}` : null;
+  const shapeLabel =
+    outputShapeLabel ??
+    ASPECT_OPTIONS.find((opt) => opt.id === cropAspect)?.label ??
+    "";
+
+  const focusCropFrame = () =>
+    wellRef.current
+      ?.querySelector<HTMLElement>("[data-crop-frame]")
+      ?.focus({ preventScroll: true });
 
   const handleAspectSelect = (preset: CropAspectPreset) => {
-    if (preset === "free") {
-      onCropAspectChange("free");
-      if (!crop) return;
-      const next = applyCropAspect(
-        crop,
-        "free",
-        cropWidth,
-        cropHeight,
-        parX,
-        parY
-      );
-      onCropChange(next, {
-        clearMatchedAspect: true,
-        nextAspectPreset: "free",
-      });
-      return;
-    }
-    const fullFrame: CropRect = {
-      x: 0,
-      y: 0,
-      width: cropWidth,
-      height: cropHeight,
-    };
-    const next = applyCropAspect(
-      fullFrame,
-      preset,
-      cropWidth,
-      cropHeight,
-      parX,
-      parY
+    const ratio = cropPixelRatio(preset, null, frame, parX, parY);
+    onCropChange(
+      ratio === null ? crop : reshapeCrop(effectiveCrop, ratio, frame),
+      {
+        clearMatchedAspect: customCropAspectRatio !== null,
+        nextAspectPreset: preset,
+      }
     );
-    onCropChange(next, {
-      clearMatchedAspect: true,
-      nextAspectPreset: preset,
-    });
   };
 
   return (
     <section className="flex-1 min-w-0 min-h-0 flex flex-col">
       {/* This bar is always present, so turning crop on never moves the video. */}
-      <div className="shrink-0 h-10 px-3 bg-panel flex items-center gap-2 overflow-hidden">
-        <Button
-          disabled={!media}
-          onClick={onToggleCropMode}
-          aria-pressed={cropMode}
-          className={cropMode ? "bg-selected!" : ""}
-          title={cropMode ? "Finish cropping" : "Crop the video"}
-        >
-          <Crop className={`w-4 h-4 ${crop ? "text-marker" : "text-ink-2"}`} />
-          {crop && !cropMode ? `Crop ${crop.width}×${crop.height}` : "Crop"}
-        </Button>
+      <div className="@container shrink-0 h-10 px-3 bg-panel flex items-center gap-2">
+        {/* The padding leaves room for the focus ring of the first button. */}
+        <div className="flex-1 min-w-0 h-full -ml-1 pl-1 flex items-center gap-2 overflow-hidden">
+          <Button
+            disabled={!media}
+            onClick={onToggleCropMode}
+            aria-pressed={cropMode}
+            className={cropMode ? "bg-selected!" : ""}
+            title={
+              cropMode
+                ? "Cancel cropping"
+                : crop
+                  ? "Change the crop"
+                  : "Crop the video"
+            }
+          >
+            <Crop className={`w-4 h-4 ${crop ? "text-marker" : "text-ink-2"}`} />
+            {croppedSize && !cropMode
+              ? `Cropped to ${croppedSize.width}×${croppedSize.height}`
+              : "Crop"}
+          </Button>
+
+          {media && cropMode && (
+            <>
+              <Select
+                aria-label="Crop shape"
+                className="shrink-0"
+                fit={shapeLabel}
+                value={outputShapeLabel ? "output" : cropAspect}
+                onPointerDown={() => {
+                  shapeByKeyboardRef.current = false;
+                }}
+                onKeyDown={() => {
+                  shapeByKeyboardRef.current = true;
+                }}
+                onChange={(e) => {
+                  if (e.target.value !== "output") {
+                    handleAspectSelect(e.target.value as CropAspectPreset);
+                  }
+                  // Enter and Esc then work at once. Arrow keys keep the focus here.
+                  if (!shapeByKeyboardRef.current) focusCropFrame();
+                }}
+              >
+                {outputShapeLabel && (
+                  <option value="output">{outputShapeLabel}</option>
+                )}
+                {ASPECT_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+
+              {CROP_FIELDS.map(({ field, label, name, className }) => {
+                const position = field === "x" || field === "y";
+                const side = field === "x" || field === "width" ? "width" : "height";
+                return (
+                  <label
+                    key={field}
+                    className={`shrink-0 items-center gap-1.5 ${className}`}
+                  >
+                    <span className="text-ui text-ink-2">{label}</span>
+                    <NumberField
+                      min={position ? 0 : Math.min(MIN_CROP_PX, maxCrop[side])}
+                      max={
+                        position
+                          ? Math.max(0, maxCrop[side] - effectiveCrop[side])
+                          : maxCrop[side]
+                      }
+                      step={2}
+                      value={effectiveCrop[field]}
+                      onCommit={(val) =>
+                        onCropChange(
+                          setCropField(effectiveCrop, field, val, frame, cropRatio)
+                        )
+                      }
+                      aria-label={name}
+                      className="w-15"
+                    />
+                  </label>
+                );
+              })}
+
+              <Button
+                variant="quiet"
+                disabled={!crop}
+                onClick={() => {
+                  onCropChange(null, {
+                    clearMatchedAspect: true,
+                    nextAspectPreset: "free",
+                  });
+                  focusCropFrame();
+                }}
+                title="Use the full frame again"
+              >
+                Reset
+              </Button>
+            </>
+          )}
+
+          {media && (
+            <QualityPreview
+              key={JSON.stringify([media.path, previewCacheVersion])}
+              media={media}
+              settings={settings}
+              time={currentTime}
+              stage={wellRef}
+              cropping={cropMode}
+              busy={playing || exportRunning}
+            />
+          )}
+          <div className="flex-1" />
+
+          {media && soloTrackLabel && !cropMode && (
+            <span className="min-w-0 flex items-center gap-1 text-ui text-ink">
+              <Headphones className="w-4 h-4 text-ink-2 shrink-0" />
+              <span className="truncate">Only playing {soloTrackLabel}</span>
+              <IconButton label="Play all audio again" onClick={onClearSoloAudio}>
+                <X className="w-4 h-4" />
+              </IconButton>
+            </span>
+          )}
+
+          {media && preview && !preview.ready && !previewError && (
+            <span className="min-w-0 flex items-center gap-1.5 text-ui text-ink-2">
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              <span className="truncate">
+                {preview.statusMessage || "Preparing smooth playback…"}
+              </span>
+            </span>
+          )}
+
+          {media && preview && previewError && (
+            <span
+              className="min-w-0 flex items-center gap-1.5 text-ui text-ink"
+              title={previewError}
+            >
+              <AlertTriangle className="w-4 h-4 text-warn shrink-0" />
+              <span className="truncate">Showing still frames only</span>
+            </span>
+          )}
+        </div>
 
         {media && cropMode && (
-          <>
-            <Select
-              aria-label="Crop shape"
-              className="w-28 shrink-0"
-              value={matchedOutputLabel ? "output" : cropAspect}
-              onChange={(e) =>
-                handleAspectSelect(e.target.value as CropAspectPreset)
-              }
-            >
-              {matchedOutputLabel && (
-                <option value="output" disabled>
-                  Output shape ({matchedOutputLabel})
-                </option>
-              )}
-              {ASPECT_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </Select>
-
-            {(["x", "y", "width", "height"] as const).map((field) => {
-              const label = { x: "X", y: "Y", width: "W", height: "H" }[field];
-              return (
-                <label key={field} className="flex items-center gap-1.5">
-                  <span className="text-ui text-ink-2">{label}</span>
-                  <NumberField
-                    min={field === "width" || field === "height" ? 2 : 0}
-                    max={field === "x" || field === "width" ? cropWidth : cropHeight}
-                    step={2}
-                    value={effectiveCrop[field]}
-                    onCommit={(val) => handleCropNumericChange(field, val)}
-                    aria-label={
-                      {
-                        x: "Crop left edge",
-                        y: "Crop top edge",
-                        width: "Crop width",
-                        height: "Crop height",
-                      }[field]
-                    }
-                    className="w-15"
-                  />
-                </label>
-              );
-            })}
-
-            <Button
-              variant="quiet"
-              disabled={!crop}
-              onClick={() =>
-                onCropChange(null, {
-                  clearMatchedAspect: true,
-                  nextAspectPreset: "free",
-                })
-              }
-              title="Use the full frame again"
-            >
-              Reset crop
+          <div className="shrink-0 flex items-center gap-1.5">
+            <Button variant="quiet" onClick={onCancelCrop} title="Cancel (Esc)">
+              Cancel
             </Button>
-          </>
-        )}
-
-        {media && (
-          <QualityPreview
-            key={JSON.stringify([media.path, previewCacheVersion])}
-            media={media}
-            settings={settings}
-            time={currentTime}
-            stage={wellRef}
-            cropping={cropMode}
-            busy={playing || exportRunning}
-          />
-        )}
-        <div className="flex-1" />
-
-        {media && soloTrackLabel && !cropMode && (
-          <span className="min-w-0 flex items-center gap-1 text-ui text-ink">
-            <Headphones className="w-4 h-4 text-ink-2 shrink-0" />
-            <span className="truncate">Only playing {soloTrackLabel}</span>
-            <IconButton label="Play all audio again" onClick={onClearSoloAudio}>
-              <X className="w-4 h-4" />
-            </IconButton>
-          </span>
-        )}
-
-        {media && preview && !preview.ready && !previewError && (
-          <span className="min-w-0 flex items-center gap-1.5 text-ui text-ink-2">
-            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span className="truncate">
-              {preview.statusMessage || "Preparing smooth playback…"}
-            </span>
-          </span>
-        )}
-
-        {media && preview && previewError && (
-          <span
-            className="min-w-0 flex items-center gap-1.5 text-ui text-ink"
-            title={previewError}
-          >
-            <AlertTriangle className="w-4 h-4 text-warn shrink-0" />
-            <span className="truncate">Showing still frames only</span>
-          </span>
+            <Button variant="confirm" onClick={onApplyCrop} title="Apply crop (Enter)">
+              Apply crop
+            </Button>
+          </div>
         )}
       </div>
 
@@ -645,85 +681,83 @@ export function VideoMonitor({
           </div>
         ) : (
           <div
-            className="relative bg-black overflow-hidden"
-            style={{
-              width: fittedRect.width > 0 ? `${fittedRect.width}px` : "100%",
-              height: fittedRect.height > 0 ? `${fittedRect.height}px` : "100%",
-            }}
+            className={`relative bg-black ${cropMode ? "" : "overflow-hidden"}`}
+            style={pictureReady ? picture.view : { width: "100%", height: "100%" }}
           >
-            {/* Video player (plays smoothly once proxy/remux/direct is ready) */}
-            {preview?.ready && activeVideoUrl && (
-              <video
-                ref={videoRef}
-                src={activeVideoUrl}
-                playsInline
-                preload="auto"
-                onLoadedData={() => {
-                  const vid = videoRef.current;
-                  if (!vid) return;
-                  if (vid.videoWidth === 0 || vid.videoHeight === 0) {
+            {/* The full video frame. While a crop is applied, it is larger than its parent. */}
+            <div
+              className="absolute"
+              style={pictureReady ? picture.layer : { inset: 0 }}
+            >
+              {/* Video player (plays smoothly once proxy/remux/direct is ready) */}
+              {preview?.ready && activeVideoUrl && (
+                <video
+                  ref={videoRef}
+                  src={activeVideoUrl}
+                  playsInline
+                  preload="auto"
+                  onLoadedData={() => {
+                    const vid = videoRef.current;
+                    if (!vid) return;
+                    if (vid.videoWidth === 0 || vid.videoHeight === 0) {
+                      setVideoDecodeFailed(true);
+                      triggerProxyFallbackOnce();
+                      return;
+                    }
+                    setVideoDecodeFailed(false);
+                    setVideoReadyToPaint(true);
+                    const pendingSwap = resumeAfterSoloSwapRef.current;
+                    resumeAfterSoloSwapRef.current = null;
+                    const target = pendingSwap ? pendingSwap.time : currentTime;
+                    if (Math.abs(vid.currentTime - target) > 0.01) {
+                      try {
+                        vid.currentTime = target;
+                      } catch {
+                        // ignore
+                      }
+                    }
+                    if (pendingSwap?.shouldPlay) {
+                      void vid.play().catch(() => {});
+                    }
+                  }}
+                  onError={() => {
                     setVideoDecodeFailed(true);
                     triggerProxyFallbackOnce();
-                    return;
-                  }
-                  setVideoDecodeFailed(false);
-                  setVideoReadyToPaint(true);
-                  const pendingSwap = resumeAfterSoloSwapRef.current;
-                  resumeAfterSoloSwapRef.current = null;
-                  const target = pendingSwap ? pendingSwap.time : currentTime;
-                  if (Math.abs(vid.currentTime - target) > 0.01) {
-                    try {
-                      vid.currentTime = target;
-                    } catch {
-                      // ignore
+                  }}
+                  onSeeked={() => {
+                    clearSeekWatchdog();
+                    seekingRef.current = false;
+                    seekRetryCountRef.current = 0;
+                    setSeekStalled(false);
+                    const pending = pendingSeekRef.current;
+                    if (pending !== null && videoRef.current) {
+                      pendingSeekRef.current = null;
+                      if (Math.abs(videoRef.current.currentTime - pending) > 0.002) {
+                        issueVideoSeek(videoRef.current, pending, false);
+                      }
                     }
-                  }
-                  if (pendingSwap?.shouldPlay) {
-                    void vid.play().catch(() => {});
-                  }
-                }}
-                onError={() => {
-                  setVideoDecodeFailed(true);
-                  triggerProxyFallbackOnce();
-                }}
-                onSeeked={() => {
-                  clearSeekWatchdog();
-                  seekingRef.current = false;
-                  seekRetryCountRef.current = 0;
-                  setSeekStalled(false);
-                  const pending = pendingSeekRef.current;
-                  if (pending !== null && videoRef.current) {
-                    pendingSeekRef.current = null;
-                    if (Math.abs(videoRef.current.currentTime - pending) > 0.002) {
-                      issueVideoSeek(videoRef.current, pending, false);
+                  }}
+                  onTimeUpdate={(event) => syncPlaybackTime(event.currentTarget)}
+                  onEnded={(event) => {
+                    if (playingForward && event.currentTarget.ended) {
+                      syncPlaybackTime(event.currentTarget);
                     }
-                  }
-                }}
-                onTimeUpdate={handleVideoTimeUpdate}
-                onEnded={() => {
-                  if (loopTrimRange) {
-                    if (videoRef.current) {
-                      videoRef.current.currentTime = trimIn;
-                      void videoRef.current.play().catch(() => {});
-                    }
-                    onTimeUpdate(trimIn);
-                  } else {
-                    onPlayingChange(false);
-                  }
-                }}
-                className="w-full h-full object-contain block"
-              />
-            )}
+                  }}
+                  className="w-full h-full object-contain block"
+                />
+              )}
 
-            {/* Exact-frame snapshot layer when proxy is still generating or decode/seek stalled */}
-            {showFrameImg && frameSnapshotUrl && (
-              <img
-                src={frameSnapshotUrl}
-                alt="Video frame preview"
-                draggable={false}
-                className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
-              />
-            )}
+              {/* Exact-frame snapshot layer when proxy is still generating or decode/seek stalled */}
+              {showFrameImg && frameSnapshotUrl && (
+                <img
+                  src={frameSnapshotUrl}
+                  alt="Video frame preview"
+                  draggable={false}
+                  className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
+                />
+              )}
+
+            </div>
 
             {/* Loading placeholder only when no preview and no error */}
             {!preview && !previewError && (
@@ -742,21 +776,16 @@ export function VideoMonitor({
               </div>
             )}
 
-            {/* Interactive or preview Crop Overlay */}
-            {(cropMode || crop !== null) && (
+            {cropMode && (
               <CropOverlay
                 crop={effectiveCrop}
                 sourceWidth={cropWidth}
                 sourceHeight={cropHeight}
-                displayWidth={fittedRect.width}
-                displayHeight={fittedRect.height}
-                parX={parX}
-                parY={parY}
-                aspectPreset={cropAspect}
-                customAspectRatio={effectiveOverlayAspectRatio}
-                interactive={cropMode}
-                onEditDrag={onEditDrag}
-                onChange={(next) => onCropChange(next)}
+                displayWidth={picture.view.width}
+                displayHeight={picture.view.height}
+                ratio={cropRatio}
+                onDrag={onCropDrag}
+                onChange={onCropChange}
               />
             )}
           </div>

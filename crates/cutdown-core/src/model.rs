@@ -78,12 +78,14 @@ impl VideoCodec {
     }
     /// The requested container, or this codec's default if they can't be combined.
     pub fn container(self, requested: ContainerFormat) -> ContainerFormat {
-        use ContainerFormat::*;
-        match (self, requested) {
-            (Self::ProRes, _) => Mov,
-            (Self::H264 | Self::Hevc, Webm) => Mp4,
-            (Self::Vp9, Mp4 | Mov) => Webm,
-            _ => requested,
+        if requested.codecs().contains(&self) {
+            return requested;
+        }
+        // Older presets and callers may still request an incompatible pair.
+        match self {
+            Self::ProRes => ContainerFormat::Mov,
+            Self::Vp9 => ContainerFormat::Webm,
+            Self::H264 | Self::Hevc | Self::Av1 => ContainerFormat::Mp4,
         }
     }
 }
@@ -97,6 +99,18 @@ pub enum ContainerFormat {
     Webm,
 }
 impl ContainerFormat {
+    /// Supported video codecs in picker order, preferred fallback first.
+    pub fn codecs(self) -> &'static [VideoCodec] {
+        use VideoCodec::*;
+        match self {
+            Self::Mp4 => &[H264, Hevc, Av1],
+            Self::Webm => &[Vp9, Av1],
+            // FFmpeg's MOV muxer rejects AV1.
+            Self::Mov => &[H264, Hevc, ProRes],
+            Self::Mkv => &[H264, Hevc, Vp9, Av1],
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mp4 => "mp4",
@@ -123,6 +137,8 @@ pub enum QualityStop {
     Balanced,
     High,
     NearLossless,
+    /// As close to the source as possible without becoming larger than it.
+    MatchSource,
 }
 #[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -211,6 +227,9 @@ pub struct ExportSettings {
     pub codec: VideoCodec,
     pub container: ContainerFormat,
     pub pro_res_profile: ProResProfile,
+    /// Take the three fields above from each source file. They then only hold the
+    /// result for the latest file. See `match_source_format`.
+    pub match_format: bool,
     pub rate_control: RateControl,
     pub hdr_handling: HdrHandling,
     pub audio: AudioSelection,
@@ -227,6 +246,7 @@ impl Default for ExportSettings {
             codec: VideoCodec::H264,
             container: ContainerFormat::Mp4,
             pro_res_profile: ProResProfile::Standard,
+            match_format: false,
             rate_control: RateControl::default(),
             hdr_handling: HdrHandling::MatchSource,
             audio: AudioSelection::default(),
@@ -255,7 +275,10 @@ pub enum FixChange {
 impl FixChange {
     pub fn apply(self, settings: &mut ExportSettings) {
         match self {
-            Self::Codec(codec) => settings.codec = codec,
+            Self::Codec(codec) => {
+                settings.codec = codec;
+                settings.match_format = false;
+            }
             Self::Resolution(size) => settings.resolution = Resolution::Custom(size),
             Self::Fps(fps) => settings.fps = Fps::Custom(fps),
             Self::MixAudio => {
@@ -284,6 +307,8 @@ pub struct ExportEstimate {
     pub duration_seconds: f64,
     pub encoder: String,
     pub video_bps: Option<u64>,
+    /// Highest likely video bitrate. Only set when quality drives the export.
+    pub max_video_bps: Option<u64>,
     pub audio_bps: Vec<u64>,
     pub overhead_bytes: u64,
     pub estimated_bytes: u64,

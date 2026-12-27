@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Source for the app icons. Run: bun run tauri icon src-tauri/icons/icon.svg -->
+  <defs>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".09"/>
+      <stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".34"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".1"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1024" height="1024" rx="224" fill="#141414"/>
+  <rect width="1024" height="1024" rx="224" fill="url(#sheen)"/>
+  <rect x="5" y="5" width="1014" height="1014" rx="219" fill="none" stroke="url(#edge)" stroke-width="10"/>
+
+  <!-- Clip strip, with the kept range one step lighter -->
+  <rect x="128" y="352" width="768" height="320" fill="#262626"/>
+  <rect x="288" y="352" width="448" height="320" fill="#383838"/>
+
+  <!-- Trim brackets -->
+  <path fill="#f6c945" d="M256 320h120v48h-64v288h64v48H256z"/>
+  <path fill="#f6c945" d="M768 320H648v48h64v288h-64v48h120z"/>
+
+  <!-- Playhead -->
+  <path fill="#f0f0f0" d="M500 240h24v552h-24z"/>
+  <path fill="#f0f0f0" d="m512 200 40 40-40 40-40-40z"/>
+</svg>

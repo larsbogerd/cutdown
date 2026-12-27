@@ -1028,7 +1028,7 @@ async fn webm_quality_preset_and_av1() {
     obs(&path, false);
     let preset = presets::built_in_presets()
         .into_iter()
-        .find(|p| p.name == "Web — Compact WebM")
+        .find(|p| p.name == "Web playback")
         .unwrap();
     for (codec, encoder) in [
         (VideoCodec::Vp9, "libvpx-vp9"),
@@ -1185,5 +1185,268 @@ async fn opus_accepts_unusual_rates_and_layouts() {
         verify_webm(&r.output_path, "vp9", 0.5, 24.0, 1);
         let track = &probe_media(paths(), &r.output_path).unwrap().audio_tracks[0];
         assert_eq!(track.channels, channels, "{layout}");
+    }
+}
+
+/// Gameplay-like motion with light noise, at a chosen bitrate.
+fn busy(path: &Path, size: &str, seconds: f64, mbps: u32) -> MediaInfo {
+    let rate = format!("{mbps}M");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "testsrc2=s={size}:r=60:d={seconds},noise=alls=20:allf=t+u:all_seed=5"
+            ))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=f=440:r=48000:d={seconds}"))
+            .args(["-c:v", "libx264", "-preset", "veryfast", "-b:v", &rate])
+            .args(["-maxrate", &rate, "-bufsize", &rate])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2"])
+            .args(["-b:a", "192k"])
+            .arg(path),
+    );
+    probe_media(paths(), path).unwrap()
+}
+fn match_source() -> ExportSettings {
+    presets::built_in_presets().remove(0).settings
+}
+
+#[tokio::test]
+async fn match_source_never_outgrows_a_compressed_source() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("compressed.mp4");
+    let source = busy(&path, "640x360", 4.0, 1);
+    let mut jobs = tokio::task::JoinSet::new();
+    for codec in [
+        VideoCodec::H264,
+        VideoCodec::Hevc,
+        VideoCodec::Av1,
+        VideoCodec::Vp9,
+    ] {
+        let (path, source) = (path.clone(), source.clone());
+        jobs.spawn(async move {
+            let settings = ExportSettings {
+                codec,
+                match_format: false,
+                ..match_source()
+            };
+            let estimate = estimate_export(&source, &settings, caps()).unwrap();
+            let result = export(&path, settings).await;
+            let size = result.size_bytes;
+            eprintln!("{codec:?}: {} -> {size} bytes", source.size_bytes);
+            assert_eq!(result.encoder, codec.software_encoder());
+            assert!(size <= source.size_bytes);
+            let range =
+                estimate.estimated_bytes_min.unwrap()..=estimate.estimated_bytes_max.unwrap();
+            assert!(range.contains(&size), "{size} outside {range:?}");
+        });
+    }
+    while let Some(done) = jobs.join_next().await {
+        done.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn match_source_stays_just_below_a_high_bitrate_source() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("high.mp4");
+    let source = busy(&path, "1280x720", 6.0, 20);
+    assert!(source.bitrate.unwrap() > 15_000_000);
+    // Hardware encoders overshoot most on short clips.
+    for (codec, start, end) in [
+        (VideoCodec::H264, 0.0, None),
+        (VideoCodec::Hevc, 0.0, None),
+        (VideoCodec::H264, 1.0, Some(1.5)),
+        (VideoCodec::Hevc, 1.0, Some(2.0)),
+    ] {
+        let settings = ExportSettings {
+            codec,
+            match_format: false,
+            trim_in: start,
+            trim_out: end,
+            ..match_source()
+        };
+        let seconds = end.unwrap_or(6.0) - start;
+        let share = (source.size_bytes as f64 * seconds / 6.0) as u64;
+        let estimate = estimate_export(&source, &settings, caps()).unwrap();
+        let result = export(&path, settings).await;
+        let size = result.size_bytes;
+        eprintln!(
+            "{} {seconds} s, attempt {}: {share} -> {size}, estimated {}",
+            result.encoder, result.attempts, estimate.estimated_bytes
+        );
+        assert!(size <= share);
+        if let Some(rate) = estimate.video_bps {
+            assert_ne!(estimate.encoder, codec.software_encoder());
+            assert!(rate > 13_000_000);
+            assert!(size.abs_diff(estimate.estimated_bytes) < estimate.estimated_bytes / 10);
+        } else {
+            assert_eq!(result.encoder, codec.software_encoder());
+            assert!(size <= estimate.estimated_bytes_max.unwrap());
+        }
+        // Audio follows the 192 kbps source instead of dropping to 128 kbps.
+        let audio = source.audio_tracks[0].bitrate.unwrap();
+        assert_eq!(estimate.audio_bps, [audio.clamp(128_000, 320_000)]);
+        verify_sdr(&result.output_path, seconds, 60.0);
+    }
+}
+
+/// VideoToolbox spends extra bits at the start, which busy clips never make up for.
+#[tokio::test]
+async fn match_source_retries_an_export_that_outgrew_its_source() {
+    if !caps().supports("hevc_videotoolbox") {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("busy.mp4");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i"])
+            .arg("testsrc2=s=1920x1080:r=60:d=4,noise=alls=20:allf=t+u:all_seed=5")
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "10"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&path),
+    );
+    let mut source = probe_media(paths(), &path).unwrap();
+    // Claim a bitrate where the overshoot was 14%, more than the margin.
+    source.bitrate = Some(21_500_000);
+    let settings = ExportSettings {
+        codec: VideoCodec::Hevc,
+        match_format: false,
+        ..match_source()
+    };
+    let plan = plan_export(&source, &settings, caps()).unwrap();
+    assert_eq!(plan.estimate.encoder, "hevc_videotoolbox");
+    let output = dir.path().join("out.mp4");
+    let token = CancellationToken::new();
+    let result = run_export(paths(), &plan, &output, caps(), &token, |_| {})
+        .await
+        .unwrap();
+    eprintln!("{} after {} attempts", result.encoder, result.attempts);
+    // Other Macs may stay below the limit the first time.
+    let encoder = ["hevc_videotoolbox", "libx265"][result.attempts as usize - 1];
+    assert_eq!(result.encoder, encoder);
+    assert!(result.size_bytes <= 21_500_000 / 8 * 4);
+}
+
+#[tokio::test]
+async fn match_source_plans_a_sane_rate_for_prores_to_h264() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("edit.mov");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i"])
+            .arg("testsrc2=s=1280x720:r=30:d=1.5,noise=alls=40:allf=t+u:all_seed=5")
+            .args(["-c:v", "prores_ks", "-profile:v", "hq"])
+            .args(["-pix_fmt", "yuv422p10le"])
+            .arg(&path),
+    );
+    let source = probe_media(paths(), &path).unwrap();
+    assert!(source.bitrate.unwrap() > 60_000_000);
+    let settings = ExportSettings {
+        match_format: false,
+        ..match_source()
+    };
+    let result = export(&path, settings).await;
+    let bps = result.size_bytes as f64 * 8.0 / 1.5;
+    eprintln!("{} at {bps} bps", result.encoder);
+    // 0.4 bits per pixel, plus the overshoot of a very short clip.
+    assert!(bps < 1280.0 * 720.0 * 30.0 * 0.4 * 1.1);
+}
+
+/// Sources of every supported kind, and a few that Cutdown can't write.
+#[tokio::test]
+async fn match_source_keeps_the_format_of_real_files() {
+    use ContainerFormat::*;
+    use VideoCodec::*;
+    let dir = tempdir().unwrap();
+    let mut jobs = tokio::task::JoinSet::new();
+    for (file, codec, extra, expected) in [
+        ("a.mp4", "libx264", "", (Mp4, H264, None)),
+        ("b.m4v", "libx264", "-f mp4", (Mp4, H264, None)),
+        ("c.mov", "libx264", "", (Mov, H264, None)),
+        (
+            "d.mov",
+            "libx265",
+            "-tag:v hvc1 -x265-params log-level=error",
+            (Mov, Hevc, None),
+        ),
+        ("e.mkv", "libx264", "", (Mkv, H264, None)),
+        ("f.mkv", "libvpx-vp9", "", (Mkv, Vp9, None)),
+        ("g.webm", "libvpx-vp9", "", (Webm, Vp9, None)),
+        (
+            "h.mov",
+            "prores_ks",
+            "-profile:v proxy",
+            (Mov, ProRes, Some(("Proxy", ProResProfile::Proxy))),
+        ),
+        (
+            "i.mov",
+            "prores_ks",
+            "-profile:v lt",
+            (Mov, ProRes, Some(("LT", ProResProfile::Lt))),
+        ),
+        (
+            "j.mkv",
+            "prores_ks",
+            "-profile:v hq",
+            (Mov, ProRes, Some(("HQ", ProResProfile::Hq))),
+        ),
+        (
+            "k.mov",
+            "prores_ks",
+            "-profile:v 4444 -pix_fmt yuva444p10le",
+            (Mov, ProRes, Some(("4444", ProResProfile::Hq))),
+        ),
+        // Named after nothing, so only the brand tells these apart.
+        ("l", "libx264", "-f mov", (Mov, H264, None)),
+        ("m", "libx264", "-f mp4", (Mp4, H264, None)),
+        ("n.ts", "libx264", "", (Mp4, H264, None)),
+        ("o.mp4", "libvpx-vp9", "", (Webm, Vp9, None)),
+        ("p.ts", "mpeg2video", "", (Mp4, H264, None)),
+        ("q.avi", "mjpeg", "-pix_fmt yuvj420p", (Mp4, H264, None)),
+    ] {
+        let path = dir.path().join(file);
+        jobs.spawn(async move {
+            let mut cmd = ffmpeg();
+            cmd.args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=0.5"]);
+            if codec != "prores_ks" && codec != "mjpeg" {
+                cmd.args(["-pix_fmt", "yuv420p"]);
+            }
+            cmd.args(["-c:v", codec])
+                .args(extra.split_ascii_whitespace());
+            checked(cmd.arg(&path));
+            let media = probe_media(paths(), &path).unwrap();
+            let settings = match_source();
+            let (matched, note) = match_source_format(&media, &settings, caps());
+            let (container, codec, profile) = expected;
+            assert_eq!(
+                (matched.container, matched.codec),
+                (container, codec),
+                "{file}"
+            );
+            if let Some((name, profile)) = profile {
+                assert_eq!(media.video.profile.as_deref(), Some(name), "{file}");
+                assert_eq!(matched.pro_res_profile, profile, "{file}");
+            }
+            assert_eq!(
+                note.is_some(),
+                matches!(file, "k.mov" | "p.ts" | "q.avi"),
+                "{file}"
+            );
+
+            let result = export(&path, settings.clone()).await;
+            let extension = result.output_path.extension().unwrap();
+            assert_eq!(extension, container.extension(), "{file}");
+            let output = probe_media(paths(), &result.output_path).unwrap();
+            assert_eq!(output.container, Some(container), "{file}");
+            assert_eq!(output.video.codec, codec.name(), "{file}");
+            // A second round finds the same format again.
+            let (again, note) = match_source_format(&output, &matched, caps());
+            assert_eq!((again.as_ref(), note), (matched.as_ref(), None), "{file}");
+        });
+    }
+    while let Some(done) = jobs.join_next().await {
+        done.unwrap();
     }
 }

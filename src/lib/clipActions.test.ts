@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { allowsMenuAction, hasUnsavedClipEdits, opensShortcuts } from "./clipActions";
+import type { ExportSettings, MediaInfo } from "../types/ipc";
+import {
+  allowsMenuAction,
+  hasUnsavedClipEdits,
+  MATCH_SOURCE_PRESET,
+  newClipSettings,
+  opensShortcuts,
+} from "./clipActions";
+import { createDefaultSettings, createMatchSourceSettings } from "./format";
+import { getAppBootstrap } from "./ipc";
 
 describe("hasUnsavedClipEdits", () => {
   const clean = { trimIn: 0, trimOut: null, crop: null };
@@ -41,5 +50,66 @@ describe("menu and shortcut routing", () => {
     expect(opensShortcuts(event, false, true)).toBe(false);
     expect(opensShortcuts({ ...event, key: "/" }, false, false)).toBe(false);
     expect(opensShortcuts({ ...event, ctrlKey: true }, false, false)).toBe(false);
+  });
+});
+
+describe("newClipSettings", () => {
+  const clip = (container: MediaInfo["container"], codec: string) =>
+    ({ container, bitrate: 9_000_000, audioTracks: [], video: { codec } }) as unknown as MediaInfo;
+  const edited: ExportSettings = {
+    ...createDefaultSettings(),
+    trimIn: 3,
+    trimOut: 9,
+    crop: { x: 0, y: 0, width: 640, height: 640 },
+    resolution: { custom: { width: 720, height: 720 } },
+    rateControl: { fitToSize: { targetMb: 100, maxQuality: true } },
+    hardwareAcceleration: false,
+    audio: "mute",
+  };
+  const base = { custom: { width: 1280, height: 720 } };
+
+  it("uses the first built-in preset by default", async () => {
+    const { builtInPresets } = await getAppBootstrap();
+    expect(builtInPresets[0]).toEqual({
+      name: MATCH_SOURCE_PRESET.name,
+      settings: createMatchSourceSettings(),
+    });
+  });
+
+  it("drops loose edits and matches the new clip", () => {
+    expect(newClipSettings(edited, base, null, clip("mov", "hevc"), null)).toEqual({
+      settings: { ...createMatchSourceSettings(), container: "mov", codec: "hevc" },
+      activePreset: MATCH_SOURCE_PRESET,
+      baseResolution: "matchSource",
+    });
+  });
+
+  it.each([
+    { name: "Fit under 10 MB", builtIn: true },
+    { name: "Discord", builtIn: false },
+  ])("keeps the chosen preset $name without the last clip's edits", (preset) => {
+    expect(newClipSettings(edited, base, preset, clip("mov", "hevc"), null)).toEqual({
+      settings: { ...edited, trimIn: 0, trimOut: null, crop: null, resolution: base },
+      activePreset: preset,
+      baseResolution: base,
+    });
+  });
+
+  it("matches every next clip again while Match source is chosen", () => {
+    const open = (current: ExportSettings, media: MediaInfo) =>
+      newClipSettings(current, "matchSource", MATCH_SOURCE_PRESET, media, null).settings;
+    const webm = open(createMatchSourceSettings(), clip("webm", "vp9"));
+    expect(webm).toMatchObject({ container: "webm", codec: "vp9" });
+    expect(open(webm, clip("mp4", "h264"))).toEqual(createMatchSourceSettings());
+  });
+
+  it("forgets which tracks were picked in the last clip", () => {
+    const { audio } = createDefaultSettings();
+    if (audio === "mute") throw new Error();
+    const tracks = { ...audio.tracks, trackMode: "explicit" as const, audioIndices: [2] };
+    const next = newClipSettings(
+      { ...edited, audio: { tracks } }, base, MATCH_SOURCE_PRESET, clip("mp4", "h264"), null
+    );
+    expect(next.settings.audio).toEqual(audio);
   });
 });

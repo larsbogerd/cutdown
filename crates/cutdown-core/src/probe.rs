@@ -1,4 +1,4 @@
-use crate::{CutdownError, FfmpegPaths, Rational, Result, ffmpeg::command_log};
+use crate::{ContainerFormat, CutdownError, FfmpegPaths, Rational, Result, ffmpeg::command_log};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -69,6 +69,8 @@ pub struct MediaInfo {
     pub duration_seconds: f64,
     pub size_bytes: u64,
     pub format: String,
+    /// None for file types Cutdown can't write, such as MPEG-TS.
+    pub container: Option<ContainerFormat>,
     pub bitrate: Option<u64>,
     pub video: VideoStream,
     pub audio_tracks: Vec<AudioTrack>,
@@ -152,6 +154,49 @@ fn stream_duration(v: &Value) -> Option<f64> {
         (length.is_finite() && length > 0.0).then_some(length)
     })
 }
+/// FFmpeg gives MP4 and MOV one format name, and MKV and WebM another. Within such a
+/// family the file extension decides. The brand comes second, because FFmpeg copies
+/// a MOV brand into other files.
+fn container(path: &Path, format: &Value) -> Option<ContainerFormat> {
+    let name = format["format_name"].as_str()?;
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let family = |part: &str| name.split(',').any(|f| f == part);
+    if family("matroska") {
+        Some(match extension.as_str() {
+            "webm" => ContainerFormat::Webm,
+            _ => ContainerFormat::Mkv,
+        })
+    } else if family("mp4") {
+        let brand = format["tags"]["major_brand"].as_str().unwrap_or_default();
+        Some(match extension.as_str() {
+            "mp4" | "m4v" => ContainerFormat::Mp4,
+            "mov" | "qt" => ContainerFormat::Mov,
+            _ if brand.trim_end() == "qt" => ContainerFormat::Mov,
+            _ => ContainerFormat::Mp4,
+        })
+    } else {
+        None
+    }
+}
+
+/// FFmpeg's name for the ProRes profile, from the codec tag if it reports none.
+fn pro_res_profile(v: &Value) -> Option<String> {
+    let name = match v["codec_tag_string"].as_str()? {
+        "apco" => "Proxy",
+        "apcs" => "LT",
+        "apcn" => "Standard",
+        "apch" => "HQ",
+        "ap4h" => "4444",
+        "ap4x" => "XQ",
+        _ => return None,
+    };
+    Some(name.into())
+}
+
 pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
     let root: Value = serde_json::from_slice(json)?;
     let format = &root["format"];
@@ -204,7 +249,9 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
     let video = VideoStream {
         stream_index: field(v, "index").unwrap_or(index),
         codec: field(v, "codec_name").unwrap_or_default(),
-        profile: field(v, "profile"),
+        profile: field(v, "profile")
+            .filter(|name: &String| name != "unknown")
+            .or_else(|| pro_res_profile(v)),
         coded_width: field(v, "coded_width").filter(|&x| x > 0).unwrap_or(w),
         coded_height: field(v, "coded_height").filter(|&x| x > 0).unwrap_or(h),
         rotation,
@@ -275,6 +322,7 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
         duration_seconds,
         size_bytes,
         format: field(format, "format_name").unwrap_or_default(),
+        container: container(path, format),
         bitrate: field(format, "bit_rate").or_else(|| {
             (size_bytes > 0).then_some((size_bytes as f64 * 8.0 / duration_seconds) as u64)
         }),
@@ -296,6 +344,58 @@ mod tests {
             ("yuv420p", 8),
         ] {
             assert_eq!(depth(fmt), Some(bits));
+        }
+    }
+    #[test]
+    fn the_container_comes_from_the_family_then_the_extension_then_the_brand() {
+        use ContainerFormat::*;
+        let (mov, mkv) = ("mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm");
+        for (file, name, brand, expected) in [
+            ("a.mp4", mov, "isom", Some(Mp4)),
+            ("a.M4V", mov, "M4V ", Some(Mp4)),
+            ("a.mov", mov, "qt  ", Some(Mov)),
+            // Some cameras write an MP4 brand into a .MOV file, and the other way around.
+            ("a.MOV", mov, "mp42", Some(Mov)),
+            ("a.mp4", mov, "qt  ", Some(Mp4)),
+            ("a", mov, "qt  ", Some(Mov)),
+            ("a", mov, "isom", Some(Mp4)),
+            ("a.bin", mov, "", Some(Mp4)),
+            ("a.mkv", mkv, "", Some(Mkv)),
+            ("a.webm", mkv, "", Some(Webm)),
+            // Remuxing a MOV file keeps its brand.
+            ("a.mkv", mkv, "qt  ", Some(Mkv)),
+            // The name is wrong here, so it can't decide.
+            ("a.mp4", mkv, "", Some(Mkv)),
+            ("a.mkv", mov, "qt  ", Some(Mov)),
+            ("a.ts", "mpegts", "", None),
+            ("a.flv", "flv", "", None),
+            ("a.mp4", "avi", "", None),
+        ] {
+            let format = serde_json::json!({"format_name": name, "tags": {"major_brand": brand}});
+            assert_eq!(
+                container(Path::new(file), &format),
+                expected,
+                "{file} {name}"
+            );
+        }
+        assert_eq!(container(Path::new("a.mp4"), &Value::Null), None);
+    }
+    #[test]
+    fn pro_res_profile_falls_back_to_the_codec_tag() {
+        for (fields, expected) in [
+            (r#""profile":"LT","codec_tag_string":"apch""#, Some("LT")),
+            (
+                r#""profile":"unknown","codec_tag_string":"apch""#,
+                Some("HQ"),
+            ),
+            (r#""codec_tag_string":"ap4h""#, Some("4444")),
+            (r#""codec_tag_string":"[0][0][0][0]""#, None),
+        ] {
+            let json = format!(
+                r#"{{"streams":[{{"codec_type":"video","codec_name":"prores","width":4,"height":4,"duration":"1",{fields}}}]}}"#
+            );
+            let m = parse_probe_json(Path::new("v.mov"), json.as_bytes()).unwrap();
+            assert_eq!(m.video.profile.as_deref(), expected);
         }
     }
     #[test]

@@ -65,16 +65,30 @@ export function IconButton({
   );
 }
 
-/** Dropdown that opens the operating system's own menu. */
+/**
+ * Dropdown that opens the operating system's own menu. With `fit`, the label of
+ * the chosen option, it is exactly as wide as that label needs.
+ */
 export function Select({
   className = "",
+  fit,
   children,
   ...props
-}: SelectHTMLAttributes<HTMLSelectElement>) {
+}: SelectHTMLAttributes<HTMLSelectElement> & { fit?: string }) {
   return (
     <span className={`relative block min-w-0 ${className}`}>
+      {fit !== undefined && (
+        <span
+          aria-hidden="true"
+          className="block h-7 pl-2.5 pr-8 text-ui whitespace-nowrap invisible"
+        >
+          {fit}
+        </span>
+      )}
       <select
-        className="control w-full pl-2.5 pr-7 appearance-none truncate cursor-pointer"
+        className={`control w-full pl-2.5 pr-7 appearance-none cursor-pointer ${
+          fit === undefined ? "truncate" : "absolute inset-0"
+        }`}
         {...props}
       >
         {children}
@@ -91,11 +105,14 @@ export function Select({
 export function Segments<T extends string>({
   label,
   value,
+  overridden = false,
   options,
   onChange,
 }: {
   label: string;
   value: T;
+  /** Something else is in charge for now. Outlines `value` as the way back. */
+  overridden?: boolean;
   options: ReadonlyArray<{ id: T; label: string }>;
   onChange: (next: T) => void;
 }) {
@@ -109,12 +126,14 @@ export function Segments<T extends string>({
         <button
           key={opt.id}
           type="button"
-          aria-pressed={opt.id === value}
+          aria-pressed={opt.id === value && !overridden}
           onClick={() => onChange(opt.id)}
           className={`flex-1 h-7 px-2 rounded text-ui whitespace-nowrap transition-colors cursor-pointer -outline-offset-2! ${
-            opt.id === value
-              ? "bg-selected text-ink font-medium"
-              : "text-ink-2 hover:text-ink"
+            opt.id !== value
+              ? "text-ink-2 hover:text-ink"
+              : overridden
+                ? "text-ink-2 hover:text-ink shadow-[inset_0_0_0_1px_#6e6e6e]"
+                : "bg-selected text-ink font-medium"
           }`}
         >
           {opt.label}
@@ -161,14 +180,20 @@ export function CheckField({
 /** One labelled setting. Labels share a column so values line up. */
 export function Row({
   label,
+  action,
   children,
 }: {
   label: string;
+  /** Small button at the end of the label column. */
+  action?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div className="grid grid-cols-[92px_minmax(0,1fr)] items-center gap-2">
-      <span className="text-ui text-ink-2">{label}</span>
+      <div className="flex items-center justify-between">
+        <span className="text-ui text-ink-2">{label}</span>
+        {action}
+      </div>
       <div className="min-w-0 flex items-center gap-1.5">{children}</div>
     </div>
   );

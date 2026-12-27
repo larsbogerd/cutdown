@@ -6,6 +6,8 @@ use cutdown_core::{ExportPlan, ToneMapStrategy};
 pub struct QualitySample {
     source: String,
     sample: String,
+    /// The full export may distribute its bits differently.
+    estimate: bool,
 }
 
 impl PreviewManager {
@@ -36,6 +38,7 @@ impl PreviewManager {
         tone_map: ToneMapStrategy,
     ) -> Result<QualitySample> {
         let _task = self.live_sessions.token();
+        let estimate = plan.follows_bitrate();
         let (plan, offset_us) = plan.quality_window(time)?;
         let display = if plan.preserve_hdr {
             format!(
@@ -105,7 +108,11 @@ impl PreviewManager {
             .arg(output)
             .args(["-vf", &format!(r"select=eq(n\,{index}){display}")]);
         let (source, sample) = tokio::try_join!(png(source), png(sample))?;
-        Ok(QualitySample { source, sample })
+        Ok(QualitySample {
+            source,
+            sample,
+            estimate,
+        })
     }
 }
 
@@ -210,6 +217,7 @@ mod tests {
             .quality_sample(&paths.ffmpeg, plan, 3., caps.tone_map)
             .await
             .unwrap();
+        assert!(images.estimate);
         for url in [images.source, images.sample] {
             let bytes = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
             assert_eq!(&bytes[16..24], &[0, 0, 1, 64, 0, 0, 0, 240]);

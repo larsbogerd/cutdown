@@ -6,8 +6,10 @@ import type {
   Dimensions,
   ExportEstimate,
   ExportSettings,
+  HardwareCapabilities,
   MediaInfo,
   PreviewSession,
+  ProResProfile,
   QueueItemView,
   Rational,
   Resolution,
@@ -531,86 +533,6 @@ export function deriveBaseResolutionFromCropped(
 }
 
 /**
- * Constrain a crop rectangle to an aspect ratio preset, snap all coordinates
- * and dimensions to even pixels (`& ~1`), and keep strictly within `[0, sourceW] x [0, sourceH]`.
- * Optional `parX`/`parY` convert display aspect ratios accurately for anamorphic clips.
- */
-export function applyCropAspect(
-  rect: CropRect,
-  preset: CropAspectPreset,
-  sourceW: number,
-  sourceH: number,
-  parX = 1,
-  parY = 1
-): CropRect {
-  const maxW = Math.max(2, snapEvenFloor(sourceW));
-  const maxH = Math.max(2, snapEvenFloor(sourceH));
-
-  const clampedInW = Math.max(2, Math.min(maxW, rect.width));
-  const clampedInH = Math.max(2, Math.min(maxH, rect.height));
-  const cx = Math.max(0, Math.min(maxW, rect.x + clampedInW / 2));
-  const cy = Math.max(0, Math.min(maxH, rect.y + clampedInH / 2));
-
-  const safeParX = parX > 0 ? parX : 1;
-  const safeParY = parY > 0 ? parY : 1;
-  const displayRatio = aspectRatioValue(
-    preset,
-    maxW * safeParX,
-    maxH * safeParY
-  );
-  const ratio =
-    displayRatio === null ? null : displayRatio * (safeParY / safeParX);
-
-  if (ratio === null) {
-    let x = snapEvenFloor(Math.max(0, Math.min(maxW - 2, rect.x)));
-    let y = snapEvenFloor(Math.max(0, Math.min(maxH - 2, rect.y)));
-    let width = Math.max(2, snapEvenFloor(Math.min(maxW - x, rect.width)));
-    let height = Math.max(2, snapEvenFloor(Math.min(maxH - y, rect.height)));
-    if (x + width > maxW) {
-      width = Math.max(2, snapEvenFloor(maxW - x));
-    }
-    if (y + height > maxH) {
-      height = Math.max(2, snapEvenFloor(maxH - y));
-    }
-    if (x + width > maxW) x = Math.max(0, maxW - width);
-    if (y + height > maxH) y = Math.max(0, maxH - height);
-    return { x, y, width, height };
-  }
-
-  // Fit inside current rect bounds while maintaining aspect ratio
-  let targetW = clampedInW;
-  let targetH = clampedInH;
-  if (targetW / targetH > ratio) {
-    targetW = targetH * ratio;
-  } else {
-    targetH = targetW / ratio;
-  }
-
-  let width = Math.max(2, Math.min(maxW, snapEvenRound(targetW)));
-  let height = Math.max(2, Math.min(maxH, snapEvenRound(targetH)));
-
-  // Re-ensure within max bounds even after rounding
-  if (width > maxW) {
-    width = maxW;
-    height = Math.max(2, Math.min(maxH, snapEvenFloor(width / ratio)));
-  }
-  if (height > maxH) {
-    height = maxH;
-    width = Math.max(2, Math.min(maxW, snapEvenFloor(height * ratio)));
-  }
-
-  let x = snapEvenRound(cx - width / 2);
-  let y = snapEvenRound(cy - height / 2);
-
-  x = Math.max(0, Math.min(maxW - width, x));
-  y = Math.max(0, Math.min(maxH - height, y));
-  x = snapEvenFloor(x);
-  y = snapEvenFloor(y);
-
-  return { x, y, width, height };
-}
-
-/**
  * Check whether a target output W×H diverges from the active frame aspect ratio
  * by more than `tolerance` (default 2%).
  */
@@ -711,43 +633,248 @@ export function computeSplitPoint(
   };
 }
 
-/** File types offered for each codec. The first one is the default. */
-const CODEC_CONTAINERS: Record<VideoCodec, readonly ContainerFormat[]> = {
-  h264: ["mp4", "mkv"],
-  hevc: ["mp4", "mkv"],
-  av1: ["mp4", "mkv", "webm"],
-  vp9: ["webm", "mkv"],
-  proRes: ["mov"],
-};
+export const FILE_TYPES: readonly ContainerFormat[] = ["mp4", "webm", "mov", "mkv"];
 
-const CONTAINER_DEFAULT_CODEC: Record<ContainerFormat, VideoCodec> = {
-  mp4: "h264",
-  mkv: "h264",
-  mov: "proRes",
-  webm: "vp9",
-};
-
-/** Keeps the file type when the new codec allows it. */
-export function applyCodecChange(
-  settings: ExportSettings,
-  codec: VideoCodec
-): ExportSettings {
-  const allowed = CODEC_CONTAINERS[codec];
-  const container = allowed.includes(settings.container)
-    ? settings.container
-    : allowed[0];
-  return { ...settings, codec, container };
+export function fileTypeLabel(container: ContainerFormat): string {
+  return container === "webm" ? "WebM" : container.toUpperCase();
 }
 
-/** Keeps the codec when the new file type allows it. */
+/** Same order as ContainerFormat::codecs. The first available codec is the fallback. */
+export const CONTAINER_CODECS: Record<ContainerFormat, readonly VideoCodec[]> = {
+  mp4: ["h264", "hevc", "av1"],
+  webm: ["vp9", "av1"],
+  mov: ["h264", "hevc", "proRes"],
+  mkv: ["h264", "hevc", "vp9", "av1"],
+};
+
+const SOFTWARE_ENCODERS: Record<VideoCodec, string> = {
+  h264: "libx264",
+  hevc: "libx265",
+  av1: "libsvtav1",
+  vp9: "libvpx-vp9",
+  proRes: "prores_ks",
+};
+
+/** Mirror the planner's encoder checks. While probing, allow all valid pairs. */
+export function codecUnavailableReason(
+  settings: ExportSettings,
+  capabilities: HardwareCapabilities | null,
+  media: MediaInfo | null
+): string | null {
+  const { container, codec, audio, rateControl, hardwareAcceleration } = settings;
+  if (!CONTAINER_CODECS[container].includes(codec)) return "unsupported";
+  if (!capabilities) return null;
+  const { encoders, toneMap } = capabilities;
+  if (
+    container === "webm" &&
+    !encoders.libopus &&
+    resolveSelectedAudioIndices(audio, media).length
+  ) {
+    return "Opus audio unavailable";
+  }
+  const hdr =
+    media?.video.isHdr && codec !== "h264" && settings.hdrHandling !== "toneMapSdr";
+  if (media?.video.isHdr && !hdr && toneMap === "unavailable") {
+    return "SDR conversion unavailable";
+  }
+  if (encoders[SOFTWARE_ENCODERS[codec]]) return null;
+
+  const proRes = codec === "proRes";
+  const cpuOnly =
+    !hardwareAcceleration ||
+    (!proRes && "fitToSize" in rateControl && rateControl.fitToSize.maxQuality);
+  const hardware = ["videotoolbox", "nvenc", "amf", "qsv", "vaapi"].some((family) => {
+    const support = encoders[`${codec.toLowerCase()}_${family}`];
+    if (!support) return false;
+    if (proRes) return true;
+    if (hdr && !support.main10) return false;
+    if (!("quality" in rateControl) || support.quality) return true;
+    // Match source sets a bitrate instead, if it knows the clip's own.
+    return (
+      rateControl.quality === "matchSource" &&
+      (!media || sourceVideoBitrate(media) !== null)
+    );
+  });
+  if (!hardware) return "unavailable";
+  return cpuOnly ? "CPU encoder unavailable" : null;
+}
+
+export function containerUnavailableReason(
+  settings: ExportSettings,
+  container: ContainerFormat,
+  capabilities: HardwareCapabilities | null,
+  media: MediaInfo | null
+): string | null {
+  const reasons = CONTAINER_CODECS[container].map((codec) =>
+    codecUnavailableReason({ ...settings, container, codec }, capabilities, media)
+  );
+  if (reasons.includes(null)) return null;
+  return reasons.every((reason) => reason === reasons[0]) ? reasons[0] : "unavailable";
+}
+
+/** A codec edit can never change the file type. */
+export function applyCodecChange(
+  settings: ExportSettings,
+  codec: VideoCodec,
+  capabilities: HardwareCapabilities | null = null,
+  media: MediaInfo | null = null
+): ExportSettings {
+  const next = { ...settings, codec, matchFormat: false };
+  return codecUnavailableReason(next, capabilities, media) ? settings : next;
+}
+
+/** Keep rate control intact while ProRes temporarily ignores it. */
 export function applyContainerChange(
   settings: ExportSettings,
-  container: ContainerFormat
+  container: ContainerFormat,
+  capabilities: HardwareCapabilities | null = null,
+  media: MediaInfo | null = null
 ): ExportSettings {
-  const codec = CODEC_CONTAINERS[settings.codec].includes(container)
+  const available = (codec: VideoCodec) =>
+    !codecUnavailableReason({ ...settings, container, codec }, capabilities, media);
+  const codec = available(settings.codec)
     ? settings.codec
-    : CONTAINER_DEFAULT_CODEC[container];
-  return { ...settings, codec, container };
+    : CONTAINER_CODECS[container].find(available);
+  return codec ? { ...settings, container, codec, matchFormat: false } : settings;
+}
+
+export function codecSwitchNote(
+  previous: ExportSettings,
+  next: ExportSettings
+): string | null {
+  if (previous.codec === next.codec || previous.container === next.container) return null;
+  const old = codecDisplayName(previous.codec);
+  const reason = CONTAINER_CODECS[next.container].includes(previous.codec)
+    ? `${old} is unavailable`
+    : `${fileTypeLabel(next.container)} doesn't support ${old}`;
+  return `Switched to ${codecDisplayName(next.codec)} — ${reason}.`;
+}
+
+/** Match VideoCodec::container for legacy presets and queue entries (e.g. MOV + AV1). */
+export function normalizeSavedFormat(settings: ExportSettings): ExportSettings {
+  const { codec, container } = settings;
+  if (CONTAINER_CODECS[container].includes(codec)) return settings;
+  const fallback = FILE_TYPES.find((type) => CONTAINER_CODECS[type].includes(codec))!;
+  return { ...settings, container: fallback };
+}
+
+const SOURCE_CODECS: Record<string, VideoCodec> = {
+  h264: "h264",
+  hevc: "hevc",
+  av1: "av1",
+  vp9: "vp9",
+  prores: "proRes",
+};
+const SOURCE_PROFILES: Record<string, ProResProfile> = {
+  Proxy: "proxy",
+  LT: "lt",
+  Standard: "standard",
+  HQ: "hq",
+};
+const CODEC_NOTE =
+  "Cutdown can't export this clip's codec, so it uses MP4 with H.264 instead.";
+const PRO_RES_4444_NOTE =
+  "ProRes 4444 clips are exported as 422 HQ, without transparency.";
+
+/** What the clip itself uses, where Cutdown can write the same. */
+export function sourceFormat(media: MediaInfo | null): {
+  container: ContainerFormat | null;
+  codec: VideoCodec | null;
+  proResProfile: ProResProfile | null;
+} {
+  const codec = SOURCE_CODECS[media?.video.codec ?? ""] ?? null;
+  return {
+    container: media?.container ?? null,
+    codec,
+    proResProfile:
+      (codec === "proRes" && SOURCE_PROFILES[media?.video.profile ?? ""]) || null,
+  };
+}
+
+/**
+ * Fill in the format of this clip for settings that match their source. Mirrors
+ * match_source_format in match_source.rs, and both are tested against formats.json.
+ * Returns the same object when nothing changes.
+ */
+export function matchSourceFormat(
+  settings: ExportSettings,
+  media: MediaInfo | null,
+  capabilities: HardwareCapabilities | null
+): { settings: ExportSettings; note: string | null } {
+  if (!settings.matchFormat) return { settings, note: null };
+  let matched: ExportSettings = {
+    ...settings,
+    codec: "h264",
+    container: "mp4",
+    proResProfile: "standard",
+  };
+  let note = media && CODEC_NOTE;
+  const source = sourceFormat(media);
+  if (media && source.codec) {
+    const own = normalizeSavedFormat({
+      ...matched,
+      codec: source.codec,
+      container: source.container ?? "mp4",
+    });
+    if (!codecUnavailableReason(own, capabilities, media)) {
+      matched = own;
+      note = null;
+    }
+  }
+  if (media && matched.codec === "proRes") {
+    const is4444 = ["4444", "XQ"].includes(media.video.profile ?? "");
+    if (is4444) note = PRO_RES_4444_NOTE;
+    matched.proResProfile = is4444 ? "hq" : (source.proResProfile ?? "standard");
+  }
+  const same =
+    matched.codec === settings.codec &&
+    matched.container === settings.container &&
+    matched.proResProfile === settings.proResProfile;
+  return { settings: same ? settings : matched, note };
+}
+
+/** Same as SourceRate in planner.rs. Null when the bitrate is missing or implausible. */
+export function sourceVideoBitrate(media: MediaInfo): number | null {
+  const audio = media.audioTracks.reduce((sum, track) => sum + (track.bitrate ?? 0), 0);
+  const video = (media.bitrate ?? 0) - audio;
+  return video > 0 ? video : null;
+}
+
+/** Whether a Match source export of this range is sure to be no larger than the source. */
+export function staysWithinSource(
+  media: MediaInfo | null,
+  estimate: ExportEstimate | null
+): boolean {
+  if (!media) return true;
+  if (!media.bitrate || sourceVideoBitrate(media) === null) return false;
+  if (!estimate) return true;
+  const largest = estimate.estimatedBytesMax ?? estimate.estimatedBytes;
+  return largest <= (media.bitrate * estimate.durationSeconds) / 8;
+}
+
+export function applyPreset(
+  current: ExportSettings,
+  preset: ExportSettings,
+  builtIn: boolean,
+  media: MediaInfo | null,
+  capabilities: HardwareCapabilities | null = null,
+  preview?: PreviewSession | null
+): ExportSettings {
+  const next: ExportSettings = {
+    ...normalizeSavedFormat(preset),
+    trimIn: current.trimIn,
+    trimOut: current.trimOut,
+    crop: current.crop,
+    resolution: current.crop
+      ? computeCroppedOutputResolution(current.crop, preset.resolution, media, preview)
+      : preset.resolution,
+    audio: builtIn ? current.audio : preset.audio,
+    rateControl:
+      builtIn && preset.codec === "proRes" && "fitToSize" in current.rateControl
+        ? current.rateControl
+        : preset.rateControl,
+  };
+  return matchSourceFormat(next, media, capabilities).settings;
 }
 
 /**
@@ -766,6 +893,7 @@ export function applyViabilityFix(
       }
     } else if ("codec" in change) {
       next.codec = change.codec;
+      next.matchFormat = false;
     } else if ("resolution" in change) {
       next.resolution = { custom: change.resolution };
     } else {
@@ -1055,6 +1183,7 @@ export function describeQueueItem(view: QueueItemView): string[] {
       balanced: "Balanced quality",
       high: "High quality",
       nearLossless: "Near-lossless",
+      matchSource: "Match source",
     }[settings.rateControl.quality];
   }
   return [dimensions, codecDisplayName(settings.codec), rate].filter(
@@ -1072,6 +1201,7 @@ export function createDefaultSettings(): ExportSettings {
     codec: "h264",
     container: "mp4",
     proResProfile: "standard",
+    matchFormat: false,
     rateControl: { quality: "balanced" },
     hdrHandling: "matchSource",
     audio: {
@@ -1085,6 +1215,15 @@ export function createDefaultSettings(): ExportSettings {
       },
     },
     hardwareAcceleration: true,
+  };
+}
+
+/** The built-in Match source preset, which new clips start with. */
+export function createMatchSourceSettings(): ExportSettings {
+  return {
+    ...createDefaultSettings(),
+    matchFormat: true,
+    rateControl: { quality: "matchSource" },
   };
 }
 
