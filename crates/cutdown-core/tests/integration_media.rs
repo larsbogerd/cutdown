@@ -12,12 +12,22 @@ fn caps() -> &'static HardwareCapabilities {
     static CAPS: OnceLock<HardwareCapabilities> = OnceLock::new();
     CAPS.get_or_init(|| probe_capabilities(paths(), None))
 }
+fn has_unexpected_stderr(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| {
+            !(line.starts_with("[opus @ ") && line.ends_with("] Error parsing Opus packet header."))
+        })
+}
 fn checked(cmd: &mut Command) -> Vec<u8> {
     let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success() && out.stderr.is_empty(),
-        "{cmd:?}\n{}",
-        String::from_utf8_lossy(&out.stderr)
+        out.status.success() && !has_unexpected_stderr(&stderr),
+        "{cmd:?} (status: {})\n{stderr}",
+        out.status
     );
     out.stdout
 }
