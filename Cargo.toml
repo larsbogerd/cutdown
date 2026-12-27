@@ -1,3 +1,8 @@
 [workspace]
 members = ["crates/cutdown-core", "src-tauri"]
 resolver = "2"
+
+# Without this, a development build needs several seconds to unpack and check FFmpeg.
+[profile.dev.package]
+liblzma-sys.opt-level = 3
+sha2.opt-level = 3

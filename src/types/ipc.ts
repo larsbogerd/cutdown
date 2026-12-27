@@ -226,11 +226,54 @@ export interface Preset {
   settings: ExportSettings;
 }
 
+export type FfmpegSource =
+  | "custom"
+  | "portable"
+  | "managed"
+  | "bundled"
+  | "system"
+  | "missing";
+
+export type FfmpegState =
+  | "up_to_date"
+  | "update_available"
+  | "damaged"
+  | "not_managed"
+  | "missing"
+  | "custom_invalid"
+  | "portable";
+
 export interface FfmpegStatus {
   available: boolean;
+  /** Where the active FFmpeg comes from. */
+  source: FfmpegSource;
+  status: FfmpegState;
+  version: string | null;
+  managedBuild: string | null;
+  /** The build that this version of Cutdown was tested with. */
+  targetBuild: string;
+  targetVersion: string;
+  /** Null when there is no download for this computer. */
+  downloadSizeBytes: number | null;
   ffmpegPath: string | null;
   ffprobePath: string | null;
   error: string | null;
+  /** A portable copy cannot install app updates over itself. */
+  isPortable: boolean;
+}
+
+export interface FfmpegInstallProgress {
+  stage:
+    | "downloading"
+    | "verifying"
+    | "extracting"
+    | "testing"
+    | "done"
+    | "cancelled"
+    | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string | null;
 }
 
 export interface AppSettings {

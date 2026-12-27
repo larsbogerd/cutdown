@@ -1,4 +1,6 @@
 mod commands;
+mod ffmpeg_install;
+mod managed;
 mod menu;
 mod preview;
 mod settings;
@@ -38,6 +40,10 @@ pub fn run() {
             commands::update_app_settings,
             commands::updater_configured,
             commands::reveal_in_folder,
+            commands::open_download_page,
+            ffmpeg_install::ffmpeg_install,
+            ffmpeg_install::ffmpeg_install_cancel,
+            ffmpeg_install::ffmpeg_check,
             commands::queue_list,
             commands::queue_add,
             commands::queue_bulk_add,

@@ -1367,7 +1367,7 @@ mod tests {
     }
 
     async fn fixture(dir: &TempDir, name: &str, codec: &str) -> (PathBuf, MediaInfo) {
-        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
         let input = dir.path().join(name);
         let output = new_tokio_command(&paths.ffmpeg)
             .args([
@@ -1461,7 +1461,7 @@ mod tests {
 
     #[tokio::test]
     async fn obs_solo_full_and_reassembled_ranges() {
-        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("obs.mkv");
         let status = new_tokio_command(&paths.ffmpeg)
@@ -1635,7 +1635,7 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_audio_remux_preserves_aac_and_converts_pcm() {
-        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("mixed.mkv");
         assert!(
@@ -2030,7 +2030,7 @@ mod tests {
             .await
             .unwrap();
         assert!(status.success());
-        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
         let media = probe_media(&paths, &input).unwrap();
         let (width, _) = fit(
             media.video.display_width,
@@ -2180,7 +2180,7 @@ mod tests {
 
     #[tokio::test]
     async fn hdr_proxy_and_thumbnails_use_the_probed_tone_map() {
-        let paths = FfmpegPaths::discover(None, None).unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("hdr.mkv");
         let status = new_tokio_command(&paths.ffmpeg)

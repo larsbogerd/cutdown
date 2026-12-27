@@ -1,7 +1,10 @@
 #!/usr/bin/env bun
 /**
  * Prepares portable, self-contained `ffmpeg` and `ffprobe` binaries inside
- * `src-tauri/binaries/` for bundled offline release installers.
+ * `src-tauri/binaries/`, for an installer that contains FFmpeg. Normal installers leave it out:
+ * only a build with `--config src-tauri/tauri.bundle.conf.json` uses this folder.
+ * `pack-ffmpeg-assets.mjs download` gets suitable binaries. The workflow for the FFmpeg assets
+ * uses this script to check that the binaries are portable.
  *
  * Behavior:
  *  - Reads `ffmpeg(.exe)` and `ffprobe(.exe)` from `CUTDOWN_FFMPEG_DIR` (preferred)

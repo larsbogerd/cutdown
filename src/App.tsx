@@ -17,6 +17,7 @@ import {
   rememberRate,
 } from "./lib/rateMemory";
 import type {
+  AppBootstrap,
   AppSettings,
   CropAspectPreset,
   CropRect,
@@ -68,6 +69,7 @@ import {
   clearPreviewCache,
   deleteCustomPreset,
   estimateExport,
+  ffmpegCheck,
   getAppBootstrap,
   isTauriEnvironment,
   normalizeCutdownError,
@@ -79,6 +81,7 @@ import {
   onNativeFileDrop,
   onPreviewReady,
   onQueueUpdated,
+  openDownloadPage,
   pickMultipleVideoFiles,
   pickOutputFolder,
   pickVideoFile,
@@ -99,8 +102,16 @@ import {
   saveCustomPreset,
   startExport,
   suggestOutputPath,
+  unavailableFfmpeg,
   updateAppSettings,
 } from "./lib/ipc";
+import {
+  cancelFfmpegInstall,
+  clearFfmpegInstallError,
+  getFfmpegInstallState,
+  installFfmpeg,
+  useFfmpegInstallState,
+} from "./lib/ffmpeg";
 import {
   checkForUpdates,
   downloadAndInstallUpdate,
@@ -120,6 +131,7 @@ import { Banner, Button, Dialog } from "./components/controls";
 import { TopBar } from "./components/TopBar";
 import { changePreviewVolume, loadPreviewAudio, savePreviewAudio, togglePreviewMute } from "./lib/previewAudio";
 import { VideoMonitor } from "./components/VideoMonitor";
+import { FfmpegSetupCard } from "./components/FfmpegSetupCard";
 import { TrimTimeline } from "./components/TrimTimeline";
 import { ExportInspector } from "./components/ExportInspector";
 import { BatchQueuePanel } from "./components/BatchQueueDrawer";
@@ -151,9 +163,22 @@ function hasTextUndo(target: EventTarget | null): boolean {
   return isEditableElement(target) && !(target instanceof HTMLSelectElement);
 }
 
-// Installing replaces the bundled FFmpeg, and on Windows it also closes the app.
-const UPDATE_BLOCKS_EXPORT =
-  "An update is being installed. Start the export when it has finished.";
+// Exports, app updates and FFmpeg installs exclude each other. An app update restarts Cutdown,
+// and an FFmpeg install changes the program that exports use.
+const EXPORT_RUNNING = "Finish or cancel the running export first.";
+const FFMPEG_INSTALLING = "Wait for the FFmpeg install to finish or cancel it first.";
+const APP_UPDATING = "Wait for the Cutdown update to finish first.";
+
+function isAppUpdating(): boolean {
+  const { status } = getUpdaterState();
+  return status === "downloading" || status === "restarting";
+}
+
+/** Why an export cannot start right now. Reads the live state, so it is safe in old closures. */
+function getExportBlocker(): string | null {
+  if (isAppUpdating()) return APP_UPDATING;
+  return getFfmpegInstallState().status === "installing" ? FFMPEG_INSTALLING : null;
+}
 
 export default function App() {
   // Bootstrap & app-wide state
@@ -380,9 +405,25 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 0 opens Settings at the top. Any other value scrolls to the Updates section.
   const [updatesFocusRequest, setUpdatesFocusRequest] = useState(0);
+  // The same for the FFmpeg section, which then also shows the path fields.
+  const [ffmpegFocusRequest, setFfmpegFocusRequest] = useState(0);
   const updater = useUpdaterState();
+  const ffmpegInstall = useFfmpegInstallState();
+  const exportRunning = exporting || queueRunning;
+  const updateBlocked = exportRunning
+    ? EXPORT_RUNNING
+    : ffmpegInstall.status === "installing"
+      ? FFMPEG_INSTALLING
+      : null;
+  const ffmpegBlocked = exportRunning
+    ? EXPORT_RUNNING
+    : updater.status === "downloading" || updater.status === "restarting"
+      ? APP_UPDATING
+      : null;
   const exportRunningRef = useRef(false);
-  exportRunningRef.current = exporting || queueRunning;
+  exportRunningRef.current = exportRunning;
+  const updateBlockedRef = useRef<string | null>(null);
+  updateBlockedRef.current = updateBlocked;
   const hasUnsavedWorkRef = useRef(false);
   hasUnsavedWorkRef.current =
     Boolean(media) ||
@@ -541,12 +582,7 @@ export default function App() {
       } catch (err) {
         if (disposed) return;
         const norm = normalizeCutdownError(err);
-        setFfmpegStatus({
-          available: false,
-          ffmpegPath: null,
-          ffprobePath: null,
-          error: norm.summary,
-        });
+        setFfmpegStatus(unavailableFfmpeg(norm.summary));
       }
 
       try {
@@ -584,8 +620,7 @@ export default function App() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const modalOpen = settingsOpen || splitModalOpen || shortcutsOpen || !!pendingChange || logOpen;
   const hasClip = !!media && !exporting;
-  const idle = !exporting && !queueRunning && updater.status !== "downloading" &&
-    updater.status !== "restarting" && !!ffmpegStatus?.available;
+  const idle = !updateBlocked && !ffmpegBlocked && !!ffmpegStatus?.available;
   const formatError = codecUnavailableReason(settings, capabilities, media);
   const canExport = hasClip && idle && !formatError &&
     !!buildOutputFileName(outputFileStem, settings.container) &&
@@ -1184,9 +1219,9 @@ export default function App() {
   const handleStartExport = useCallback(async () => {
     const fullFileName = buildOutputFileName(outputFileStem, settings.container);
     if (!media || exporting || !fullFileName || formatError) return;
-    const updaterStatus = getUpdaterState().status;
-    if (updaterStatus === "downloading" || updaterStatus === "restarting") {
-      setAppError(UPDATE_BLOCKS_EXPORT);
+    const blocker = getExportBlocker();
+    if (blocker) {
+      setAppError(blocker);
       return;
     }
     if (isOverSizeLimit(settings, estimate)) return;
@@ -1664,25 +1699,52 @@ export default function App() {
     }
   };
 
+  const applyBootstrap = (boot: AppBootstrap) => {
+    setFfmpegStatus(boot.ffmpegStatus);
+    // The new encoder list can arrive as an event before the command returns.
+    if (boot.capabilities || !capsUpdatedByEventRef.current) {
+      setCapabilities(boot.capabilities);
+      setCapabilitiesProbing(boot.capabilitiesProbing);
+    }
+    setConfigWarning(boot.configWarning ?? null);
+  };
+
   const handleSaveAppSettings = async (next: AppSettings) => {
+    capsUpdatedByEventRef.current = false;
     const res = await updateAppSettings(next);
     setAppSettings(next);
     if (res && typeof res === "object" && "ffmpegStatus" in res) {
-      setFfmpegStatus(res.ffmpegStatus);
-      setCapabilities(res.capabilities);
-      setCapabilitiesProbing(res.capabilitiesProbing);
-      setConfigWarning(res.configWarning ?? null);
+      applyBootstrap(res);
     } else {
       try {
-        const refreshed = await getAppBootstrap();
-        setFfmpegStatus(refreshed.ffmpegStatus);
-        setCapabilities(refreshed.capabilities);
-        setCapabilitiesProbing(refreshed.capabilitiesProbing);
-        setConfigWarning(refreshed.configWarning ?? null);
+        applyBootstrap(await getAppBootstrap());
       } catch {
         // ignore
       }
     }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    if (exportRunningRef.current || isAppUpdating()) return;
+    capsUpdatedByEventRef.current = false;
+    const boot = await installFfmpeg();
+    if (boot) applyBootstrap(boot);
+  };
+
+  const handleCheckFfmpeg = async () => {
+    clearFfmpegInstallError();
+    capsUpdatedByEventRef.current = false;
+    applyBootstrap(await ffmpegCheck());
+  };
+
+  /** Forgets the chosen FFmpeg files, so that Cutdown finds FFmpeg by itself again. */
+  const handleUseAutomaticFfmpeg = async () => {
+    clearFfmpegInstallError();
+    await handleSaveAppSettings({
+      ...appSettings,
+      customFfmpegPath: null,
+      customFfprobePath: null,
+    });
   };
 
   const handleReprobeCapabilities = async () => {
@@ -1809,9 +1871,9 @@ export default function App() {
   handleAddMultipleFilesToQueueRef.current = handleAddMultipleFilesToQueue;
 
   const handleStartQueue = async () => {
-    const updaterStatus = getUpdaterState().status;
-    if (updaterStatus === "downloading" || updaterStatus === "restarting") {
-      setAppError(UPDATE_BLOCKS_EXPORT);
+    const blocker = getExportBlocker();
+    if (blocker) {
+      setAppError(blocker);
       return;
     }
     try {
@@ -1823,16 +1885,33 @@ export default function App() {
 
   const openSettings = () => {
     setUpdatesFocusRequest(0);
+    setFfmpegFocusRequest(0);
     setSettingsOpen(true);
   };
 
   const openUpdates = () => {
     setUpdatesFocusRequest((n) => n + 1);
+    setFfmpegFocusRequest(0);
     setSettingsOpen(true);
   };
 
+  const openFfmpegSettings = () => {
+    setUpdatesFocusRequest(0);
+    setFfmpegFocusRequest((n) => n + 1);
+    setSettingsOpen(true);
+  };
+
+  const isPortable = ffmpegStatus?.isPortable ?? false;
+
   const handleInstallAndRestartUpdate = useCallback(() => {
-    if (exportRunningRef.current) return;
+    if (isPortable) {
+      // The installer would add a second, normal copy of Cutdown.
+      void openDownloadPage().catch((err) =>
+        setAppError(normalizeCutdownError(err).summary)
+      );
+      return;
+    }
+    if (updateBlockedRef.current) return;
     const isWindows =
       typeof navigator !== "undefined" &&
       navigator.userAgent.includes("Windows");
@@ -1851,12 +1930,12 @@ export default function App() {
       // On macOS/Linux, if a clip is open or items are queued, park safely in "ready"
       // so the user can click Restart when they are ready instead of losing work.
       canRelaunch: () =>
-        !exportRunningRef.current && !hasUnsavedWorkRef.current,
+        !updateBlockedRef.current && !hasUnsavedWorkRef.current,
     });
-  }, []);
+  }, [isPortable]);
 
   const handleRestartToUpdate = useCallback(() => {
-    if (exportRunningRef.current) return;
+    if (updateBlockedRef.current) return;
     if (hasUnsavedWorkRef.current) {
       const ok = window.confirm(
         "Restart Cutdown to finish updating? Your open clip and pending batch queue will be cleared."
@@ -2043,6 +2122,11 @@ export default function App() {
 
   const hasLogError = Boolean(lastExportError || logContext?.error);
 
+  const switchToAutomaticFfmpeg = () =>
+    void handleUseAutomaticFfmpeg().catch((err) =>
+      setAppError(normalizeCutdownError(err).summary)
+    );
+
   return (
     <div
       className="h-screen w-screen overflow-hidden flex flex-col bg-stage text-ink"
@@ -2052,18 +2136,25 @@ export default function App() {
       <TopBar
         media={media}
         ffmpegStatus={ffmpegStatus}
+        ffmpegInstall={ffmpegInstall}
+        ffmpegBlocked={ffmpegBlocked}
         hasLogError={hasLogError}
         exporting={exporting}
         queueExpanded={queueExpanded}
         queueCount={queueItems.length}
         queueRunning={queueRunning}
         updater={updater}
+        updateBlocked={updateBlocked}
         onToggleQueue={() => setQueueExpanded((v) => !v)}
         onCloseClip={handleCloseClip}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenLog={() => setLogOpen(true)}
         onOpenSettings={openSettings}
         onOpenUpdates={openUpdates}
+        onOpenFfmpegSettings={openFfmpegSettings}
+        onInstallFfmpeg={() => void handleInstallFfmpeg()}
+        onCancelFfmpegInstall={() => void cancelFfmpegInstall()}
+        onUseAutomaticFfmpeg={switchToAutomaticFfmpeg}
         onInstallUpdate={handleInstallAndRestartUpdate}
         onRestartToUpdate={handleRestartToUpdate}
       />
@@ -2171,7 +2262,7 @@ export default function App() {
             <VideoMonitor
               previewCacheVersion={previewCacheVersion}
               settings={settings}
-              exportRunning={exporting || queueRunning}
+              exportRunning={exportRunning}
               previewAudio={previewAudio}
               media={media}
               preview={preview}
@@ -2190,6 +2281,20 @@ export default function App() {
               matchedOutputLabel={matchedOutputLabel}
               soloAudioTrackIndex={soloAudioTrackIndex}
               isDragOver={dragOverTarget === "monitor"}
+              setup={
+                ffmpegStatus &&
+                !ffmpegStatus.available && (
+                  <FfmpegSetupCard
+                    ffmpegStatus={ffmpegStatus}
+                    install={ffmpegInstall}
+                    blocked={ffmpegBlocked}
+                    onInstall={() => void handleInstallFfmpeg()}
+                    onCancelInstall={() => void cancelFfmpegInstall()}
+                    onChooseExisting={openFfmpegSettings}
+                    onUseAutomatic={switchToAutomaticFfmpeg}
+                  />
+                )
+              }
               onOpenClip={() => void handleOpenClip()}
               onTimeUpdate={setCurrentTime}
               onStop={stopPlayback}
@@ -2343,10 +2448,17 @@ export default function App() {
         ffmpegStatus={ffmpegStatus}
         capabilities={capabilities}
         capabilitiesProbing={capabilitiesProbing}
-        exportRunning={exporting || queueRunning}
+        ffmpegInstall={ffmpegInstall}
+        ffmpegBlocked={ffmpegBlocked}
+        updateBlocked={updateBlocked}
         updatesFocusRequest={updatesFocusRequest}
+        ffmpegFocusRequest={ffmpegFocusRequest}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveAppSettings}
+        onInstallFfmpeg={() => void handleInstallFfmpeg()}
+        onCancelFfmpegInstall={() => void cancelFfmpegInstall()}
+        onCheckFfmpeg={handleCheckFfmpeg}
+        onUseAutomaticFfmpeg={handleUseAutomaticFfmpeg}
         onReprobeCapabilities={handleReprobeCapabilities}
         onClearPreviewCache={handleClearPreviewCache}
         onInstallUpdate={handleInstallAndRestartUpdate}

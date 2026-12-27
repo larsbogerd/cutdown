@@ -83,9 +83,23 @@ jobs:
       - name: Run full Rust & real FFmpeg/ffprobe tests
         run: cargo test --workspace -- --nocapture --test-threads=4
 
+  ffmpeg-downloads:
+    name: Pinned FFmpeg downloads
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      # A release can't work without the FFmpeg that it downloads. Other builds may still have the
+      # placeholders from before the "FFmpeg assets" workflow ran.
+      - name: Check that the pinned files are published
+        env:
+          PLACEHOLDERS: ${{ !startsWith(github.ref, 'refs/tags/v') && '--allow-placeholder' || '' }}
+        run: bun scripts/pack-ffmpeg-assets.mjs verify $PLACEHOLDERS
+
   package:
     name: Desktop Bundle (${{ matrix.os }})
-    needs: [frontend, rust-and-media]
+    needs: [frontend, rust-and-media, ffmpeg-downloads]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
@@ -120,41 +134,8 @@ jobs:
             gstreamer1.0-alsa \
             xz-utils
 
-      - name: Download static FFmpeg & FFprobe (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
-          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract -Force
-          $binDir = (Get-ChildItem -Path ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
-          "CUTDOWN_FFMPEG_DIR=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Download static FFmpeg & FFprobe (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o ffmpeg.tar.xz
-          mkdir -p ffmpeg-extract
-          tar -xf ffmpeg.tar.xz -C ffmpeg-extract
-          BIN_DIR="$(dirname "$(find ffmpeg-extract -name ffmpeg -type f | head -n 1)")"
-          echo "CUTDOWN_FFMPEG_DIR=$BIN_DIR" >> "$GITHUB_ENV"
-
-      - name: Download static FFmpeg & FFprobe (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          mkdir -p ffmpeg-extract
-          curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" -o ffmpeg.zip
-          curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip" -o ffprobe.zip
-          unzip -o ffmpeg.zip -d ffmpeg-extract
-          unzip -o ffprobe.zip -d ffmpeg-extract
-          chmod +x ffmpeg-extract/ffmpeg ffmpeg-extract/ffprobe
-          echo "CUTDOWN_FFMPEG_DIR=$PWD/ffmpeg-extract" >> "$GITHUB_ENV"
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-
-      - name: Prepare & verify portable FFmpeg sidecars
-        run: bun scripts/prepare-sidecars.mjs
 
       - name: Build Tauri desktop bundle
         shell: bash
@@ -162,7 +143,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          args=(--config src-tauri/tauri.bundle.conf.json)
+          args=()
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             if ! bun -e 'process.exit(require("./src-tauri/tauri.conf.json").plugins.updater.pubkey.trim() ? 0 : 1)'; then
               echo "::error::TAURI_SIGNING_PRIVATE_KEY is set, but plugins.updater.pubkey in src-tauri/tauri.conf.json is empty."
@@ -190,6 +171,7 @@ jobs:
           done
           rm -rf /tmp/verify-appimage
 
+      # The installers leave out FFmpeg and Cutdown downloads it. The portable copy has its own.
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
         shell: pwsh
@@ -200,10 +182,18 @@ jobs:
           $outDir = "target/release/bundle/portable"
           $stage = "$outDir/$name"
           if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
-          # Same layout as the installer: the app looks for FFmpeg in `binaries` next to the exe.
-          New-Item -ItemType Directory -Path "$stage/binaries" -Force | Out-Null
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item target/release/cutdown.exe $stage
-          Copy-Item src-tauri/binaries/ffmpeg.exe, src-tauri/binaries/ffprobe.exe "$stage/binaries"
+          Copy-Item LICENSE "$stage/LICENSE.txt"
+          # Cutdown looks for this file to know that it is a portable copy.
+          Set-Content "$stage/portable.txt" "Keep this file next to cutdown.exe. It makes Cutdown use the FFmpeg in the binaries folder."
+          # Adds the license of FFmpeg and a link to its source code too.
+          bun scripts/pack-ffmpeg-assets.mjs download --platform windows-x86_64 --out "$stage/binaries"
+          if ($LASTEXITCODE -ne 0) { throw "Could not get FFmpeg for the portable zip" }
+          foreach ($program in "ffmpeg", "ffprobe") {
+            & "$stage/binaries/$program.exe" -version | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0) { throw "$program does not run" }
+          }
           Compress-Archive -Path $stage -DestinationPath "$outDir/$name.zip"
 
       - uses: actions/upload-artifact@v4

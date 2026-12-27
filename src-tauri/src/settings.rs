@@ -1,4 +1,5 @@
-use cutdown_core::{FfmpegPaths, Result, presets::Preset};
+use crate::managed::{self, Install, Managed, Manifest};
+use cutdown_core::{CheckedFfmpeg, CutdownError, FfmpegPaths, Result, presets::Preset};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::{
@@ -42,45 +43,112 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Clone, Serialize)]
+impl AppSettings {
+    fn custom_ffmpeg(&self) -> [Option<PathBuf>; 2] {
+        [&self.custom_ffmpeg_path, &self.custom_ffprobe_path].map(|path| {
+            path.as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .map(PathBuf::from)
+        })
+    }
+}
+
+/// Where the active FFmpeg comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FfmpegSource {
+    Custom,
+    Portable,
+    Managed,
+    Bundled,
+    System,
+    Missing,
+}
+
+/// What the user can do about FFmpeg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FfmpegState {
+    UpToDate,
+    UpdateAvailable,
+    Damaged,
+    NotManaged,
+    Missing,
+    CustomInvalid,
+    Portable,
+}
+
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FfmpegStatus {
     available: bool,
+    source: FfmpegSource,
+    status: FfmpegState,
+    /// The active version, if it is known.
+    version: Option<String>,
+    managed_build: Option<String>,
+    target_build: String,
+    target_version: String,
+    /// `None` when there is no download for this computer.
+    download_size_bytes: Option<u64>,
     ffmpeg_path: Option<PathBuf>,
     ffprobe_path: Option<PathBuf>,
     error: Option<String>,
+    is_portable: bool,
 }
 
-impl From<&Result<FfmpegPaths>> for FfmpegStatus {
-    fn from(result: &Result<FfmpegPaths>) -> Self {
-        let paths = result.as_ref().ok();
-        Self {
-            available: paths.is_some(),
-            ffmpeg_path: paths.map(|p| p.ffmpeg.clone()),
-            ffprobe_path: paths.map(|p| p.ffprobe.clone()),
-            error: result.as_ref().err().map(ToString::to_string),
-        }
-    }
+/// The FFmpeg that Cutdown uses, and the managed install even when that is not the active one.
+pub struct Discovery {
+    pub source: FfmpegSource,
+    pub paths: Result<FfmpegPaths>,
+    version: Option<String>,
+    managed: Option<Install>,
 }
 
 pub struct Store {
     settings: PathBuf,
     pub presets: PathBuf,
     pub capabilities: PathBuf,
-    binaries: PathBuf,
+    /// The FFmpeg folder of a portable copy, which has a `portable.txt` next to the program.
+    portable: Option<PathBuf>,
+    pub managed: Managed,
+    pub manifest: Manifest,
+    /// Comes with a full installer, or stays behind when a slim version replaces an old one.
+    bundled: PathBuf,
     warnings: Mutex<Vec<String>>,
 }
 
 impl Store {
-    pub fn new(app: &AppHandle) -> tauri::Result<Self> {
+    pub fn new(app: &AppHandle) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let config = app.path().app_config_dir()?;
         Ok(Self {
             warnings: Default::default(),
+            portable: env::current_exe()
+                .ok()
+                .and_then(|exe| portable_binaries(exe.parent()?)),
+            managed: Managed::new(app.path().app_local_data_dir()?.join("ffmpeg")),
+            manifest: Manifest::load()?,
             settings: config.join("settings.json"),
             presets: config.join("presets.json"),
             capabilities: app.path().app_cache_dir()?.join("capabilities.json"),
-            binaries: app.path().resource_dir()?.join("binaries"),
+            bundled: app.path().resource_dir()?.join("binaries"),
         })
+    }
+
+    /// Removes FFmpeg versions that nothing uses any more, then finds the one to use.
+    pub fn start(&mut self, settings: &AppSettings) -> Discovery {
+        let custom: Vec<_> = settings.custom_ffmpeg().into_iter().flatten().collect();
+        let alone = self.managed.sweep(&custom);
+        let found = self.discover(settings);
+        // The Windows installer does not remove files that a new version no longer contains.
+        if cfg!(windows)
+            && alone
+            && found.source == FfmpegSource::Managed
+            && self.portable.is_none()
+        {
+            managed::remove_leftover(&self.bundled, &custom);
+        }
+        found
     }
 
     fn read_config<T: serde::de::DeserializeOwned + Default>(&self, path: &Path) -> Result<T> {
@@ -145,76 +213,171 @@ impl Store {
         Ok(())
     }
 
-    pub fn discover(&self, settings: &AppSettings) -> Result<FfmpegPaths> {
-        let custom = |value: &Option<String>| {
-            value
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        };
-        let ffmpeg = custom(&settings.custom_ffmpeg_path);
-        let ffprobe = custom(&settings.custom_ffprobe_path);
-        if let (Some(ffmpeg), Some(ffprobe)) = (&ffmpeg, &ffprobe) {
-            return FfmpegPaths::discover(
-                Some(&FfmpegPaths {
-                    ffmpeg: ffmpeg.clone(),
-                    ffprobe: ffprobe.clone(),
-                }),
-                None,
-            );
-        }
-        let resolve = |mut pair: FfmpegPaths| {
-            if let Some(path) = &ffmpeg {
-                pair.ffmpeg.clone_from(path);
-            }
-            if let Some(path) = &ffprobe {
-                pair.ffprobe.clone_from(path);
-            }
-            FfmpegPaths::discover(Some(&pair), None)
-        };
-        // A single override can use its companion from the same installation.
-        let executable = env::current_exe().ok();
-        for dir in [
-            ffmpeg.as_deref().and_then(Path::parent),
-            ffprobe.as_deref().and_then(Path::parent),
-            Some(&self.binaries),
-            executable.as_deref().and_then(Path::parent),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok(paths) = resolve(FfmpegPaths::in_dir(dir)) {
-                return Ok(paths);
-            }
-        }
-        let paths = FfmpegPaths::discover(None, None)?;
-        if ffmpeg.is_none() && ffprobe.is_none() {
-            Ok(paths)
+    pub fn discover(&self, settings: &AppSettings) -> Discovery {
+        let managed = self.managed.current();
+        let custom = settings.custom_ffmpeg();
+        let (source, found) = if custom.iter().any(Option::is_some) {
+            // Never use something else when the chosen files are broken.
+            (
+                FfmpegSource::Custom,
+                self.find_custom(custom, managed.as_ref()),
+            )
         } else {
-            resolve(paths)
+            self.find_automatic(managed.as_ref())
+                .map_or((FfmpegSource::Missing, None), |(source, found)| {
+                    (source, Some(found))
+                })
+        };
+        let version = match (source, &managed) {
+            (FfmpegSource::Managed, Some(install)) => Some(install.version.clone()),
+            _ => found
+                .as_ref()
+                .and_then(|found| Some(found.version.as_ref()?.label.clone())),
+        };
+        Discovery {
+            source,
+            paths: found.map(|found| found.paths).ok_or_else(|| {
+                CutdownError::new(if source == FfmpegSource::Custom {
+                    "The FFmpeg or ffprobe that you chose does not work. Choose other files or use Cutdown's FFmpeg."
+                } else {
+                    "Cutdown needs FFmpeg to open and export video. Download it, or choose an existing one in Settings."
+                })
+            }),
+            version,
+            managed,
         }
     }
+
+    /// The places where Cutdown keeps an FFmpeg of its own, best first.
+    fn own_folders(&self, managed: Option<&Install>) -> Vec<(FfmpegSource, PathBuf)> {
+        let portable = self.portable.clone();
+        let managed = managed.map(|install| self.managed.dir(install));
+        [
+            (FfmpegSource::Portable, portable),
+            (FfmpegSource::Managed, managed),
+            (FfmpegSource::Bundled, Some(self.bundled.clone())),
+        ]
+        .into_iter()
+        .filter_map(|(source, dir)| Some((source, dir?)))
+        .collect()
+    }
+
+    fn find_on_system(&self) -> Option<CheckedFfmpeg> {
+        FfmpegPaths::find_on_system(self.manifest.minimum_system_release())
+    }
+
+    fn find_automatic(&self, managed: Option<&Install>) -> Option<(FfmpegSource, CheckedFfmpeg)> {
+        self.own_folders(managed)
+            .into_iter()
+            .find_map(|(source, dir)| Some((source, FfmpegPaths::in_dir(&dir).check()?)))
+            .or_else(|| Some((FfmpegSource::System, self.find_on_system()?)))
+    }
+
+    fn find_custom(
+        &self,
+        [ffmpeg, ffprobe]: [Option<PathBuf>; 2],
+        managed: Option<&Install>,
+    ) -> Option<CheckedFfmpeg> {
+        let with_custom = |pair: FfmpegPaths| FfmpegPaths {
+            ffmpeg: ffmpeg.clone().unwrap_or(pair.ffmpeg),
+            ffprobe: ffprobe.clone().unwrap_or(pair.ffprobe),
+        };
+        if ffmpeg.is_some() && ffprobe.is_some() {
+            return with_custom(FfmpegPaths::in_dir(Path::new(""))).check();
+        }
+        // One chosen file can use its companion from the same folder, or else from Cutdown.
+        let beside = ffmpeg.as_deref().or(ffprobe.as_deref())?.parent();
+        beside
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(self.own_folders(managed).into_iter().map(|(_, dir)| dir))
+            .find_map(|dir| with_custom(FfmpegPaths::in_dir(&dir)).check())
+            .or_else(|| with_custom(self.find_on_system()?.paths).check())
+    }
+
+    /// `damaged` is the folder of a managed install with changed files.
+    pub fn ffmpeg_status(&self, found: &Discovery, damaged: Option<&str>) -> FfmpegStatus {
+        let paths = found.paths.as_ref().ok();
+        let managed = found.managed.as_ref();
+        // An install that is not in use, although nothing goes before it, does not work.
+        let broken = managed.is_some_and(|install| {
+            found.source != FfmpegSource::Managed || damaged == Some(install.folder.as_str())
+        });
+        let status = match found.source {
+            FfmpegSource::Portable => FfmpegState::Portable,
+            FfmpegSource::Custom if paths.is_none() => FfmpegState::CustomInvalid,
+            FfmpegSource::Custom => FfmpegState::NotManaged,
+            _ if broken => FfmpegState::Damaged,
+            FfmpegSource::Missing => FfmpegState::Missing,
+            FfmpegSource::Bundled | FfmpegSource::System => FfmpegState::NotManaged,
+            FfmpegSource::Managed
+                if managed.is_some_and(|m| self.manifest.is_newer_than(&m.build)) =>
+            {
+                FfmpegState::UpdateAvailable
+            }
+            FfmpegSource::Managed => FfmpegState::UpToDate,
+        };
+        FfmpegStatus {
+            available: paths.is_some(),
+            source: found.source,
+            status,
+            version: found.version.clone(),
+            managed_build: managed.map(|install| install.build.clone()),
+            target_build: self.manifest.build.clone(),
+            target_version: self.manifest.version.clone(),
+            download_size_bytes: self.manifest.archive().map(|archive| archive.size),
+            ffmpeg_path: paths.map(|p| p.ffmpeg.clone()),
+            ffprobe_path: paths.map(|p| p.ffprobe.clone()),
+            error: found.paths.as_ref().err().map(ToString::to_string),
+            is_portable: self.portable.is_some(),
+        }
+    }
+
+    /// The folder of the managed install, if its files changed since they were installed.
+    pub fn find_damage(&self) -> Option<String> {
+        self.managed
+            .current()
+            .filter(|install| !self.managed.is_intact(install, &self.manifest))
+            .map(|install| install.folder)
+    }
+}
+
+/// An installed copy can have an old `binaries` folder too, so only the marker file counts.
+fn portable_binaries(program_dir: &Path) -> Option<PathBuf> {
+    program_dir
+        .join("portable.txt")
+        .is_file()
+        .then(|| program_dir.join("binaries"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed::tests::manifest;
+    use serde_json::json;
+
+    fn store(root: &Path) -> Store {
+        Store {
+            warnings: Default::default(),
+            settings: root.join("config/settings.json"),
+            presets: root.join("config/presets.json"),
+            capabilities: root.join("cache/capabilities.json"),
+            portable: None,
+            managed: Managed::new(root.join("ffmpeg")),
+            manifest: manifest(),
+            bundled: root.join("bundled"),
+        }
+    }
 
     #[test]
     fn settings_round_trip_and_binary_override() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store {
-            warnings: Default::default(),
-            settings: temp.path().join("config/settings.json"),
-            presets: temp.path().join("config/presets.json"),
-            capabilities: temp.path().join("cache/capabilities.json"),
-            binaries: temp.path().join("binaries"),
-        };
+        let store = store(temp.path());
         let fresh = store.load().unwrap();
         assert!(!fresh.remember_last_output_folder && fresh.check_updates_on_launch);
         assert!(fresh.play_export_sound);
-        let pair = FfmpegPaths::discover(None, None).unwrap();
-        let mut json = serde_json::json!({
+        let pair = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
+        let mut json = json!({
             "customFfmpegPath": pair.ffmpeg, "customFfprobePath": pair.ffprobe,
             "rememberLastOutputFolder": true, "lastOutputFolder": "folder #1"
         });
@@ -239,21 +402,30 @@ mod tests {
         settings.play_export_sound = true;
         store.save(&settings).unwrap();
         assert!(store.load().unwrap().play_export_sound);
-        assert_eq!(store.discover(&settings).unwrap().ffmpeg, pair.ffmpeg);
+        let status = |settings: &AppSettings| {
+            let found = store.discover(settings);
+            serde_json::to_value(store.ffmpeg_status(&found, None)).unwrap()
+        };
+        let chosen = status(&settings);
+        assert_eq!(chosen["ffmpegPath"], json!(pair.ffmpeg));
+        assert_eq!(chosen["source"], "custom");
+        assert_eq!(chosen["status"], "not_managed");
+        // One chosen file finds the other one by itself.
+        settings.custom_ffprobe_path = Some(" ".into());
+        assert_eq!(status(&settings)["ffprobePath"], json!(pair.ffprobe));
         settings.custom_ffprobe_path = Some("missing-ffprobe".into());
-        assert!(store.discover(&settings).is_err());
+        let broken = status(&settings);
+        assert_eq!(broken["available"], false);
+        assert_eq!(broken["source"], "custom");
+        assert_eq!(broken["status"], "custom_invalid");
     }
 
     #[test]
     fn corrupt_settings_and_presets_are_preserved_with_warning() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store {
-            settings: temp.path().join("settings.json"),
-            presets: temp.path().join("presets.json"),
-            capabilities: temp.path().join("capabilities.json"),
-            binaries: temp.path().join("binaries"),
-            warnings: Default::default(),
-        };
+        let store = store(temp.path());
+        let config = temp.path().join("config");
+        fs::create_dir(&config).unwrap();
         assert!(store.warning().is_none());
         for path in [&store.settings, &store.presets] {
             fs::write(path, b"{bad").unwrap();
@@ -271,6 +443,160 @@ mod tests {
             fs::read(store.settings.with_added_extension("bad")).unwrap(),
             b"{bad"
         );
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(config).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn only_a_marker_file_makes_a_copy_portable() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("binaries")).unwrap();
+        assert_eq!(portable_binaries(temp.path()), None);
+        fs::write(temp.path().join("portable.txt"), b"").unwrap();
+        assert_eq!(
+            portable_binaries(temp.path()),
+            Some(temp.path().join("binaries"))
+        );
+    }
+
+    #[cfg(unix)]
+    mod discovery {
+        use super::*;
+        use crate::managed::tests::install;
+        use serde_json::Value;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn script(version: &str) -> String {
+            format!("#!/bin/sh\necho 'ffmpeg version {version} Copyright'\n")
+        }
+
+        fn write_pair(dir: &Path, script: &str) {
+            fs::create_dir_all(dir).unwrap();
+            let pair = FfmpegPaths::in_dir(dir);
+            for path in [pair.ffmpeg, pair.ffprobe] {
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        fn managed_install(store: &Store, build: &str, version: &str) -> Install {
+            let script = script(version);
+            let mut manifest = store.manifest.clone();
+            manifest.build = build.into();
+            manifest.version = version.into();
+            let install = install(store.managed.root(), &manifest, [script.as_bytes(); 2]);
+            write_pair(&store.managed.dir(&install), &script);
+            install
+        }
+
+        fn status(store: &Store, settings: &AppSettings, damaged: Option<&str>) -> Value {
+            let found = store.discover(settings);
+            serde_json::to_value(store.ffmpeg_status(&found, damaged)).unwrap()
+        }
+
+        fn is(status: &Value, source: &str, state: &str, version: &str) -> bool {
+            status["source"] == source && status["status"] == state && status["version"] == version
+        }
+
+        #[test]
+        fn prefers_portable_then_managed_then_bundled() {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = store(temp.path());
+            let settings = AppSettings::default();
+
+            // The programs from Homebrew or the PATH are the last choice.
+            let system = status(&store, &settings, None);
+            assert_eq!(system["source"], "system");
+            assert_eq!(system["status"], "not_managed");
+            assert_eq!(system["managedBuild"], Value::Null);
+            assert_eq!(system["downloadSizeBytes"], 1);
+
+            write_pair(&store.bundled, &script("8.0"));
+            let found = status(&store, &settings, None);
+            assert!(is(&found, "bundled", "not_managed", "8.0"));
+
+            let old = managed_install(&store, "9.0-4", "9.0");
+            let found = status(&store, &settings, None);
+            assert!(is(&found, "managed", "update_available", "9.0"));
+            assert_eq!(found["managedBuild"], "9.0-4");
+            assert_eq!(found["targetBuild"], "9.1-1");
+            assert_eq!(found["targetVersion"], "9.1");
+
+            let current = managed_install(&store, "9.1-1", "9.1");
+            let found = status(&store, &settings, Some(&old.folder));
+            assert!(is(&found, "managed", "up_to_date", "9.1"));
+            let found = status(&store, &settings, Some(&current.folder));
+            assert!(is(&found, "managed", "damaged", "9.1"));
+            assert_eq!(found["available"], true);
+
+            // A newer build than this version of Cutdown knows is fine.
+            managed_install(&store, "9.2-1", "9.2");
+            let found = status(&store, &settings, None);
+            assert!(is(&found, "managed", "up_to_date", "9.2"));
+
+            let portable = temp.path().join("portable");
+            write_pair(&portable, &script("9.1"));
+            store.portable = Some(portable);
+            let found = status(&store, &settings, None);
+            assert!(is(&found, "portable", "portable", "9.1"));
+            assert_eq!(found["isPortable"], true);
+        }
+
+        #[test]
+        fn a_broken_managed_install_falls_back_and_asks_for_a_reinstall() {
+            let temp = tempfile::tempdir().unwrap();
+            let store = store(temp.path());
+            write_pair(&store.bundled, &script("8.0"));
+            let install = managed_install(&store, "9.1-1", "9.1");
+            fs::remove_file(store.managed.dir(&install).join("ffprobe")).unwrap();
+            let found = status(&store, &AppSettings::default(), None);
+            assert!(is(&found, "bundled", "damaged", "8.0"));
+            assert_eq!(store.find_damage(), Some(install.folder));
+        }
+
+        #[test]
+        fn a_chosen_ffmpeg_never_falls_back() {
+            let temp = tempfile::tempdir().unwrap();
+            let store = store(temp.path());
+            managed_install(&store, "9.1-1", "9.1");
+            let chosen = temp.path().join("chosen");
+            write_pair(&chosen, &script("7.0"));
+            let mut settings = AppSettings {
+                custom_ffmpeg_path: Some(chosen.join("ffmpeg").to_string_lossy().into()),
+                ..Default::default()
+            };
+            let found = status(&store, &settings, None);
+            assert!(is(&found, "custom", "not_managed", "7.0"));
+            assert_eq!(found["ffprobePath"], json!(chosen.join("ffprobe")));
+
+            // Without a companion, the managed ffprobe helps out.
+            fs::remove_file(chosen.join("ffprobe")).unwrap();
+            let found = status(&store, &settings, None);
+            assert!(is(&found, "custom", "not_managed", "7.0"));
+
+            settings.custom_ffmpeg_path = Some(chosen.join("gone").to_string_lossy().into());
+            let found = status(&store, &settings, None);
+            assert_eq!(found["status"], "custom_invalid");
+            assert_eq!(found["available"], false);
+            assert!(found["error"].as_str().unwrap().contains("you chose"));
+        }
+
+        #[test]
+        fn start_keeps_an_old_install_that_the_user_chose() {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = store(temp.path());
+            let chosen = managed_install(&store, "9.0-1", "9.0");
+            let unused = managed_install(&store, "9.0-2", "9.0");
+            let current = managed_install(&store, "9.1-1", "9.1");
+            let program = store.managed.dir(&chosen).join("ffmpeg");
+            let settings = AppSettings {
+                custom_ffmpeg_path: Some(program.to_string_lossy().into()),
+                ..Default::default()
+            };
+            let found = store.start(&settings);
+            assert_eq!(found.source, FfmpegSource::Custom);
+            assert_eq!(found.paths.unwrap().ffmpeg, program);
+            assert!(store.managed.dir(&current).exists());
+            assert!(!store.managed.dir(&unused).exists());
+        }
     }
 }

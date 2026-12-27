@@ -11,15 +11,16 @@ import {
   isHardwareEncoder,
   shortEncoderLabel,
 } from "../lib/format";
-import { normalizeCutdownError, pickBinaryFile } from "../lib/ipc";
+import type { FfmpegInstallState } from "../lib/ffmpeg";
+import { normalizeCutdownError } from "../lib/ipc";
 import {
   Button,
   CheckField,
   Dialog,
   Notice,
-  Row,
   SectionTitle,
 } from "./controls";
+import { FfmpegSection } from "./FfmpegSection";
 import { UpdatesSection } from "./UpdatesSection";
 
 interface SettingsModalProps {
@@ -28,10 +29,19 @@ interface SettingsModalProps {
   ffmpegStatus: FfmpegStatus | null;
   capabilities: HardwareCapabilities | null;
   capabilitiesProbing: boolean;
-  exportRunning: boolean;
+  ffmpegInstall: FfmpegInstallState;
+  /** Why FFmpeg cannot be installed right now. */
+  ffmpegBlocked: string | null;
+  /** Why an app update cannot be installed right now. */
+  updateBlocked: string | null;
   updatesFocusRequest: number;
+  ffmpegFocusRequest: number;
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<void>;
+  onInstallFfmpeg: () => void;
+  onCancelFfmpegInstall: () => void;
+  onCheckFfmpeg: () => Promise<void>;
+  onUseAutomaticFfmpeg: () => Promise<void>;
   onReprobeCapabilities: () => Promise<void>;
   onClearPreviewCache: () => Promise<number | void>;
   onInstallUpdate: () => void;
@@ -44,10 +54,17 @@ export function SettingsModal({
   ffmpegStatus,
   capabilities,
   capabilitiesProbing,
-  exportRunning,
+  ffmpegInstall,
+  ffmpegBlocked,
+  updateBlocked,
   updatesFocusRequest,
+  ffmpegFocusRequest,
   onClose,
   onSave,
+  onInstallFfmpeg,
+  onCancelFfmpegInstall,
+  onCheckFfmpeg,
+  onUseAutomaticFfmpeg,
   onReprobeCapabilities,
   onClearPreviewCache,
   onInstallUpdate,
@@ -84,7 +101,9 @@ export function SettingsModal({
       setSaveError(null);
       setCacheMessage(null);
     }
-  }, [open, settings]);
+    // Only when the dialog opens. Settings can change while it is open, for example by a
+    // finished export, and that must not undo what the user has not saved yet.
+  }, [open]);
 
   if (!open) return null;
 
@@ -117,16 +136,20 @@ export function SettingsModal({
     }
   };
 
-  const handleReprobe = async () => {
-    setReprobing(true);
+  /** Runs an action that does not wait for Save. */
+  const attempt = async (action: () => Promise<void>) => {
     setSaveError(null);
     try {
-      await onReprobeCapabilities();
+      await action();
     } catch (err) {
       setSaveError(normalizeCutdownError(err).summary);
-    } finally {
-      setReprobing(false);
     }
+  };
+
+  const handleReprobe = async () => {
+    setReprobing(true);
+    await attempt(onReprobeCapabilities);
+    setReprobing(false);
   };
 
   const handleClearCache = async () => {
@@ -188,7 +211,8 @@ export function SettingsModal({
         <UpdatesSection
           checkOnLaunch={checkUpdates}
           onCheckOnLaunchChange={setCheckUpdates}
-          busy={exportRunning}
+          blocked={updateBlocked}
+          isPortable={ffmpegStatus?.isPortable ?? false}
           focusRequest={updatesFocusRequest}
           onInstallAndRestart={onInstallUpdate}
           onRestart={onRestartToUpdate}
@@ -215,7 +239,7 @@ export function SettingsModal({
                 ? `Exports can use ${hardware.join(" and ")}.`
                 : encoderEntries.length > 0
                   ? "No hardware encoder found. Exports use the CPU."
-                  : "No working encoder found. Check the FFmpeg paths below."}
+                  : "No working encoder found. Check FFmpeg below."}
           </p>
           {!checking && encoderEntries.length > 0 && (
             <details className="group">
@@ -258,42 +282,26 @@ export function SettingsModal({
           )}
         </section>
 
-        <section className="px-4 py-3 bg-panel space-y-2">
-          <SectionTitle
-            action={
-              (ffmpegPath || ffprobePath) && (
-                <Button
-                  variant="quiet"
-                  className="-mr-2.5"
-                  onClick={() => {
-                    setFfmpegPath("");
-                    setFfprobePath("");
-                  }}
-                >
-                  Use automatic
-                </Button>
-              )
-            }
-          >
-            FFmpeg
-          </SectionTitle>
-          <p className="text-ink-2">
-            Cutdown finds FFmpeg by itself. Choose files only to use another
-            version.
-          </p>
-          <BinaryPath
-            name="ffmpeg"
-            value={ffmpegPath}
-            detected={ffmpegStatus?.ffmpegPath ?? null}
-            onChange={setFfmpegPath}
-          />
-          <BinaryPath
-            name="ffprobe"
-            value={ffprobePath}
-            detected={ffmpegStatus?.ffprobePath ?? null}
-            onChange={setFfprobePath}
-          />
-        </section>
+        <FfmpegSection
+          status={ffmpegStatus}
+          install={ffmpegInstall}
+          blocked={ffmpegBlocked}
+          ffmpegPath={ffmpegPath}
+          ffprobePath={ffprobePath}
+          focusRequest={ffmpegFocusRequest}
+          onFfmpegPathChange={setFfmpegPath}
+          onFfprobePathChange={setFfprobePath}
+          onInstall={onInstallFfmpeg}
+          onCancelInstall={onCancelFfmpegInstall}
+          onCheck={() => attempt(onCheckFfmpeg)}
+          onUseAutomatic={() =>
+            void attempt(async () => {
+              await onUseAutomaticFfmpeg();
+              setFfmpegPath("");
+              setFfprobePath("");
+            })
+          }
+        />
 
         <section className="px-4 py-3 bg-panel space-y-2">
           <SectionTitle
@@ -344,39 +352,5 @@ function Supported({ yes }: { yes: boolean }) {
         <span className="text-ink-3">No</span>
       )}
     </td>
-  );
-}
-
-function BinaryPath({
-  name,
-  value,
-  detected,
-  onChange,
-}: {
-  name: string;
-  value: string;
-  detected: string | null;
-  onChange: (path: string) => void;
-}) {
-  return (
-    <Row label={name}>
-      <input
-        type="text"
-        aria-label={`Path to ${name}`}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={detected ?? "Not found"}
-        title={value || detected || undefined}
-        className="well flex-1 min-w-0 px-2"
-      />
-      <Button
-        onClick={async () => {
-          const picked = await pickBinaryFile(`Choose ${name}`);
-          if (picked) onChange(picked);
-        }}
-      >
-        Browse
-      </Button>
-    </Row>
   );
 }

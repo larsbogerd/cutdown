@@ -375,6 +375,29 @@ pub async fn reveal_in_folder(path: String) -> Result<()> {
     Ok(())
 }
 
+/// Opens the page with the latest release. A portable copy cannot replace itself, because the
+/// updater would install a second, normal copy of Cutdown.
+#[tauri::command]
+pub async fn open_download_page() -> Result<()> {
+    const PAGE: &str = "https://github.com/larsbogerd/cutdown/releases/latest";
+    #[cfg(target_os = "macos")]
+    let mut command = tokio::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = tokio::process::Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = tokio::process::Command::new("xdg-open");
+    if !command.arg(PAGE).status().await?.success() {
+        return Err(CutdownError::new(format!(
+            "Could not open your browser. Go to {PAGE}"
+        )));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn queue_list(state: State<'_, AppState>) -> Result<QueueStateEvent> {
     Ok(state.jobs.lock().unwrap().snapshot())

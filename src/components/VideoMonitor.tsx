@@ -1,5 +1,13 @@
 import type { PreviewAudio } from "../lib/previewAudio";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   resolvePlaybackBoundary,
   resolvePlaybackBoundaryMode,
@@ -55,6 +63,8 @@ interface VideoMonitorProps {
   matchedOutputLabel?: string | null;
   soloAudioTrackIndex: number | null;
   isDragOver: boolean;
+  /** Shown instead of the drop area while FFmpeg is missing. */
+  setup: ReactNode;
   onOpenClip: () => void;
   onTimeUpdate: (t: number) => void;
   onStop: () => void;
@@ -122,6 +132,7 @@ export function VideoMonitor({
   matchedOutputLabel = null,
   soloAudioTrackIndex,
   isDragOver,
+  setup,
   onOpenClip,
   onTimeUpdate,
   onStop,
@@ -653,7 +664,9 @@ export function VideoMonitor({
         ref={wellRef}
         className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden bg-stage"
       >
-        {!media ? (
+        {!media && setup ? (
+          setup
+        ) : !media ? (
           <div className="flex flex-col items-center gap-4 px-6 text-center">
             <div>
               <p className="text-readout font-medium text-ink">

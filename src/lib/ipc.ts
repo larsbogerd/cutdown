@@ -12,6 +12,8 @@ import type {
   ExportProgressEvent,
   ExportResult,
   ExportSettings,
+  FfmpegInstallProgress,
+  FfmpegStatus,
   HardwareCapabilities,
   MediaInfo,
   MenuAction,
@@ -81,13 +83,28 @@ export function normalizeCutdownError(err: unknown): CutdownError {
   };
 }
 
-const FALLBACK_BOOTSTRAP: AppBootstrap = {
-  ffmpegStatus: {
+/** The status to show when the backend cannot tell anything about FFmpeg. */
+export function unavailableFfmpeg(error: string): FfmpegStatus {
+  return {
     available: false,
+    source: "missing",
+    status: "missing",
+    version: null,
+    managedBuild: null,
+    targetBuild: "",
+    targetVersion: "",
+    downloadSizeBytes: null,
     ffmpegPath: null,
     ffprobePath: null,
-    error: "Running in browser preview mode (Tauri desktop runtime unavailable).",
-  },
+    error,
+    isPortable: false,
+  };
+}
+
+const FALLBACK_BOOTSTRAP: AppBootstrap = {
+  ffmpegStatus: unavailableFfmpeg(
+    "Running in browser preview mode (Tauri desktop runtime unavailable)."
+  ),
   capabilities: null,
   capabilitiesProbing: false,
   settings: {
@@ -251,6 +268,40 @@ export async function reprobeCapabilities(): Promise<
   return invoke<AppBootstrap | HardwareCapabilities | void>(
     "reprobe_capabilities"
   );
+}
+
+/** Downloads and installs the pinned FFmpeg. Only call this after a click. */
+export async function ffmpegInstall(): Promise<AppBootstrap> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Installing FFmpeg requires the Cutdown desktop app.");
+  }
+  return invoke<AppBootstrap>("ffmpeg_install");
+}
+
+export async function ffmpegInstallCancel(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("ffmpeg_install_cancel");
+}
+
+/** Reads the installed files again. Makes no network request. */
+export async function ffmpegCheck(): Promise<AppBootstrap> {
+  if (!isTauriEnvironment()) return FALLBACK_BOOTSTRAP;
+  return invoke<AppBootstrap>("ffmpeg_check");
+}
+
+export async function onFfmpegInstallProgress(
+  handler: (progress: FfmpegInstallProgress) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<FfmpegInstallProgress>("ffmpeg-install-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+/** Opens the page with the latest release in the browser. */
+export async function openDownloadPage(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("open_download_page");
 }
 
 export async function clearPreviewCache(): Promise<number | void> {

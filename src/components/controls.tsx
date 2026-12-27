@@ -241,23 +241,27 @@ export function Notice({
   );
 }
 
-/** Full-width message under the top bar. */
+/** Full-width message under the top bar. Without a tone, it is neither a warning nor an error. */
 export function Banner({
   tone,
   children,
   action,
   onDismiss,
 }: {
-  tone: "warn" | "error";
+  tone: "warn" | "error" | null;
   children: ReactNode;
   action?: ReactNode;
   onDismiss?: () => void;
 }) {
   return (
     <div className="shrink-0 mb-0.5 px-3 py-1.5 bg-panel flex items-center gap-2">
-      <Notice tone={tone} className="flex-1 min-w-0">
-        {children}
-      </Notice>
+      {tone ? (
+        <Notice tone={tone} className="flex-1 min-w-0">
+          {children}
+        </Notice>
+      ) : (
+        <div className="flex-1 min-w-0">{children}</div>
+      )}
       {action}
       {onDismiss && (
         <IconButton label="Dismiss" onClick={onDismiss}>
