@@ -1,13 +1,25 @@
-# Cutdown
+<div align="center">
 
-Cutdown is a desktop app for trimming, cropping and re-encoding video clips. It runs locally and comes with FFmpeg.
+<img src="./docs/icon.png" alt="Cutdown icon" width="88" height="88">
+
+<h1>Cutdown</h1>
+
+Trim, crop, and compress video clips locally.
+
+**[Download](https://github.com/larsbogerd/cutdown/releases/latest)**
+
+<img src="./docs/screenshot.png" alt="Cutdown with a trimmed clip on the timeline and a 25 MB size limit">
+
+</div>
 
 - Trim to the frame or split a clip at the playhead.
 - Preview and mix multi-track audio.
 - Set a file size limit in MB or choose a quality level.
 - Queue multiple exports and keep the original files intact.
 
-## [Download Cutdown](https://github.com/larsbogerd/cutdown/releases/latest)
+FFmpeg is included.
+
+## Install
 
 | System | File |
 |---|---|
