@@ -189,6 +189,7 @@ fn live_capabilities() {
     let c = caps();
     eprintln!("{c:#?}");
     assert!(c.supports("libx264"));
+    assert!(c.supports("libvpx-vp9") && c.supports("libopus"));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         for encoder in [
@@ -358,7 +359,12 @@ async fn default_quality_never_outgrows_a_compressed_source() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("compressed.mp4");
     let source = compressed(&path);
-    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+    for codec in [
+        VideoCodec::H264,
+        VideoCodec::Hevc,
+        VideoCodec::Av1,
+        VideoCodec::Vp9,
+    ] {
         let settings = ExportSettings {
             codec,
             ..Default::default()
@@ -544,19 +550,25 @@ async fn hdr_preserve_and_tonemap() {
     );
     let side = String::from_utf8_lossy(&side).to_lowercase();
     assert!(!side.contains("mastering display") && !side.contains("content light"));
-    let hdr = export(
-        &path,
-        ExportSettings {
-            codec: VideoCodec::Hevc,
-            hdr_handling: HdrHandling::PreserveHdr,
-            ..Default::default()
-        },
-    )
-    .await;
-    let v = probe_media(paths(), &hdr.output_path).unwrap().video;
-    assert_eq!(v.color_transfer.as_deref(), Some("smpte2084"));
-    assert_eq!(v.color_space.as_deref(), Some("bt2020nc"));
-    assert_eq!(v.bit_depth, Some(10));
+    for (codec, container) in [
+        (VideoCodec::Hevc, ContainerFormat::Mp4),
+        (VideoCodec::Vp9, ContainerFormat::Webm),
+    ] {
+        let hdr = export(
+            &path,
+            ExportSettings {
+                codec,
+                container,
+                hdr_handling: HdrHandling::PreserveHdr,
+                ..Default::default()
+            },
+        )
+        .await;
+        let v = probe_media(paths(), &hdr.output_path).unwrap().video;
+        assert_eq!(v.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(v.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(v.bit_depth, Some(10));
+    }
 }
 #[tokio::test]
 async fn paths_collisions_and_cancellation() {
@@ -676,6 +688,11 @@ fn capability_cache_round_trip_and_invalidation() {
     assert!(file.is_file());
     c.invalidate_encoder("libx264", Some(&file)).unwrap();
     assert!(!probe_capabilities(paths(), Some(&file)).supports("libx264"));
+    // A cache from a release that never checked for VP9 must be replaced.
+    let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("probed");
+    fs::write(&file, old.to_string()).unwrap();
+    assert!(probe_capabilities(paths(), Some(&file)).supports("libx264"));
 }
 
 #[tokio::test]
@@ -958,5 +975,204 @@ async fn rgb_source_exports_to_sdr() {
         assert_eq!(v["color_space"], "bt709");
         assert_eq!(v["color_primaries"], "bt709");
         assert_eq!(v["color_transfer"], "bt709");
+    }
+}
+
+/// Decodes everything, then checks the streams, their timing and the frame count.
+fn verify_webm(path: &Path, codec: &str, seconds: f64, fps: f64, tracks: usize) {
+    assert_eq!(path.extension().unwrap(), "webm");
+    checked(
+        ffmpeg()
+            .arg("-i")
+            .arg(path)
+            .args(["-map", "0", "-f", "null", "-"]),
+    );
+    // EBML header, with the WebM document type instead of plain Matroska.
+    let header = &fs::read(path).unwrap()[..64];
+    assert!(header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]));
+    assert!(header.windows(4).any(|w| w == b"webm"));
+    let doc = inspect(path);
+    let streams = doc["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), tracks + 1);
+    let v = &streams[0];
+    assert_eq!(v["codec_name"], codec);
+    assert_eq!(v["pix_fmt"], "yuv420p");
+    for key in ["color_space", "color_transfer", "color_primaries"] {
+        assert_eq!(v[key], "bt709");
+    }
+    let frames: f64 = v["nb_read_frames"].as_str().unwrap().parse().unwrap();
+    assert_eq!(frames, (seconds * fps).round());
+    for audio in &streams[1..] {
+        assert_eq!(audio["codec_name"], "opus");
+        assert_eq!(audio["sample_rate"], "48000");
+    }
+    let duration: f64 = doc["format"]["duration"].as_str().unwrap().parse().unwrap();
+    assert!((duration - seconds).abs() <= 0.002, "{duration} s");
+}
+
+#[tokio::test]
+async fn webm_quality_preset_and_av1() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    let preset = presets::built_in_presets()
+        .into_iter()
+        .find(|p| p.name == "Web — Compact WebM")
+        .unwrap();
+    for (codec, encoder) in [
+        (VideoCodec::Vp9, "libvpx-vp9"),
+        (VideoCodec::Av1, "libsvtav1"),
+    ] {
+        let r = export(
+            &path,
+            ExportSettings {
+                codec,
+                trim_in: 0.35,
+                trim_out: Some(2.35),
+                hardware_acceleration: codec == VideoCodec::Vp9,
+                ..preset.settings.clone()
+            },
+        )
+        .await;
+        assert_eq!(r.encoder, encoder);
+        verify_webm(&r.output_path, codec.name(), 2.0, 60.0, 1);
+        let [game, mic, _] = spectrum(&r.output_path, 0);
+        assert!(game > -40.0 && mic < -65.0);
+    }
+}
+
+#[tokio::test]
+async fn webm_fit_to_size_stays_under_the_limit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    for (codec, target_mb) in [
+        (VideoCodec::Vp9, 0.4),
+        (VideoCodec::Vp9, 1.0),
+        (VideoCodec::Av1, 0.4),
+    ] {
+        let r = export(
+            &path,
+            ExportSettings {
+                codec,
+                container: ContainerFormat::Webm,
+                trim_in: 0.35,
+                trim_out: Some(3.35),
+                rate_control: RateControl::FitToSize {
+                    target_mb,
+                    max_quality: false,
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        let limit = target_mb * 1e6;
+        let size = fs::metadata(&r.output_path).unwrap().len() as f64;
+        eprintln!(
+            "{} {size} of {limit} bytes in {} attempt(s)",
+            r.encoder, r.attempts
+        );
+        assert!(size < limit);
+        // A margin that is far too large would waste the limit.
+        assert!(size > limit * 0.6, "{size} of {limit}");
+        if codec == VideoCodec::Vp9 {
+            assert!(r.ffmpeg_command.contains("-pass:v 2 -passlogfile:v job"));
+        }
+        verify_webm(&r.output_path, codec.name(), 3.0, 60.0, 1);
+    }
+}
+
+#[tokio::test]
+async fn webm_audio_routing_and_high_frame_rates() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    let mut game = 0.0;
+    for (i, (audio, fps, tracks)) in [
+        (AudioSelection::default(), 60, 1),
+        (tracks(true), 60, 1),
+        // One frame lasts 4 ms here, so any encoder delay would fail validation.
+        (tracks(false), 240, 2),
+        (AudioSelection::Mute, 24, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = export(
+            &path,
+            ExportSettings {
+                audio,
+                fps: Fps::Custom(Rational { num: fps, den: 1 }),
+                trim_out: Some(1.5),
+                resolution: Resolution::Custom(Dimensions {
+                    width: 320,
+                    height: 180,
+                }),
+                codec: VideoCodec::Vp9,
+                container: ContainerFormat::Webm,
+                ..Default::default()
+            },
+        )
+        .await;
+        verify_webm(&r.output_path, "vp9", 1.5, f64::from(fps), tracks);
+        if tracks == 0 {
+            continue;
+        }
+        let [a, b, c] = spectrum(&r.output_path, 0);
+        assert!(a > -40.0 && c < -65.0);
+        match i {
+            0 => game = a,
+            // Mixing keeps the first track as loud as it was.
+            1 => assert!(b > -40.0 && (a - game).abs() < 1.0),
+            _ => {
+                assert!(b < -65.0);
+                let [a, b, c] = spectrum(&r.output_path, 1);
+                assert!(a < -65.0 && b > -40.0 && c < -65.0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn opus_accepts_unusual_rates_and_layouts() {
+    let dir = tempdir().unwrap();
+    for (layout, rate, channels) in [
+        ("mono", 22050, 1),
+        ("3.0", 44100, 2),
+        ("quad", 32000, 2),
+        ("5.1(side)", 44100, 6),
+        ("7.1", 96000, 2),
+    ] {
+        let path = dir.path().join(format!("{layout}.mkv"));
+        checked(
+            ffmpeg()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=s=320x180:r=24:d=0.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=r={rate}:d=0.5,aformat=channel_layouts={layout}"),
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "pcm_s16le",
+                ])
+                .arg(&path),
+        );
+        let r = export(
+            &path,
+            ExportSettings {
+                codec: VideoCodec::Vp9,
+                container: ContainerFormat::Webm,
+                ..Default::default()
+            },
+        )
+        .await;
+        verify_webm(&r.output_path, "vp9", 0.5, 24.0, 1);
+        let track = &probe_media(paths(), &r.output_path).unwrap().audio_tracks[0];
+        assert_eq!(track.channels, channels, "{layout}");
     }
 }

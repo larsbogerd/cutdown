@@ -14,8 +14,8 @@ export interface Rational {
 
 export type Fps = MatchOr<Rational>;
 
-export type VideoCodec = "h264" | "hevc" | "av1" | "proRes";
-export type ContainerFormat = "mp4" | "mkv" | "mov";
+export type VideoCodec = "h264" | "hevc" | "av1" | "vp9" | "proRes";
+export type ContainerFormat = "mp4" | "mkv" | "mov" | "webm";
 export type ProResProfile = "proxy" | "lt" | "standard" | "hq";
 export type QualityStop = "low" | "balanced" | "high" | "nearLossless";
 

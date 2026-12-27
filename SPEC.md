@@ -64,7 +64,7 @@ An independent verification suite passes with zero manual judgement:
   - **Color / HDR** (auto-switches to SDR tone-mapping with a clear note when 8-bit H.264 cannot preserve HDR)
   - Top-level **"Match Source"** reset button; **Presets and Batch Queue items store `Match Source` per field** so presets adapt dynamically to any source resolution/fps/crop.
 - **Presets & Rate Control (Q16, Q17):**
-  - **Codec-focused Presets** (built-in + user-saved JSON): *Match Source — H.264*, *Match Source — Compact HEVC*, *Web 1080p H.264*, *Compact AV1*, *ProRes 422*, plus user-created custom presets.
+  - **Codec-focused Presets** (built-in + user-saved JSON): *Match Source — H.264*, *Match Source — Compact HEVC*, *Web 1080p H.264*, *Compact AV1*, *Web — Compact WebM*, *ProRes 422*, plus user-created custom presets.
   - **3 Rate-Control Modes:**
     1. **Quality:** Non-technical stops/slider (*Low / Balanced / High / Near-Lossless*). *Balanced* is the default. *Low* and *Balanced* stay within the source's size unless the resolution or frame rate is raised. *High* and *Near-Lossless* may exceed it, with a warning.
     2. **Fit to Size:** Custom MB input + menu of common sizes (`10 / 25 / 50 / 100 / 500 MB`). Enforces strict **decimal MB** (`target_mb * 1,000,000` bytes). Reserves 128 kbps AAC stereo (or source bitrate if lower), automatically stepping down to 96k/64k only if audio exceeds 25% of total budget. Includes calibrated safety margin + automatic post-encode size-check backoff retry so output is guaranteed `< target_bytes`. The limit is a maximum, not a goal: bitrate stops at a measured multiple of the source's bits per pixel.
@@ -75,8 +75,9 @@ An independent verification suite passes with zero manual judgement:
     - **Red:** Below minimum watchable video bitrate floor (e.g. untrimmed 15-min clip at 10 MB) — blocks export with actionable guidance (*Trim under ~X:XX, raise limit, or lower resolution/FPS*).
 - **Containers & Compatibility (Q10, Q11):**
   - Default **MP4** (`-movflags +faststart`, `-tag:v hvc1` for HEVC, 8-bit `yuv420p` + explicit `bt709` for H.264). Optional **MKV**.
+  - **WebM** holds **VP9** or **AV1** with **Opus** audio (48 kHz, 96 kbps stereo, 64 kbps mono). VP9 goes in WebM or MKV, never MP4 or MOV. Picking an incompatible codec or file type switches the other one. VP9 always uses the CPU, with two passes whenever a bitrate or size limit applies.
   - **ProRes** automatically switches container to **MOV** and replaces Rate Control with ProRes profiles (*Proxy / LT / 422 / 422 HQ*).
-  - Auto **VFR → CFR** normalization; auto **HDR → SDR** tone-mapping (with *Preserve HDR* option for HEVC/AV1/ProRes); even-pixel crop snapping (`width & !1`, `height & !1`); **crop before scale**.
+  - Auto **VFR → CFR** normalization; auto **HDR → SDR** tone-mapping (with *Preserve HDR* option for HEVC/AV1/VP9/ProRes); even-pixel crop snapping (`width & !1`, `height & !1`); **crop before scale**.
 - **Crop & Multi-Track Audio (Q6, Q14):**
   - Visual draggable crop box over preview, aspect-ratio presets (*Free, Original, 16:9, 9:16, 1:1, 4:3, 4:5*), numeric `X/Y/W/H`, Reset.
   - Audio track list showing track index, OBS/stream title metadata, codec, channels; **Track 1 selected by default**; selecting multiple tracks defaults to **Mix into 1 stereo track** (using `amix` with `normalize=0` + limiter), with explicit **"Keep separate tracks"** toggle, **No Audio (Mute)** option, and **Solo/Audition preview** button per track.

@@ -9,6 +9,8 @@ pub(crate) fn quality_args(name: &str, stop: QualityStop) -> Vec<String> {
         "libx264" => format!("-crf {}", [28, 23, 18, 12][i]),
         "libx265" => format!("-crf {}", [32, 27, 22, 16][i]),
         "libsvtav1" => format!("-crf {}", [42, 34, 26, 16][i]),
+        // The caller adds the bitrate that libvpx needs next to a CRF.
+        "libvpx-vp9" => format!("-crf {}", [44, 36, 29, 18][i]),
         "hevc_amf" => format!("-rc:v cqp -qp_i {qp} -qp_p {qp}"),
         "av1_vaapi" => format!("-rc_mode:v CQP -global_quality:v {av1}"),
         // Calibrated on Apple M4 with high-motion 1080p60 footage to land near the
@@ -119,6 +121,18 @@ impl ExportPlan {
         } {
             add(a, &["-preset", preset]);
         }
+        if e == "libvpx-vp9" {
+            // At some bitrates speed 4 undershoots and looks worse than at a lower one.
+            let speed = if self.estimate.video_bps.is_some() {
+                "2"
+            } else {
+                "4"
+            };
+            add(
+                a,
+                &["-deadline", "good", "-cpu-used", speed, "-row-mt", "1"],
+            );
+        }
         if self.codec == VideoCodec::Hevc && self.container != ContainerFormat::Mkv {
             add(a, &["-tag:v", "hvc1"]);
         }
@@ -135,16 +149,6 @@ impl ExportPlan {
             if self.constant_bit_rate {
                 add(a, &["-constant_bit_rate", "1"]);
             }
-            if self.passes == 2 {
-                if e == "libx265" {
-                    add(
-                        a,
-                        &["-x265-params", &format!("pass={pass}:stats=job.stats")],
-                    );
-                } else {
-                    add(a, &["-pass:v", &pass.to_string(), "-passlogfile:v", "job"]);
-                }
-            }
         } else if let RateControl::Quality(stop) = self.rate_control {
             match self.quality_cap {
                 // Fixed-quality hardware modes ignore a rate limit, and SVT-AV1 drops
@@ -155,11 +159,24 @@ impl ExportPlan {
                 }
                 cap => {
                     a.extend(quality_args(e, stop).into_iter().map(OsString::from));
-                    if let Some(cap) = cap {
+                    if e == "libvpx-vp9" {
+                        // Next to a CRF this is a limit. Zero means none.
+                        add(a, &["-b:v", &cap.unwrap_or(0).to_string()]);
+                    } else if let Some(cap) = cap {
                         let rate = cap.to_string();
                         add(a, &["-maxrate:v", &rate, "-bufsize:v", &rate]);
                     }
                 }
+            }
+        }
+        if self.passes == 2 {
+            if e == "libx265" {
+                add(
+                    a,
+                    &["-x265-params", &format!("pass={pass}:stats=job.stats")],
+                );
+            } else {
+                add(a, &["-pass:v", &pass.to_string(), "-passlogfile:v", "job"]);
             }
         }
         let mut filters = Vec::new();
@@ -239,13 +256,14 @@ impl ExportPlan {
             ],
         );
     }
-    // Matroska includes the AAC encoder's 1024-sample delay in its stream end
-    // timestamp. Trim the tail only, keeping intentional start offsets intact.
+    // Matroska and WebM include the encoder's delay in the stream end timestamp:
+    // 1024 samples for AAC, and 312 at 48 kHz for Opus. Trim the tail
+    // only, keeping intentional start offsets intact.
     fn audio_end(&self, rate: u32) -> String {
-        let delay = if self.container == ContainerFormat::Mkv {
-            1_024_000_000_u64.div_ceil(u64::from(rate))
-        } else {
-            0
+        let delay = match self.container {
+            ContainerFormat::Mkv => 1_024_000_000_u64.div_ceil(u64::from(rate)),
+            ContainerFormat::Webm => 6_500,
+            ContainerFormat::Mp4 | ContainerFormat::Mov => 0,
         };
         seconds(self.duration_us.saturating_sub(delay))
     }
@@ -267,7 +285,7 @@ impl ExportPlan {
                     "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.80:level=0:latency=1[a]",
                     output.indices.len()
                 );
-                // The latency-compensated limiter can flush a partial AAC block past -t.
+                // The latency-compensated limiter can flush a partial audio block past -t.
                 let graph = format!(
                     "{graph};[a]aresample=async=1:first_pts=0,apad,atrim=duration={}[trimmed]",
                     self.audio_end(output.rate)
@@ -275,7 +293,12 @@ impl ExportPlan {
                 add(a, &["-filter_complex", &graph, "-map", "[trimmed]"]);
             }
         }
-        add(a, &["-c:a", "aac"]);
+        if self.container == ContainerFormat::Webm {
+            // Plain VBR ran up to 55% over its bitrate, which would break size limits.
+            add(a, &["-c:a", "libopus", "-vbr:a", "constrained"]);
+        } else {
+            add(a, &["-c:a", "aac"]);
+        }
         for (i, o) in self.audio.iter().enumerate() {
             let suffix = if self.audio.len() == 1 {
                 String::new()

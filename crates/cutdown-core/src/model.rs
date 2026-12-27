@@ -54,6 +54,7 @@ pub enum VideoCodec {
     H264,
     Hevc,
     Av1,
+    Vp9,
     ProRes,
 }
 impl VideoCodec {
@@ -62,6 +63,7 @@ impl VideoCodec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Vp9 => "vp9",
             Self::ProRes => "prores",
         }
     }
@@ -70,7 +72,18 @@ impl VideoCodec {
             Self::H264 => "libx264",
             Self::Hevc => "libx265",
             Self::Av1 => "libsvtav1",
+            Self::Vp9 => "libvpx-vp9",
             Self::ProRes => "prores_ks",
+        }
+    }
+    /// The requested container, or this codec's default if they can't be combined.
+    pub fn container(self, requested: ContainerFormat) -> ContainerFormat {
+        use ContainerFormat::*;
+        match (self, requested) {
+            (Self::ProRes, _) => Mov,
+            (Self::H264 | Self::Hevc, Webm) => Mp4,
+            (Self::Vp9, Mp4 | Mov) => Webm,
+            _ => requested,
         }
     }
 }
@@ -81,6 +94,7 @@ pub enum ContainerFormat {
     Mp4,
     Mkv,
     Mov,
+    Webm,
 }
 impl ContainerFormat {
     pub fn extension(self) -> &'static str {
@@ -88,6 +102,7 @@ impl ContainerFormat {
             Self::Mp4 => "mp4",
             Self::Mkv => "mkv",
             Self::Mov => "mov",
+            Self::Webm => "webm",
         }
     }
 }

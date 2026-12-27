@@ -40,6 +40,15 @@ pub fn built_in_presets() -> Vec<Preset> {
             },
         ),
         (
+            "Web — Compact WebM",
+            ExportSettings {
+                codec: Vp9,
+                container: ContainerFormat::Webm,
+                rate_control: RateControl::Quality(QualityStop::Balanced),
+                ..Default::default()
+            },
+        ),
+        (
             "ProRes 422",
             ExportSettings {
                 codec: ProRes,
@@ -96,15 +105,34 @@ mod tests {
     #[test]
     fn builtins() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 5);
+        assert_eq!(presets.len(), 6);
         assert_eq!(presets[0].name, "Match Source — H.264");
         assert_eq!(presets[0].settings, ExportSettings::default());
         assert_eq!(
             presets[0].settings.rate_control,
             RateControl::Quality(QualityStop::Balanced)
         );
-        assert_eq!(presets[4].settings.container, ContainerFormat::Mov);
-        assert_eq!(presets[4].name, "ProRes 422");
+        assert_eq!(presets[4].name, "Web — Compact WebM");
+        assert_eq!(
+            presets[4].settings,
+            ExportSettings {
+                codec: VideoCodec::Vp9,
+                container: ContainerFormat::Webm,
+                resolution: Resolution::MatchSource,
+                fps: Fps::MatchSource,
+                rate_control: RateControl::Quality(QualityStop::Balanced),
+                hardware_acceleration: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(presets[5].settings.container, ContainerFormat::Mov);
+        assert_eq!(presets[5].name, "ProRes 422");
+        // No preset may ask for a combination that the planner would change.
+        assert!(
+            presets
+                .iter()
+                .all(|p| p.settings.codec.container(p.settings.container) == p.settings.container)
+        );
         assert!(presets.iter().all(|p|matches!(&p.settings.audio,AudioSelection::Tracks{track_mode:AudioTrackMode::First,audio_indices,..} if audio_indices.is_empty())));
     }
     #[test]
