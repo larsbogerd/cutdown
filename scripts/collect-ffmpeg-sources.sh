@@ -18,9 +18,6 @@ pin() { jq -er "$1" "$pins"; }
 name="ffmpeg-$(pin .build)-sources"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-tree="$out/$name"
-rm -rf "$tree"
-mkdir "$tree"
 
 fetch() { # <url> <file>
   curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 -o "$2" "$1"
@@ -44,6 +41,35 @@ add_crates() { # <archive>
   (cd "$project" && RUSTUP_TOOLCHAIN=stable cargo vendor -q --locked vendor >/dev/null)
   tar -cJf "${1%.tar.*}-crates.tar.xz" -C "$project" Cargo.lock vendor
   rm -rf "$work"
+}
+
+write_metadata() { # <tree dir> <part label>
+  local dir="$1" label="$2"
+  cp "$root/scripts/GPL-3.0.txt" "$dir/LICENSE.txt"
+  cp "$pins" "$dir/ffmpeg-upstream.json"
+  cat >"$dir/README.txt" <<TEXT
+Source code of FFmpeg $(pin .version) for Cutdown, build $(pin .build) ($label)
+
+Cutdown publishes ffmpeg and ffprobe unchanged, as built by two other projects.
+ffmpeg-upstream.json lists the exact builds. This archive has the source code of FFmpeg and of the
+libraries in these builds, with the scripts that build them.
+
+macos/build-script                  Build scripts of ffmpeg.martin-riedl.de. Start with README.md.
+macos/sources                       FFmpeg and its libraries. The scripts download the same files.
+windows-linux/FFmpeg-Builds         Build scripts of BtbN/FFmpeg-Builds. Start with README.md.
+  .cache/downloads                  The libraries, in the place where the scripts look for them.
+windows-linux/FFmpeg-<commit>       FFmpeg.
+*-crates.tar.xz                     The Rust libraries that rav1e uses.
+
+FFmpeg is licensed under the GNU General Public License version 3, see LICENSE.txt. Each library
+has its own license, which is in its source code.
+TEXT
+}
+
+# Almost everything is compressed already, so a higher level only takes longer.
+pack_dir() { # <parent dir> <folder name> <output .tar.xz>
+  tar -cf - -C "$1" "$2" | xz -T0 -3 >"$3"
+  ls -lh "$3"
 }
 
 # The build scripts download each library with a line like this:
@@ -70,6 +96,10 @@ fetch_macos_library() { # <library>
 }
 
 collect_macos() {
+  local folder="$name-macos"
+  local tree="$out/$folder"
+  rm -rf "$tree"
+  mkdir -p "$tree"
   scripts="$tree/macos/build-script"
   sources="$tree/macos/sources"
   x264="$(pin .sources.martinRiedl.x264Commit)"
@@ -84,9 +114,19 @@ collect_macos() {
     grep -vxE 'cmake|nasm|ninja|pkg-config|sdl|decklink' | sort |
     xargs -P 6 -I{} bash -euo pipefail -c 'fetch_macos_library {}'
   add_crates "$(find "$sources" -name 'rav1e-*')"
+  write_metadata "$tree" "macOS"
+  pack_dir "$out" "$folder" "$out/$folder.tar.xz"
+  rm -rf "$tree"
+  if [ -n "$(find "$out/$folder.tar.xz" -size +1950M)" ]; then
+    echo "$folder.tar.xz exceeds GitHub's 2 GiB per-file release limit." >&2
+    exit 1
+  fi
 }
 
 collect_windows_linux() {
+  local folder="$name-windows-linux"
+  local tree="$out/$folder"
+  rm -rf "$tree"
   local scripts="$tree/windows-linux/FFmpeg-Builds" commit
   local downloads="$scripts/.cache/downloads"
   mkdir -p "$tree/windows-linux"
@@ -102,6 +142,57 @@ collect_windows_linux() {
   rm -f "$downloads"/*fdk-aac*
   # They already add the Rust libraries to librsvg.
   add_crates "$(find "$downloads" -type f -name '*-rav1e_*.tar.xz')"
+  write_metadata "$tree" "Windows & Linux"
+
+  # GitHub Releases allows 2 GiB per asset. Pack as one file when it fits; otherwise split
+  # .cache/downloads into standalone <=1.5 GiB archives so every file stays well under 2 GiB.
+  local total_mb
+  total_mb="$(du -sm "$tree" | awk '{print $1}')"
+  if [ "$total_mb" -le 1850 ]; then
+    pack_dir "$out" "$folder" "$out/$folder.tar.xz"
+    rm -rf "$tree"
+    if [ -n "$(find "$out/$folder.tar.xz" -size +1950M)" ]; then
+      echo "$folder.tar.xz exceeds GitHub's 2 GiB per-file release limit." >&2
+      exit 1
+    fi
+    return
+  fi
+
+  local staging="$out/.split-downloads"
+  rm -rf "$staging"
+  mv "$downloads" "$staging"
+  mkdir -p "$downloads"
+
+  # Part 1 carries the build scripts, FFmpeg tarball, and as many library downloads as fit in 1.4 GiB.
+  local part_num=1
+  local max_bytes=$((1400 * 1024 * 1024))
+  local cur_bytes
+  cur_bytes="$(du -sb "$tree" | awk '{print $1}')"
+
+  while IFS= read -r -d '' item; do
+    local sz
+    sz="$(stat -c%s "$item" 2>/dev/null || stat -f%z "$item")"
+    if [ "$cur_bytes" -gt 0 ] && [ $((cur_bytes + sz)) -gt "$max_bytes" ]; then
+      pack_dir "$out" "$folder" "$out/$folder-$part_num.tar.xz"
+      part_num=$((part_num + 1))
+      rm -rf "$tree"
+      mkdir -p "$downloads"
+      write_metadata "$tree" "Windows & Linux, part $part_num"
+      cur_bytes=0
+    fi
+    mv "$item" "$downloads/"
+    cur_bytes=$((cur_bytes + sz))
+  done < <(find "$staging" -mindepth 1 -maxdepth 1 -print0 | sort -z)
+
+  pack_dir "$out" "$folder" "$out/$folder-$part_num.tar.xz"
+  rm -rf "$tree" "$staging"
+
+  for f in "$out/$folder"-*.tar.xz; do
+    if [ -n "$(find "$f" -size +1950M)" ]; then
+      echo "$f exceeds GitHub's 2 GiB per-file release limit." >&2
+      exit 1
+    fi
+  done
 }
 
 case "$part" in
@@ -110,31 +201,3 @@ case "$part" in
   all) collect_macos && collect_windows_linux ;;
   *) echo "Unknown part: $part" >&2 && exit 1 ;;
 esac
-
-cp "$root/scripts/GPL-3.0.txt" "$tree/LICENSE.txt"
-cp "$pins" "$tree/ffmpeg-upstream.json"
-cat >"$tree/README.txt" <<TEXT
-Source code of FFmpeg $(pin .version) for Cutdown, build $(pin .build)
-
-Cutdown publishes ffmpeg and ffprobe unchanged, as built by two other projects.
-ffmpeg-upstream.json lists the exact builds. This archive has the source code of FFmpeg and of the
-libraries in those builds, with the scripts that build them.
-
-macos/build-script                  Build scripts of ffmpeg.martin-riedl.de. Start with README.md.
-macos/sources                       FFmpeg and its libraries. The scripts download the same files.
-windows-linux/FFmpeg-Builds         Build scripts of BtbN/FFmpeg-Builds. Start with README.md.
-  .cache/downloads                  The libraries, in the place where the scripts look for them.
-windows-linux/FFmpeg-<commit>       FFmpeg.
-*-crates.tar.xz                     The Rust libraries that rav1e uses.
-
-FFmpeg is licensed under the GNU General Public License version 3, see LICENSE.txt. Each library
-has its own license, which is in its source code.
-TEXT
-
-# Almost everything is compressed already, so a higher level only takes longer.
-tar -cf - -C "$out" "$name" | xz -T0 -3 >"$out/$name.tar.xz"
-if [ -n "$(find "$out/$name.tar.xz" -size +2000M)" ]; then
-  echo "$name.tar.xz is too large for a GitHub release, which allows 2 GiB per file." >&2
-  exit 1
-fi
-ls -lh "$out/$name.tar.xz"

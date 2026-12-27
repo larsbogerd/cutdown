@@ -15,6 +15,6 @@ They contain GPL components (including `libx264` and `libx265`) and other librar
 
 ### Source code
 
-Each `ffmpeg-<build>` release has the file `ffmpeg-<build>-sources.tar.xz` next to the programs. It contains the complete source code of FFmpeg and of the libraries in these builds, with the scripts that build them. All `ffmpeg-*` releases are on the [releases page](https://github.com/larsbogerd/cutdown/releases).
+Each `ffmpeg-<build>` release has the `ffmpeg-<build>-sources-*.tar.xz` archives next to the programs. They contain the complete source code of FFmpeg and of the libraries in these builds, with the scripts that build them. All `ffmpeg-*` releases are on the [releases page](https://github.com/larsbogerd/cutdown/releases).
 
 Users can also choose another `ffmpeg` and `ffprobe` in **Settings**, or use the ones that are already on their computer. Those come with their own license.

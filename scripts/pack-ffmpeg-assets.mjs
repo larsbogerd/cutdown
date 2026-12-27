@@ -52,7 +52,13 @@ const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const digest = (data) => ({ size: data.length, sha256: sha256(data) });
 const exe = (platform, name) => (platform.startsWith("windows-") ? `${name}.exe` : name);
 const archiveName = (build, platform) => `cutdown-ffmpeg-${build}-${platform}.tar.xz`;
-const sourcesName = (build) => `ffmpeg-${build}-sources.tar.xz`;
+const sourcesMacosName = (build) => `ffmpeg-${build}-sources-macos.tar.xz`;
+const sourcesWinLinuxNames = (build) => [
+  `ffmpeg-${build}-sources-windows-linux.tar.xz`,
+  `ffmpeg-${build}-sources-windows-linux-1.tar.xz`,
+];
+const releasePageUrl = (repo, build) =>
+  `https://github.com/${repo}/releases/tag/ffmpeg-${build}`;
 const releaseUrl = (repo, build) =>
   `https://github.com/${repo}/releases/download/ffmpeg-${build}/`;
 
@@ -160,7 +166,7 @@ export function buildInfo({ platform, upstream, configuration, repo }) {
     "",
     "License: GNU General Public License version 3, see LICENSE.txt.",
     "Complete source code:",
-    `  ${releaseUrl(repo, build)}${sourcesName(build)}`,
+    `  ${releasePageUrl(repo, build)}`,
     "",
     "Configuration:",
     `  ${configuration}`,
@@ -282,9 +288,25 @@ export async function verify({ manifest = readJson(MANIFEST), allowPlaceholder =
       throw new Error(`${platform}: ${url} is ${size} bytes, but the manifest says ${entry.size}.`);
     }
   }
-  const sources = new URL(sourcesName(manifest.build), manifest.baseUrl);
-  const response = await fetch(sources, { method: "HEAD" });
-  if (!response.ok) throw new Error(`The source code at ${sources} returned ${response.status}.`);
+  const macSources = new URL(sourcesMacosName(manifest.build), manifest.baseUrl);
+  const macResp = await fetch(macSources, { method: "HEAD" });
+  if (!macResp.ok) throw new Error(`The macOS source code at ${macSources} returned ${macResp.status}.`);
+  const winLinuxCandidates = sourcesWinLinuxNames(manifest.build).map(
+    (name) => new URL(name, manifest.baseUrl)
+  );
+  let winLinuxOk = false;
+  for (const url of winLinuxCandidates) {
+    const resp = await fetch(url, { method: "HEAD" });
+    if (resp.ok) {
+      winLinuxOk = true;
+      break;
+    }
+  }
+  if (!winLinuxOk) {
+    throw new Error(
+      `The Windows/Linux source code at ${winLinuxCandidates[0]} (or -1) is not published.`
+    );
+  }
   return { checked: pinned.length };
 }
 
