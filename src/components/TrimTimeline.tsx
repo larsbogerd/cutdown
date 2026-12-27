@@ -17,6 +17,7 @@ import {
   parseTimecode,
   snapToFrameStart,
 } from "../lib/format";
+import { createStripLoader, type LoadedStrip, type StripWindow } from "../lib/zoomStrip";
 import { Button, IconButton } from "./controls";
 
 interface TrimTimelineProps {
@@ -52,13 +53,10 @@ const TRACK_PADDING_PX = 16;
 /** Narrower than this, the kept length no longer fits inside its bar. */
 const MIN_LABEL_WIDTH_PX = 64;
 
-type DragTarget = "in" | "out" | "playhead";
+/** Wait for zooming or scrolling to settle before asking for sharper tiles. */
+const STRIP_DEBOUNCE_MS = 160;
 
-interface ZoomedStripOverlay {
-  start: number;
-  end: number;
-  url: string;
-}
+type DragTarget = "in" | "out" | "playhead";
 
 export function TrimTimeline({
   duration,
@@ -90,7 +88,8 @@ export function TrimTimeline({
   const [inDraft, setInDraft] = useState(formatTimecode(trimIn));
   const [outDraft, setOutDraft] = useState(formatTimecode(trimOut));
   const [editingField, setEditingField] = useState<"in" | "out" | null>(null);
-  const [zoomedStrip, setZoomedStrip] = useState<ZoomedStripOverlay | null>(null);
+  const [zoomedStrip, setZoomedStrip] = useState<LoadedStrip | null>(null);
+  const [loadingStrip, setLoadingStrip] = useState<StripWindow | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -100,6 +99,21 @@ export function TrimTimeline({
     if (dragRef.current) onEditDrag(false);
   }, [onEditDrag]);
   const stripTimerRef = useRef<number | null>(null);
+  const [stripLoader] = useState(() =>
+    createStripLoader({ onLoading: setLoadingStrip, onLoaded: setZoomedStrip })
+  );
+
+  // Runs once a strip is replaced, removed or unmounted, so never while it shows.
+  const zoomedStripUrl = zoomedStrip?.url;
+  useEffect(() => {
+    if (zoomedStripUrl) return () => URL.revokeObjectURL(zoomedStripUrl);
+  }, [zoomedStripUrl]);
+
+  // Another clip's tiles must not stay on the track, nor keep rendering.
+  useLayoutEffect(() => () => {
+    stripLoader.cancel();
+    setZoomedStrip(null);
+  }, [filmstripUrl, stripLoader]);
   const pendingAnchorRef = useRef<{
     anchorTime: number;
     pointerOffsetPx: number;
@@ -143,6 +157,8 @@ export function TrimTimeline({
       window.clearTimeout(stripTimerRef.current);
       stripTimerRef.current = null;
     }
+    // The view moved, so whatever is still rendering is already stale.
+    stripLoader.cancel();
 
     if (zoom <= 1.05 || !filmstripUrl || duration <= 0) {
       setZoomedStrip(null);
@@ -174,11 +190,9 @@ export function TrimTimeline({
         return;
       }
 
-      const sep = filmstripUrl.includes("?") ? "&" : "?";
-      const url = `${filmstripUrl}${sep}start=${viewStart.toFixed(3)}&end=${viewEnd.toFixed(3)}&tiles=16`;
-      setZoomedStrip({ start: viewStart, end: viewEnd, url });
-    }, 220);
-  }, [zoom, filmstripUrl, duration]);
+      void stripLoader.load(filmstripUrl, { start: viewStart, end: viewEnd });
+    }, STRIP_DEBOUNCE_MS);
+  }, [zoom, filmstripUrl, duration, stripLoader]);
 
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
@@ -686,7 +700,10 @@ export function TrimTimeline({
               )}
             </div>
 
-            <div className="relative h-18 bg-panel overflow-hidden">
+            <div
+              className="relative h-18 bg-panel overflow-hidden"
+              aria-busy={loadingStrip !== null}
+            >
               {filmstripUrl && (
                 <div
                   className="absolute inset-0"
@@ -708,6 +725,16 @@ export function TrimTimeline({
                     backgroundImage: `url("${zoomedStrip.url}")`,
                     backgroundRepeat: "no-repeat",
                     backgroundSize: "100% 100%",
+                  }}
+                />
+              )}
+
+              {loadingStrip && duration > 0 && (
+                <div
+                  className="strip-loading absolute inset-y-0 overflow-hidden pointer-events-none"
+                  style={{
+                    left: `${(loadingStrip.start / duration) * 100}%`,
+                    width: `${((loadingStrip.end - loadingStrip.start) / duration) * 100}%`,
                   }}
                 />
               )}
