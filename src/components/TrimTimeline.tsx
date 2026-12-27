@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { RotateCcw, ZoomIn } from "lucide-react";
 import {
+  ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
+  Repeat,
+  Scissors,
+  SkipBack,
+  SkipForward,
+  ZoomIn,
+} from "lucide-react";
+import {
+  formatClipLength,
   formatDurationCompactClock,
   formatTimecode,
   parseTimecode,
   snapToFrameStart,
 } from "../lib/format";
+import { Button, IconButton } from "./controls";
 
 interface TrimTimelineProps {
   duration: number;
@@ -16,11 +28,29 @@ interface TrimTimelineProps {
   filmstripUrl: string | null;
   zoom: number;
   disabled: boolean;
+  playing: boolean;
+  canPlay: boolean;
+  canSplit: boolean;
+  shuttleRate: number;
+  loopTrimRange: boolean;
+  onTogglePlay: () => void;
+  onStepFrame: (deltaFrames: number) => void;
+  onJumpSeconds: (deltaSec: number) => void;
+  onToggleLoop: () => void;
+  onSetIn: () => void;
+  onSetOut: () => void;
+  onSplitAtPlayhead: () => void;
   onZoomChange: (nextZoom: number) => void;
   onSeek: (time: number) => void;
+  onEditDrag: (active: boolean) => void;
   onTrimChange: (nextIn: number, nextOut: number | null) => void;
   onResetTrim: () => void;
 }
+
+/** Room beside the track for the handles, which sit outside the kept range. */
+const TRACK_PADDING_PX = 16;
+/** Narrower than this, the kept length no longer fits inside its bar. */
+const MIN_LABEL_WIDTH_PX = 64;
 
 type DragTarget = "in" | "out" | "playhead";
 
@@ -39,8 +69,21 @@ export function TrimTimeline({
   filmstripUrl,
   zoom,
   disabled,
+  playing,
+  canPlay,
+  canSplit,
+  shuttleRate,
+  loopTrimRange,
+  onTogglePlay,
+  onStepFrame,
+  onJumpSeconds,
+  onToggleLoop,
+  onSetIn,
+  onSetOut,
+  onSplitAtPlayhead,
   onZoomChange,
   onSeek,
+  onEditDrag,
   onTrimChange,
   onResetTrim,
 }: TrimTimelineProps) {
@@ -48,10 +91,14 @@ export function TrimTimeline({
   const [outDraft, setOutDraft] = useState(formatTimecode(trimOut));
   const [editingField, setEditingField] = useState<"in" | "out" | null>(null);
   const [zoomedStrip, setZoomedStrip] = useState<ZoomedStripOverlay | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragTarget | null>(null);
+  useEffect(() => () => {
+    if (dragRef.current) onEditDrag(false);
+  }, [onEditDrag]);
   const stripTimerRef = useRef<number | null>(null);
   const pendingAnchorRef = useRef<{
     anchorTime: number;
@@ -173,6 +220,7 @@ export function TrimTimeline({
     const scrollEl = scrollRef.current;
     if (!scrollEl) return;
     const observer = new ResizeObserver(() => {
+      setViewportWidth(scrollEl.clientWidth - TRACK_PADDING_PX * 2);
       scheduleZoomedStripUpdate();
     });
     observer.observe(scrollEl);
@@ -277,6 +325,7 @@ export function TrimTimeline({
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (target !== "playhead") onEditDrag(true);
     dragRef.current = target;
     applyDragAt(e.clientX);
   };
@@ -293,7 +342,24 @@ export function TrimTimeline({
     } catch {
       // ignore
     }
+    if (dragRef.current !== "playhead") onEditDrag(false);
     dragRef.current = null;
+  };
+
+  const nudge = (which: "in" | "out", frames: number) => {
+    const target = (which === "in" ? trimIn : trimOut) + frames / fps;
+    if (which === "in") {
+      const nextIn = Math.max(0, Math.min(trimOut - minGap, target));
+      const snapped = snapToFrameStart(nextIn, fps);
+      onTrimChange(snapped, trimOut >= duration - 1e-4 ? null : trimOut);
+      onSeek(snapped);
+    } else {
+      const nextOut = Math.min(duration, Math.max(trimIn + minGap, target));
+      const snapped =
+        nextOut >= duration - 1e-4 ? duration : snapToFrameStart(nextOut, fps);
+      onTrimChange(trimIn, snapped >= duration - 1e-4 ? null : snapped);
+      onSeek(snapped);
+    }
   };
 
   const commitIn = () => {
@@ -351,69 +417,194 @@ export function TrimTimeline({
   const trimDuration = Math.max(0, trimOut - trimIn);
   const isTrimmed = duration > 0 && (trimIn > 0.005 || trimOut < duration - 0.005);
 
-  return (
-    <section className="shrink-0 bg-[#202023] border-t border-[#34343B] flex flex-col">
-      {/* Compact timecode + zoom header */}
-      <div className="px-3 py-1.5 border-b border-[#34343B]/70 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-        <div className="flex items-center gap-3">
-          <label className="flex items-center gap-1.5">
-            <span className="text-[#9C9CA6]">In</span>
-            <input
-              type="text"
-              disabled={disabled}
-              value={inDraft}
-              onFocus={() => setEditingField("in")}
-              onChange={(e) => setInDraft(e.target.value)}
-              onBlur={commitIn}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.currentTarget.blur();
-                } else if (e.key === "Escape") {
-                  setEditingField(null);
-                  setInDraft(formatTimecode(trimIn));
-                  e.currentTarget.blur();
-                }
-              }}
-              className="w-[86px] h-6 px-1.5 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[11.5px] disabled:opacity-40"
-            />
-          </label>
+  const keptWidthPx =
+    ((pct(trimOut) - pct(trimIn)) / 100) * viewportWidth * zoom;
+  const labelFits = keptWidthPx >= MIN_LABEL_WIDTH_PX;
+  // Beside a narrow range, put the length on whichever side has more room.
+  const labelOnLeft = pct(trimOut) > 80;
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-[#6C6C76]">Duration</span>
-            <span className="font-mono tabular-nums text-[#ECECEF] px-1.5 py-0.5 rounded bg-[#18181A] border border-[#34343B]/70 text-[11.5px]">
-              {formatTimecode(trimDuration)}
-            </span>
+  const timeField = (
+    field: "in" | "out",
+    draft: string,
+    setDraft: (next: string) => void,
+    committed: number,
+    commit: () => void
+  ) => (
+    <input
+      type="text"
+      disabled={disabled}
+      value={draft}
+      aria-label={field === "in" ? "Start time" : "End time"}
+      onFocus={() => setEditingField(field)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        } else if (e.key === "Escape") {
+          setEditingField(null);
+          setDraft(formatTimecode(committed));
+          e.currentTarget.blur();
+        }
+      }}
+      className="well w-23 px-2 rounded-l-none"
+    />
+  );
+
+  const handle = (which: "in" | "out") => {
+    const time = which === "in" ? trimIn : trimOut;
+    return (
+      <div
+        role="slider"
+        aria-label={which === "in" ? "Start of kept part" : "End of kept part"}
+        aria-valuemin={0}
+        aria-valuemax={duration}
+        aria-valuenow={time}
+        aria-valuetext={formatTimecode(time)}
+        tabIndex={disabled ? -1 : 0}
+        onKeyDown={(e) => {
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+          e.preventDefault();
+          e.stopPropagation();
+          const frames = (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 1);
+          nudge(which, frames);
+        }}
+        onPointerDown={(e) => startDrag(e, which)}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onLostPointerCapture={handlePointerUp}
+        style={{ left: `${pct(time)}%` }}
+        className={`absolute inset-y-0 w-3 bg-marker hover:bg-marker-hover flex items-center justify-center cursor-ew-resize z-10 ${
+          which === "in" ? "-translate-x-full rounded-l" : "rounded-r"
+        }`}
+        title={which === "in" ? "Drag to set the start" : "Drag to set the end"}
+      >
+        <div className="w-0.5 h-5 bg-marker-ink/70 rounded-full" />
+      </div>
+    );
+  };
+
+  return (
+    <section className="shrink-0 mt-0.5 bg-panel">
+      {/* Playback on the left, trimming on the right. Wraps as two whole groups. */}
+      <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+        <div className="flex items-center gap-4">
+          <span
+            className={`min-w-24 text-readout font-medium ${
+              disabled ? "text-ink-3" : "text-ink"
+            }`}
+            aria-label="Playhead position"
+          >
+            {formatTimecode(currentTime)}
+          </span>
+
+          <div className="flex items-center gap-0.5">
+            <IconButton
+              label="Back 1 second"
+              title="Back 1 second (Shift+Left)"
+              disabled={disabled}
+              onClick={() => onJumpSeconds(-1)}
+            >
+              <SkipBack className="w-4 h-4" />
+            </IconButton>
+            <IconButton
+              label="Previous frame"
+              title="Previous frame (Left)"
+              disabled={disabled}
+              onClick={() => onStepFrame(-1)}
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </IconButton>
+            <IconButton
+              label={playing ? "Pause" : "Play"}
+              title={playing ? "Pause (Space)" : "Play (Space)"}
+              variant="default"
+              className="w-10! mx-0.5"
+              disabled={disabled || !canPlay}
+              onClick={onTogglePlay}
+            >
+              {playing ? (
+                <Pause className="w-4 h-4 fill-current" />
+              ) : (
+                <Play className="w-4 h-4 fill-current" />
+              )}
+            </IconButton>
+            <IconButton
+              label="Next frame"
+              title="Next frame (Right)"
+              disabled={disabled}
+              onClick={() => onStepFrame(1)}
+            >
+              <ChevronRight className="w-4 h-4" />
+            </IconButton>
+            <IconButton
+              label="Forward 1 second"
+              title="Forward 1 second (Shift+Right)"
+              disabled={disabled}
+              onClick={() => onJumpSeconds(1)}
+            >
+              <SkipForward className="w-4 h-4" />
+            </IconButton>
+            <IconButton
+              label="Repeat the kept part"
+              pressed={loopTrimRange}
+              disabled={disabled}
+              onClick={onToggleLoop}
+            >
+              <Repeat className="w-4 h-4" />
+            </IconButton>
           </div>
 
-          <label className="flex items-center gap-1.5">
-            <span className="text-[#9C9CA6]">Out</span>
-            <input
-              type="text"
-              disabled={disabled}
-              value={outDraft}
-              onFocus={() => setEditingField("out")}
-              onChange={(e) => setOutDraft(e.target.value)}
-              onBlur={commitOut}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.currentTarget.blur();
-                } else if (e.key === "Escape") {
-                  setEditingField(null);
-                  setOutDraft(formatTimecode(trimOut));
-                  e.currentTarget.blur();
-                }
-              }}
-              className="w-[86px] h-6 px-1.5 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[11.5px] disabled:opacity-40"
-            />
-          </label>
+          {shuttleRate !== 0 && (
+            <span className="text-ui text-ink-2">{shuttleRate}× speed</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <div
-            className="flex items-center gap-1.5"
-            title="Timeline zoom (+ / -, or Alt/Option + Scroll)"
+        <div className="flex items-center gap-2">
+          <div className="flex">
+            <Button
+              disabled={disabled}
+              onClick={onSetIn}
+              className="rounded-r-none"
+              title="Start at the playhead (I)"
+            >
+              Set in
+            </Button>
+            {timeField("in", inDraft, setInDraft, trimIn, commitIn)}
+          </div>
+          <div className="flex">
+            <Button
+              disabled={disabled}
+              onClick={onSetOut}
+              className="rounded-r-none"
+              title="End at the playhead (O)"
+            >
+              Set out
+            </Button>
+            {timeField("out", outDraft, setOutDraft, trimOut, commitOut)}
+          </div>
+          <Button
+            variant="quiet"
+            disabled={disabled || !isTrimmed}
+            onClick={onResetTrim}
+            title="Keep the whole clip"
           >
-            <ZoomIn className="w-3.5 h-3.5 text-[#6C6C76]" />
+            Reset
+          </Button>
+          <Button
+            disabled={disabled || !canSplit}
+            onClick={onSplitAtPlayhead}
+            title="Split at the playhead and queue both parts (S)"
+          >
+            <Scissors className="w-4 h-4 text-ink-2" />
+            Split
+          </Button>
+          <label
+            className="flex items-center gap-1.5 ml-1"
+            title="Timeline zoom (+ and −)"
+          >
+            <ZoomIn aria-hidden="true" className="w-4 h-4 text-ink-2" />
             <input
               type="range"
               min={1}
@@ -422,32 +613,19 @@ export function TrimTimeline({
               disabled={disabled}
               value={zoom}
               onChange={(e) => onZoomChange(Number(e.target.value))}
-              className="w-24 h-1.5 cursor-pointer disabled:opacity-40"
+              className="slider w-20"
               aria-label="Timeline zoom"
+              aria-valuetext={`${zoom}×`}
             />
-            <span className="w-9 text-right font-mono tabular-nums text-[11px] text-[#9C9CA6]">
-              {zoom % 1 === 0 ? `${zoom}×` : `${zoom.toFixed(1)}×`}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            disabled={disabled || !isTrimmed}
-            onClick={onResetTrim}
-            className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-1 text-[11px] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            title="Reset trim to full clip"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span>Reset trim</span>
-          </button>
+          </label>
         </div>
       </div>
 
-      {/* Scrollable zoomed timeline track */}
       <div
         ref={scrollRef}
         onScroll={scheduleZoomedStripUpdate}
-        className="overflow-x-auto px-3 py-2.5 bg-[#18181A]"
+        className="overflow-x-auto pt-1 pb-3 bg-stage"
+        style={{ paddingInline: TRACK_PADDING_PX }}
       >
         <div
           ref={trackRef}
@@ -457,80 +635,93 @@ export function TrimTimeline({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
         >
-          {/* Ruler ticks */}
-          <div className="relative h-5 mb-1 border-b border-[#34343B]/70">
-            {ticks.map((tick) => {
-              const labelAlign =
-                tick.leftPct <= 2
-                  ? "translate-x-0"
-                  : tick.leftPct >= 98
-                    ? "-translate-x-full"
-                    : "-translate-x-1/2";
-              return (
-                <div
-                  key={tick.time}
-                  className="absolute top-0 bottom-0 flex flex-col justify-between pointer-events-none"
-                  style={{ left: `${tick.leftPct}%` }}
+          {/* Ruler */}
+          <div className="relative h-6">
+            {ticks.map((tick) => (
+              <div
+                key={tick.time}
+                className="absolute bottom-0 h-1 w-px bg-ink-3 pointer-events-none"
+                style={{ left: `${tick.leftPct}%` }}
+              >
+                <span
+                  className={`absolute bottom-1 text-note text-ink-3 whitespace-nowrap ${
+                    tick.leftPct <= 2
+                      ? "left-0"
+                      : tick.leftPct >= 98
+                        ? "right-0"
+                        : "left-0 -translate-x-1/2"
+                  }`}
                 >
-                  <span
-                    className={`text-[9.5px] font-mono tabular-nums text-[#6C6C76] whitespace-nowrap leading-none ${labelAlign}`}
-                  >
-                    {tick.label}
-                  </span>
-                  <div className="w-px h-1.5 bg-[#34343B]" />
-                </div>
-              );
-            })}
+                  {tick.label}
+                </span>
+              </div>
+            ))}
           </div>
 
-          {/* Filmstrip lane + trim handles (outer wrapper allows unclipped handles at 0%/100%) */}
-          <div className="relative h-12">
-            <div className="absolute inset-0 rounded bg-[#202023] border border-[#34343B] overflow-hidden">
-              {filmstripUrl ? (
+          <div className="relative">
+            {/* The bar shows which part is kept and how long it is. */}
+            <div className="relative h-4.5">
+              {duration > 0 && (
                 <div
-                  className="absolute inset-0 opacity-85"
+                  className="absolute inset-y-0 bg-marker flex items-center justify-center"
+                  style={{
+                    left: `${pct(trimIn)}%`,
+                    width: `${Math.max(0, pct(trimOut) - pct(trimIn))}%`,
+                  }}
+                >
+                  <span
+                    className={
+                      labelFits
+                        ? "text-note font-semibold text-marker-ink whitespace-nowrap"
+                        : `absolute text-note font-semibold text-ink whitespace-nowrap ${
+                            labelOnLeft ? "right-full mr-4.5" : "left-full ml-4.5"
+                          }`
+                    }
+                  >
+                    {formatClipLength(trimDuration)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="relative h-18 bg-panel overflow-hidden">
+              {filmstripUrl && (
+                <div
+                  className="absolute inset-0"
                   style={{
                     backgroundImage: `url("${filmstripUrl}")`,
                     backgroundRepeat: "no-repeat",
                     backgroundSize: "100% 100%",
-                    backgroundPosition: "center",
                   }}
                 />
-              ) : (
-                <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,#242429_0px,#242429_1px,transparent_1px,transparent_32px)]" />
               )}
 
-              {/* Dynamic zoomed viewport filmstrip overlay */}
+              {/* Sharper tiles for the visible part while zoomed in */}
               {zoomedStrip && duration > 0 && (
                 <div
-                  className="absolute top-0 bottom-0 opacity-95 pointer-events-none"
+                  className="absolute inset-y-0 pointer-events-none"
                   style={{
                     left: `${(zoomedStrip.start / duration) * 100}%`,
                     width: `${((zoomedStrip.end - zoomedStrip.start) / duration) * 100}%`,
                     backgroundImage: `url("${zoomedStrip.url}")`,
                     backgroundRepeat: "no-repeat",
                     backgroundSize: "100% 100%",
-                    backgroundPosition: "center",
                   }}
                 />
               )}
 
-              {/* Dimmed pre-In region */}
               <div
-                className="absolute top-0 bottom-0 left-0 bg-[#0D0D0F]/75 pointer-events-none"
+                className="absolute inset-y-0 left-0 bg-stage/80 pointer-events-none"
                 style={{ width: `${pct(trimIn)}%` }}
               />
-
-              {/* Dimmed post-Out region */}
               <div
-                className="absolute top-0 bottom-0 right-0 bg-[#0D0D0F]/75 pointer-events-none"
+                className="absolute inset-y-0 right-0 bg-stage/80 pointer-events-none"
                 style={{ width: `${100 - pct(trimOut)}%` }}
               />
-
-              {/* Active trimmed range top & bottom cobalt rails */}
               <div
-                className="absolute top-0 bottom-0 border-y-2 border-[#2D8CFF] pointer-events-none"
+                className="absolute bottom-0 h-0.5 bg-marker pointer-events-none"
                 style={{
                   left: `${pct(trimIn)}%`,
                   width: `${Math.max(0, pct(trimOut) - pct(trimIn))}%`,
@@ -538,53 +729,22 @@ export function TrimTimeline({
               />
             </div>
 
-            {/* Draggable In Handle */}
-            <div
-              role="slider"
-              aria-label="Trim in point"
-              aria-valuemin={0}
-              aria-valuemax={duration}
-              aria-valuenow={trimIn}
-              tabIndex={disabled ? -1 : 0}
-              onPointerDown={(e) => startDrag(e, "in")}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-              style={{ left: `${pct(trimIn)}%` }}
-              className="absolute top-0 bottom-0 -translate-x-1/2 w-3.5 bg-[#2D8CFF] hover:bg-[#499BFF] rounded-l flex items-center justify-center cursor-ew-resize z-10 shadow"
-              title={`In: ${formatTimecode(trimIn)}`}
-            >
-              <div className="w-0.5 h-5 bg-white/85 rounded-full" />
-            </div>
-
-            {/* Draggable Out Handle */}
-            <div
-              role="slider"
-              aria-label="Trim out point"
-              aria-valuemin={0}
-              aria-valuemax={duration}
-              aria-valuenow={trimOut}
-              tabIndex={disabled ? -1 : 0}
-              onPointerDown={(e) => startDrag(e, "out")}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-              style={{ left: `${pct(trimOut)}%` }}
-              className="absolute top-0 bottom-0 -translate-x-1/2 w-3.5 bg-[#2D8CFF] hover:bg-[#499BFF] rounded-r flex items-center justify-center cursor-ew-resize z-10 shadow"
-              title={`Out: ${formatTimecode(trimOut)}`}
-            >
-              <div className="w-0.5 h-5 bg-white/85 rounded-full" />
-            </div>
+            {duration > 0 && (
+              <>
+                {handle("in")}
+                {handle("out")}
+              </>
+            )}
           </div>
 
-          {/* Playhead shaft + cap anchored cleanly at the ruler bottom below tick labels */}
+          {/* Playhead: white with a dark edge, readable on footage and on yellow */}
           {duration > 0 && (
             <div
-              className="absolute top-[14px] bottom-0 z-20 pointer-events-none"
+              className="absolute top-4 bottom-0 z-20 -translate-x-1/2 flex flex-col items-center pointer-events-none"
               style={{ left: `${pct(currentTime)}%` }}
             >
-              <div className="w-2.5 h-2.5 -ml-[5px] bg-[#2D8CFF] border border-[#ECECEF] rotate-45 rounded-[1px]" />
-              <div className="w-[1.5px] -ml-[0.75px] h-[calc(100%-8px)] bg-[#ECECEF] shadow-[0_0_4px_rgba(0,0,0,0.9)]" />
+              <div className="w-2.5 h-2 shrink-0 bg-ink [clip-path:polygon(0_0,100%_0,50%_100%)]" />
+              <div className="flex-1 w-0.5 -mt-0.5 bg-ink outline outline-black/60" />
             </div>
           )}
         </div>

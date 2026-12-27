@@ -1,16 +1,5 @@
 import { useEffect, useState } from "react";
-import {
-  AlertCircle,
-  Check,
-  Cpu,
-  FolderOpen,
-  HardDrive,
-  Loader2,
-  RefreshCw,
-  RotateCcw,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import type {
   AppSettings,
   FfmpegStatus,
@@ -20,8 +9,17 @@ import {
   formatBytes,
   friendlyEncoderLabel,
   isHardwareEncoder,
+  shortEncoderLabel,
 } from "../lib/format";
 import { normalizeCutdownError, pickBinaryFile } from "../lib/ipc";
+import {
+  Button,
+  CheckField,
+  Dialog,
+  Notice,
+  Row,
+  SectionTitle,
+} from "./controls";
 import { UpdatesSection } from "./UpdatesSection";
 
 interface SettingsModalProps {
@@ -135,9 +133,9 @@ export function SettingsModal({
     try {
       const freed = await onClearPreviewCache();
       if (typeof freed === "number" && freed > 0) {
-        setCacheMessage(`Cleared ${formatBytes(freed)} from preview cache.`);
+        setCacheMessage(`Freed ${formatBytes(freed)}.`);
       } else {
-        setCacheMessage("Preview cache cleared.");
+        setCacheMessage("There was nothing to clear.");
       }
     } catch (err) {
       setSaveError(normalizeCutdownError(err).summary);
@@ -146,310 +144,230 @@ export function SettingsModal({
     }
   };
 
+  const checking = capabilitiesProbing || reprobing;
+  const hardware = [
+    ...new Set(
+      encoderEntries
+        .filter(([name]) => isHardwareEncoder(name))
+        .map(([name]) => shortEncoderLabel(name))
+    ),
+  ];
+
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-xl bg-[#202023] border border-[#34343B] rounded-lg shadow-2xl flex flex-col max-h-[85vh] overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
+    <Dialog title="Settings" className="w-140" onClose={onClose}>
+      <form
+        id="settings-form"
+        onSubmit={handleSubmit}
+        className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-0.5"
       >
-        {/* Header */}
-        <div className="px-4 py-3 border-b border-[#34343B] flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-[#ECECEF]">Settings</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-7 h-7 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center cursor-pointer"
-            aria-label="Close settings"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        <section className="px-4 py-3 bg-panel space-y-2.5">
+          <SectionTitle>Exporting</SectionTitle>
+          <CheckField
+            label="Remember the last output folder"
+            hint="When this is off, exports go next to the original clip."
+            checked={rememberFolder}
+            onChange={setRememberFolder}
+          />
+          <CheckField
+            label="Ask before splitting a clip"
+            hint="Shows both parts before they go to the queue."
+            checked={askBeforeSplit}
+            onChange={setAskBeforeSplit}
+          />
+        </section>
 
-        {/* Body */}
-        <form
-          id="settings-form"
-          onSubmit={handleSubmit}
-          className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5"
-        >
-          {/* Inline error banner */}
-          {saveError && (
-            <div className="p-2.5 rounded bg-[#E5484D]/12 border border-[#E5484D]/40 flex items-start gap-2 text-[12px] text-[#ECECEF]">
-              <AlertCircle className="w-4 h-4 text-[#E5484D] shrink-0 mt-0.5" />
-              <span className="leading-snug">{saveError}</span>
-            </div>
-          )}
+        <UpdatesSection
+          checkOnLaunch={checkUpdates}
+          onCheckOnLaunchChange={setCheckUpdates}
+          busy={exportRunning}
+          focusRequest={updatesFocusRequest}
+          onInstallAndRestart={onInstallUpdate}
+          onRestart={onRestartToUpdate}
+        />
 
-          {/* Output Preferences */}
-          <div className="space-y-2">
-            <h3 className="text-[12px] font-medium text-[#ECECEF]">Output</h3>
-            <label className="flex items-start gap-2.5 p-2.5 rounded bg-[#18181A] border border-[#34343B] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={rememberFolder}
-                onChange={(e) => setRememberFolder(e.target.checked)}
-                className="mt-0.5 w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
-              />
-              <div>
-                <div className="text-[12px] text-[#ECECEF]">
-                  Remember last output folder
-                </div>
-                <div className="text-[11px] text-[#6C6C76]">
-                  When off, exports default to the same folder as the source clip.
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2.5 p-2.5 rounded bg-[#18181A] border border-[#34343B] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={askBeforeSplit}
-                onChange={(e) => setAskBeforeSplit(e.target.checked)}
-                className="mt-0.5 w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
-              />
-              <div>
-                <div className="text-[12px] text-[#ECECEF]">
-                  Ask before splitting clip into queue
-                </div>
-                <div className="text-[11px] text-[#6C6C76]">
-                  Show a confirmation dialog when pressing S or clicking Split at the playhead.
-                </div>
-              </div>
-            </label>
-          </div>
-
-          {/* FFmpeg / FFprobe Overrides */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[12px] font-medium text-[#ECECEF]">
-                FFmpeg &amp; FFprobe binaries
-              </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  setFfmpegPath("");
-                  setFfprobePath("");
-                }}
-                className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-1 cursor-pointer"
+        <section className="px-4 py-3 bg-panel space-y-2">
+          <SectionTitle
+            action={
+              <Button
+                disabled={checking}
+                onClick={() => void handleReprobe()}
+                title="Look for encoders again, for example after a driver update"
               >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset to auto</span>
-              </button>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-[11px] text-[#9C9CA6] block">
-                Custom ffmpeg path (leave blank for bundled / PATH)
-              </label>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={ffmpegPath}
-                  onChange={(e) => setFfmpegPath(e.target.value)}
-                  placeholder={ffmpegStatus?.ffmpegPath ?? "Auto-detected"}
-                  className="flex-1 h-7.5 px-2.5 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono text-[11.5px]"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const picked = await pickBinaryFile("Select ffmpeg binary");
-                    if (picked) setFfmpegPath(picked);
-                  }}
-                  className="h-7.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11.5px] flex items-center gap-1 cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#9C9CA6]" />
-                  <span>Browse</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-[11px] text-[#9C9CA6] block">
-                Custom ffprobe path (leave blank for bundled / PATH)
-              </label>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={ffprobePath}
-                  onChange={(e) => setFfprobePath(e.target.value)}
-                  placeholder={ffmpegStatus?.ffprobePath ?? "Auto-detected"}
-                  className="flex-1 h-7.5 px-2.5 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono text-[11.5px]"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const picked = await pickBinaryFile("Select ffprobe binary");
-                    if (picked) setFfprobePath(picked);
-                  }}
-                  className="h-7.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11.5px] flex items-center gap-1 cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#9C9CA6]" />
-                  <span>Browse</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Hardware Capabilities Matrix */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-[12px] font-medium text-[#ECECEF] flex items-center gap-1.5">
-                <Cpu className="w-3.5 h-3.5 text-[#9C9CA6]" />
-                <span>Verified hardware &amp; encoder capabilities</span>
-              </h3>
-              <div className="flex items-center gap-2">
-                {capabilities && (
-                  <span className="text-[11px] font-mono text-[#6C6C76]">
-                    HDR tone-map: {capabilities.toneMap}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  disabled={capabilitiesProbing || reprobing}
-                  onClick={() => void handleReprobe()}
-                  className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <RefreshCw
-                    className={`w-3 h-3 ${
-                      capabilitiesProbing || reprobing ? "animate-spin" : ""
-                    }`}
-                  />
-                  <span>Re-probe hardware</span>
-                </button>
-              </div>
-            </div>
-
-            {capabilitiesProbing ? (
-              <div className="p-4 rounded bg-[#18181A] border border-[#34343B] flex items-center justify-center gap-2 text-[12px] text-[#9C9CA6]">
-                <Loader2 className="w-4 h-4 animate-spin text-[#2D8CFF]" />
-                <span>Probing GPU and software encoders…</span>
-              </div>
-            ) : encoderEntries.length > 0 ? (
-              <div className="rounded bg-[#18181A] border border-[#34343B] overflow-hidden">
-                <table className="w-full text-left text-[11.5px] border-collapse">
-                  <thead>
-                    <tr className="border-b border-[#34343B] bg-[#202023]/60 text-[#9C9CA6]">
-                      <th className="py-1.5 px-2.5 font-medium">Encoder</th>
-                      <th className="py-1.5 px-2 font-medium text-center">
-                        Quality
-                      </th>
-                      <th className="py-1.5 px-2 font-medium text-center">
-                        10-bit
-                      </th>
-                      <th className="py-1.5 px-2 font-medium text-center">
-                        CBR
-                      </th>
+                {checking ? "Checking…" : "Check again"}
+              </Button>
+            }
+          >
+            Hardware encoding
+          </SectionTitle>
+          <p>
+            {checking
+              ? "Testing which encoders work on this computer…"
+              : hardware.length > 0
+                ? `Exports can use ${hardware.join(" and ")}.`
+                : encoderEntries.length > 0
+                  ? "No hardware encoder found. Exports use the CPU."
+                  : "No working encoder found. Check the FFmpeg paths below."}
+          </p>
+          {!checking && encoderEntries.length > 0 && (
+            <details className="group">
+              <summary className="w-fit rounded list-none flex items-center gap-2 text-ink-2 hover:text-ink cursor-pointer [&::-webkit-details-marker]:hidden">
+                <ChevronRight className="w-4 h-4 group-open:rotate-90 transition-transform" />
+                Encoder details
+              </summary>
+              <table className="mt-2 w-full text-left">
+                <thead className="text-ink-2">
+                  <tr>
+                    <th className="py-1 font-normal">Encoder</th>
+                    <th className="py-1 font-normal">Quality mode</th>
+                    <th className="py-1 font-normal">Constant bitrate</th>
+                    <th className="py-1 font-normal">10-bit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {encoderEntries.map(([name, cap]) => (
+                    <tr key={name}>
+                      <td
+                        className="py-1"
+                        title={cap.device ? `${name}, ${cap.device}` : name}
+                      >
+                        {friendlyEncoderLabel(name)}
+                      </td>
+                      <Supported yes={cap.quality} />
+                      <Supported yes={cap.cbr} />
+                      <Supported yes={cap.main10} />
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#2B2B31]">
-                    {encoderEntries.map(([name, cap]) => (
-                      <tr key={name}>
-                        <td className="py-1.5 px-2.5">
-                          <div className="text-[#ECECEF]">
-                            {friendlyEncoderLabel(name)}
-                          </div>
-                          <div className="font-mono text-[10px] text-[#6C6C76]">
-                            {name}
-                            {cap.device ? ` · ${cap.device}` : ""}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-2 text-center">
-                          {cap.quality ? (
-                            <Check className="w-3.5 h-3.5 text-[#2CC56E] inline" />
-                          ) : (
-                            <span className="text-[#6C6C76]">—</span>
-                          )}
-                        </td>
-                        <td className="py-1.5 px-2 text-center">
-                          {cap.main10 ? (
-                            <Check className="w-3.5 h-3.5 text-[#2CC56E] inline" />
-                          ) : (
-                            <span className="text-[#6C6C76]">—</span>
-                          )}
-                        </td>
-                        <td className="py-1.5 px-2 text-center">
-                          {cap.cbr ? (
-                            <Check className="w-3.5 h-3.5 text-[#2CC56E] inline" />
-                          ) : (
-                            <span className="text-[#6C6C76]">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {capabilities?.version && (
-                  <div className="px-2.5 py-1.5 border-t border-[#34343B] text-[10.5px] font-mono text-[#6C6C76] truncate">
-                    {capabilities.version}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="p-3 rounded bg-[#18181A] border border-[#34343B] text-[11.5px] text-[#6C6C76]">
-                No verified encoders reported yet.
-              </div>
-            )}
-          </div>
+                  ))}
+                </tbody>
+              </table>
+              <p className="mt-2 text-note text-ink-2 break-words select-text">
+                {capabilities?.toneMap === "unavailable"
+                  ? "HDR can't be converted to SDR with this FFmpeg. "
+                  : "HDR can be converted to SDR. "}
+                {capabilities?.version}
+              </p>
+            </details>
+          )}
+        </section>
 
-          {/* Preview Cache Maintenance */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-[12px] font-medium text-[#ECECEF] flex items-center gap-1.5">
-                <HardDrive className="w-3.5 h-3.5 text-[#9C9CA6]" />
-                <span>Preview cache</span>
-              </h3>
-              <button
-                type="button"
+        <section className="px-4 py-3 bg-panel space-y-2">
+          <SectionTitle
+            action={
+              (ffmpegPath || ffprobePath) && (
+                <Button
+                  variant="quiet"
+                  className="-mr-2.5"
+                  onClick={() => {
+                    setFfmpegPath("");
+                    setFfprobePath("");
+                  }}
+                >
+                  Use automatic
+                </Button>
+              )
+            }
+          >
+            FFmpeg
+          </SectionTitle>
+          <p className="text-ink-2">
+            Cutdown finds FFmpeg by itself. Choose files only to use another
+            version.
+          </p>
+          <BinaryPath
+            name="ffmpeg"
+            value={ffmpegPath}
+            detected={ffmpegStatus?.ffmpegPath ?? null}
+            onChange={setFfmpegPath}
+          />
+          <BinaryPath
+            name="ffprobe"
+            value={ffprobePath}
+            detected={ffmpegStatus?.ffprobePath ?? null}
+            onChange={setFfprobePath}
+          />
+        </section>
+
+        <section className="px-4 py-3 bg-panel space-y-2">
+          <SectionTitle
+            action={
+              <Button
                 disabled={clearingCache}
                 onClick={() => void handleClearCache()}
-                className="h-6.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                <Trash2 className="w-3 h-3 text-[#9C9CA6]" />
-                <span>{clearingCache ? "Clearing…" : "Clear preview cache"}</span>
-              </button>
-            </div>
-            <p className="text-[11px] text-[#6C6C76]">
-              Remove temporary proxy videos and filmstrips cached on disk.
-            </p>
-            {cacheMessage && (
-              <div className="text-[11.5px] text-[#2CC56E] flex items-center gap-1.5">
-                <Check className="w-3.5 h-3.5 shrink-0" />
-                <span>{cacheMessage}</span>
-              </div>
-            )}
-          </div>
-
-          <UpdatesSection
-            checkOnLaunch={checkUpdates}
-            onCheckOnLaunchChange={setCheckUpdates}
-            busy={exportRunning}
-            focusRequest={updatesFocusRequest}
-            onInstallAndRestart={onInstallUpdate}
-            onRestart={onRestartToUpdate}
-          />
-        </form>
-
-        {/* Footer */}
-        <div className="px-4 py-3 border-t border-[#34343B] bg-[#1B1B1E] flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-7.5 px-3 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] cursor-pointer"
+                {clearingCache ? "Clearing…" : "Clear"}
+              </Button>
+            }
           >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            form="settings-form"
-            disabled={saving}
-            className="h-7.5 px-3.5 rounded bg-[#2D8CFF] hover:bg-[#3B95FF] text-white text-[12px] font-medium cursor-pointer disabled:opacity-45"
-          >
-            {saving ? "Saving…" : "Save settings"}
-          </button>
-        </div>
+            Preview files
+          </SectionTitle>
+          <p className="text-ink-2" role="status">
+            {cacheMessage ??
+              "Temporary copies and timeline images. Cutdown makes them again when needed."}
+          </p>
+        </section>
+      </form>
+
+      <div className="shrink-0 px-4 py-3 bg-panel flex items-center justify-end gap-2">
+        {saveError && (
+          <Notice tone="error" className="flex-1 min-w-0">
+            {saveError}
+          </Notice>
+        )}
+        <Button onClick={onClose}>Cancel</Button>
+        <Button
+          type="submit"
+          form="settings-form"
+          variant="confirm"
+          disabled={saving}
+        >
+          {saving ? "Saving…" : "Save"}
+        </Button>
       </div>
-    </div>
+    </Dialog>
+  );
+}
+
+function Supported({ yes }: { yes: boolean }) {
+  return (
+    <td className="py-1">
+      {yes ? (
+        <Check aria-label="Yes" className="w-4 h-4" />
+      ) : (
+        <span className="text-ink-3">No</span>
+      )}
+    </td>
+  );
+}
+
+function BinaryPath({
+  name,
+  value,
+  detected,
+  onChange,
+}: {
+  name: string;
+  value: string;
+  detected: string | null;
+  onChange: (path: string) => void;
+}) {
+  return (
+    <Row label={name}>
+      <input
+        type="text"
+        aria-label={`Path to ${name}`}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={detected ?? "Not found"}
+        title={value || detected || undefined}
+        className="well flex-1 min-w-0 px-2"
+      />
+      <Button
+        onClick={async () => {
+          const picked = await pickBinaryFile(`Choose ${name}`);
+          if (picked) onChange(picked);
+        }}
+      >
+        Browse
+      </Button>
+    </Row>
   );
 }

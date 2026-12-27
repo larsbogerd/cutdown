@@ -1,18 +1,43 @@
 @import "tailwindcss";
 
+/*
+ * Yellow (--color-marker) marks what ends up in the exported file: the kept
+ * trim range, the crop frame and Export. Everything else stays neutral.
+ */
+@theme {
+  --color-stage: #141414;
+  --color-panel: #262626;
+  --color-control: #383838;
+  --color-control-hover: #444444;
+  --color-selected: #565656;
+
+  --color-ink: #f0f0f0;
+  --color-ink-2: #bdbdbd;
+  --color-ink-3: #9a9a9a;
+
+  --color-marker: #f6c945;
+  --color-marker-hover: #ffd968;
+  --color-marker-ink: #1c1600;
+
+  --color-warn: #ff9b5e;
+  --color-error: #ff7a70;
+  --color-ok: #7ccb92;
+
+  --font-sans: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI",
+    Roboto, "Noto Sans", sans-serif;
+  /* FFmpeg commands and log output only. */
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+
+  --text-note: 11px;
+  --text-note--line-height: 15px;
+  --text-ui: 13px;
+  --text-ui--line-height: 18px;
+  --text-readout: 20px;
+  --text-readout--line-height: 24px;
+}
+
 :root {
   color-scheme: dark;
-  --surface-chassis: #18181a;
-  --surface-panel: #202023;
-  --surface-elevated: #2a2a2f;
-  --border-hairline: #34343b;
-  --text-primary: #ececef;
-  --text-secondary: #9c9ca6;
-  --text-muted: #6c6c76;
-  --accent-cobalt: #2d8cff;
-  --status-green: #2cc56e;
-  --status-amber: #e5a024;
-  --status-red: #e5484d;
 }
 
 html,
@@ -23,24 +48,35 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background-color: var(--surface-chassis);
-  color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto,
-    Helvetica, Arial, sans-serif;
+}
+
+/* Set on body, not html: spacing utilities are based on the root font size. */
+body {
+  background-color: var(--color-stage);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
   font-size: 13px;
-  line-height: 1.4;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }
 
-/* Studio custom scrollbars */
+/* WebKit does not inherit these into form controls by default. */
+button,
+input,
+select {
+  font-variant-numeric: inherit;
+  letter-spacing: inherit;
+}
+
 * {
   scrollbar-width: thin;
-  scrollbar-color: #3a3a43 transparent;
+  scrollbar-color: var(--color-selected) transparent;
 }
 
 *::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 
 *::-webkit-scrollbar-track {
@@ -48,38 +84,102 @@ body,
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: #3a3a43;
+  background-color: var(--color-selected);
   border-radius: 9999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
-*::-webkit-scrollbar-thumb:hover {
-  background-color: #4f4f5c;
-}
-
-/* Crisp studio focus ring */
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-textarea:focus-visible,
+summary:focus-visible,
 [tabindex]:focus-visible {
-  outline: 1.5px solid #2d8cff;
+  outline: 2px solid var(--color-ink);
   outline-offset: 1px;
 }
 
-/* Subtle dark range inputs */
-input[type="range"] {
-  accent-color: #2d8cff;
+@layer components {
+  /* Choices are raised, typed values sit in a dark well. Neither has a border. */
+  .control {
+    height: 28px;
+    border-radius: 4px;
+    background-color: var(--color-control);
+    color: var(--color-ink);
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .control:hover:not(:disabled) {
+    background-color: var(--color-control-hover);
+  }
+
+  .well {
+    height: 28px;
+    border-radius: 4px;
+    background-color: var(--color-stage);
+    color: var(--color-ink);
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  .control:disabled,
+  .well:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .well::placeholder {
+    color: var(--color-ink-3);
+  }
+
+  .check {
+    appearance: none;
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: var(--color-selected) center / 12px no-repeat;
+    cursor: pointer;
+  }
+
+  .check:checked {
+    background-color: var(--color-ink);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23141414' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.5 5 9l4.5-6'/%3E%3C/svg%3E");
+  }
+
+  .check:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .slider {
+    appearance: none;
+    height: 16px;
+    background: linear-gradient(var(--color-selected), var(--color-selected))
+      center / 100% 4px no-repeat;
+    border-radius: 9999px;
+    cursor: pointer;
+  }
+
+  .slider::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: var(--color-ink);
+  }
+
+  .slider:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
 }
 
-/* Remove number input spinners for clean tabular readouts */
-input[type="number"]::-webkit-outer-spin-button,
-input[type="number"]::-webkit-inner-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-
-input[type="number"] {
-  -moz-appearance: textfield;
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+  }
 }

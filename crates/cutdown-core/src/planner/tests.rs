@@ -247,7 +247,7 @@ fn fixed_rate_estimates_have_no_range() {
         ..settings(10.0, 10, VideoCodec::H264)
     };
     let mut m = media();
-    m.bitrate = Some(1_000_000);
+    m.bitrate = Some(4_000_000);
     for s in [
         settings(10.0, 10, VideoCodec::H264),
         bitrate,
@@ -270,7 +270,7 @@ fn quality_warns_when_it_would_outgrow_the_source() {
     assert_eq!(
         notes(&m, &high),
         [
-            "This quality level may produce a larger file than your 9.9 Mbps source. Try Balanced or Fit to size to shrink it."
+            "This quality level may produce a larger file than your 9.9 Mbps source. Try Balanced, or Fit to size below 12 MB to shrink it."
         ]
     );
     // Downscaling lowers the output rate below the source rate.
@@ -293,6 +293,268 @@ fn quality_warns_when_it_would_outgrow_the_source() {
     assert!(notes(&m, &high).is_empty());
     m.audio_tracks[0].bitrate = Some(4_000_000);
     assert_eq!(notes(&m, &high).len(), 1);
+}
+#[test]
+fn low_and_balanced_never_outgrow_the_source() {
+    use VideoCodec::*;
+    assert_eq!(
+        ExportSettings::default().rate_control,
+        RateControl::Quality(QualityStop::Balanced)
+    );
+    let mut m = media();
+    for bitrate in [500_000, 1_270_000, 9_900_000, 20_000_000, 60_000_000] {
+        m.bitrate = Some(bitrate);
+        for codec in [H264, Hevc, Av1] {
+            for stop in [QualityStop::Low, QualityStop::Balanced] {
+                let e = estimate_export(&m, &quality(codec, stop), &caps()).unwrap();
+                let (min, max) = (
+                    e.estimated_bytes_min.unwrap(),
+                    e.estimated_bytes_max.unwrap(),
+                );
+                assert!(min < e.estimated_bytes && e.estimated_bytes <= max);
+                assert!(max <= bitrate * 10 / 8, "{codec:?} {stop:?} {bitrate}");
+                assert!(e.notes.is_empty());
+            }
+        }
+    }
+    // Raising the resolution or frame rate raises the cap with it.
+    m.bitrate = Some(9_900_000);
+    let cap = |s: &ExportSettings| plan_export(&m, s, &caps()).unwrap().quality_cap.unwrap();
+    let mut s = quality(H264, QualityStop::Balanced);
+    let matched = cap(&s);
+    s.resolution = Resolution::Custom(Dimensions {
+        width: 1280,
+        height: 720,
+    });
+    assert_eq!(cap(&s), matched);
+    s.resolution = Resolution::Custom(Dimensions {
+        width: 3840,
+        height: 2160,
+    });
+    assert!(cap(&s).abs_diff(matched * 4) < 8);
+}
+#[test]
+fn quality_ranges_contain_the_measured_exports() {
+    // Whole exports of real recordings, from docs/PHASE0_ENCODER_FINDINGS.md.
+    for (width, height, fps, bitrate, seconds, stop, megabytes) in [
+        (
+            1920,
+            1080,
+            60,
+            48_640_689,
+            51.567,
+            QualityStop::Balanced,
+            83.7,
+        ),
+        (
+            1920,
+            1080,
+            60,
+            9_904_340,
+            159.683,
+            QualityStop::Balanced,
+            176.0,
+        ),
+        (1920, 1080, 60, 9_904_340, 159.683, QualityStop::High, 414.0),
+        (
+            2420,
+            1440,
+            60,
+            9_736_297,
+            33.617,
+            QualityStop::Balanced,
+            7.1,
+        ),
+        (2420, 1440, 60, 9_736_297, 33.617, QualityStop::High, 22.5),
+        (
+            3896,
+            2160,
+            60,
+            12_926_130,
+            49.367,
+            QualityStop::Balanced,
+            8.3,
+        ),
+        (1504, 2050, 240, 30_639_032, 8.0, QualityStop::Balanced, 2.5),
+    ] {
+        let json = format!(
+            r#"{{"format":{{"duration":"{seconds}","bit_rate":"{bitrate}"}},"streams":[
+            {{"codec_type":"video","width":{width},"height":{height},"r_frame_rate":"{fps}/1"}}]}}"#
+        );
+        let m = parse_probe_json(Path::new("clip.mp4"), json.as_bytes()).unwrap();
+        let s = ExportSettings {
+            rate_control: RateControl::Quality(stop),
+            ..Default::default()
+        };
+        let e = estimate_export(&m, &s, &caps()).unwrap();
+        let range = e.estimated_bytes_min.unwrap()..=e.estimated_bytes_max.unwrap();
+        let bytes = (megabytes * 1e6) as u64;
+        assert!(range.contains(&bytes), "{bytes} outside {range:?}");
+    }
+}
+#[test]
+fn quality_cap_picks_an_encoder_that_can_hold_it() {
+    use VideoCodec::*;
+    let plan = |m: &MediaInfo, codec, stop, c: &HardwareCapabilities| {
+        let p = plan_export(m, &quality(codec, stop), c).unwrap();
+        (p.estimate.encoder.clone(), args(&p, 1))
+    };
+    let mut m = media();
+    m.bitrate = Some(9_900_000);
+    for (codec, encoder, crf) in [(H264, "libx264", "-crf 23"), (Hevc, "libx265", "-crf 27")] {
+        let (name, flags) = plan(&m, codec, QualityStop::Balanced, &caps());
+        assert_eq!(name, encoder);
+        // 9.9 Mbps, less 3% and room for a one-second buffer.
+        let rate = (9_900_000.0 - 128_000.0 - 19_353.0) * 0.97 * 10.0 / 11.0;
+        let rate = rate as u64;
+        let limit = flags.split("-maxrate:v ").nth(1).unwrap();
+        let limit: u64 = limit.split(' ').next().unwrap().parse().unwrap();
+        assert!(limit.abs_diff(rate) < 2_000, "{limit} {rate}");
+        assert!(flags.contains(&format!("{crf} -maxrate:v {limit} -bufsize:v {limit}")));
+        assert!(!flags.contains("-b:v"));
+    }
+    // SVT-AV1 looks far better with a bitrate than with a limited CRF.
+    let (name, flags) = plan(&m, Av1, QualityStop::Balanced, &caps());
+    assert_eq!(name, "libsvtav1");
+    assert!(flags.contains("-b:v 7") && !flags.contains("-crf") && !flags.contains("maxrate"));
+    // An explicit High stays on the hardware encoder, without a limit.
+    let (name, flags) = plan(&m, H264, QualityStop::High, &caps());
+    assert_eq!(name, "h264_videotoolbox");
+    assert!(flags.contains("-q:v 58") && !flags.contains("maxrate"));
+    // Other hardware falls back to a bitrate instead of moving to a slower CPU.
+    let mut c = caps();
+    let support = c.encoders.remove("h264_videotoolbox").unwrap();
+    c.encoders.insert("h264_nvenc".into(), support);
+    let (name, flags) = plan(&m, H264, QualityStop::Balanced, &c);
+    assert_eq!(name, "h264_nvenc");
+    assert!(flags.contains("-b:v 8") && !flags.contains("-cq"));
+    // With plenty of source bitrate, or none reported, quality mode is unchanged.
+    for bitrate in [Some(48_500_000), None] {
+        m.bitrate = bitrate;
+        let (name, flags) = plan(&m, H264, QualityStop::Balanced, &caps());
+        assert_eq!(name, "h264_videotoolbox");
+        assert!(flags.contains("-q:v 48") && !flags.contains("maxrate"));
+    }
+}
+#[test]
+fn bloat_warning_only_suggests_what_fits_the_source() {
+    let mut m = media();
+    // 64 kbps of audio in a 100 kbps source: new 128 kbps audio alone is larger.
+    m.bitrate = Some(100_000);
+    m.audio_tracks.truncate(1);
+    m.audio_tracks[0].bitrate = Some(64_000);
+    for stop in STOPS {
+        let e = estimate_export(&m, &quality(VideoCodec::H264, stop), &caps()).unwrap();
+        assert_eq!(e.notes.len(), 1);
+        assert!(!e.notes[0].contains("Balanced") && !e.notes[0].contains("Low"));
+        assert!(e.notes[0].contains("Try Fit to size below 0.1 MB"));
+    }
+}
+#[test]
+fn fit_stops_where_bitrate_stops_helping() {
+    let mut m = media();
+    m.audio_tracks.truncate(1);
+    m.bitrate = Some(9_500_000);
+    let crop = Some(CropRect {
+        x: 656,
+        y: 0,
+        width: 608,
+        height: 1080,
+    });
+    // The two cases from issue 17. Both used to fill the limit.
+    for (seconds, mb, limit_mb) in [(12.0, 50, 14.0), (5.7, 10, 6.8), (6.35, 10, 7.5)] {
+        let s = ExportSettings {
+            crop,
+            ..settings(seconds, mb, VideoCodec::H264)
+        };
+        let p = plan_export(&m, &s, &caps()).unwrap();
+        // Three times the source, for the 608 of 1920 columns that remain.
+        assert_eq!(p.estimate.video_bps, Some(9_025_000));
+        assert!((p.estimate.estimated_bytes as f64) < limit_mb * 1e6);
+        assert_eq!(p.estimate.viability, ViabilityLevel::Green);
+        assert!(p.estimate.notes[0].contains("stays below the limit"));
+        // The CPU fallback keeps the ceiling too.
+        let mut cpu = p.clone();
+        cpu.use_software(&caps()).unwrap();
+        assert_eq!(cpu.estimate.video_bps, Some(9_025_000));
+    }
+    let bps = |m: &MediaInfo, s: &ExportSettings| {
+        plan_export(m, s, &caps())
+            .unwrap()
+            .estimate
+            .video_bps
+            .unwrap()
+    };
+    let roomy = |codec| settings(10.0, 500, codec);
+    assert_eq!(bps(&m, &roomy(VideoCodec::H264)), 28_500_000);
+    assert_eq!(bps(&m, &roomy(VideoCodec::Hevc)), 28_500_000);
+    assert_eq!(bps(&m, &roomy(VideoCodec::Av1)), 19_000_000);
+    let mut s = roomy(VideoCodec::H264);
+    s.fps = Fps::Custom(Rational { num: 30, den: 1 });
+    assert_eq!(bps(&m, &s), 14_250_000);
+    s.fps = Fps::MatchSource;
+    s.resolution = Resolution::Custom(Dimensions {
+        width: 1280,
+        height: 720,
+    });
+    // Resizing keeps more than its 44% share of the pixels.
+    assert!((15_000_000..16_000_000).contains(&bps(&m, &s)));
+    // A high-bitrate original needs no multiple at all.
+    m.bitrate = Some(48_500_000);
+    assert_eq!(bps(&m, &roomy(VideoCodec::H264)), 48_500_000);
+}
+#[test]
+fn fit_ceiling_leaves_tight_limits_and_unknown_sources_alone() {
+    use VideoCodec::*;
+    let plain = media();
+    let mut known = media();
+    known.bitrate = Some(9_500_000);
+    let mut contradictory = media();
+    contradictory.bitrate = Some(4_000_000);
+    contradictory.audio_tracks[0].bitrate = Some(4_000_000);
+    for codec in [H264, Hevc, Av1] {
+        for (seconds, mb) in [(10.0, 10), (45.0, 10), (45.0, 50), (900.0, 10)] {
+            let s = settings(seconds, mb, codec);
+            let before = estimate_export(&plain, &s, &caps()).unwrap();
+            let after = estimate_export(&known, &s, &caps()).unwrap();
+            assert_eq!(before.video_bps, after.video_bps);
+            assert_eq!(before.viability, after.viability);
+            assert_eq!(before.encoder, after.encoder);
+            assert_eq!(before.suggestions, after.suggestions);
+            assert_eq!(before.notes, after.notes);
+        }
+        let s = settings(10.0, 500, codec);
+        let budget = estimate_export(&plain, &s, &caps()).unwrap();
+        let fallback = estimate_export(&contradictory, &s, &caps()).unwrap();
+        assert!(budget.video_bps.unwrap() > 300_000_000);
+        assert_eq!(budget.video_bps, fallback.video_bps);
+        assert_eq!(budget.estimated_bytes, fallback.estimated_bytes);
+    }
+    // A tiny source must not push a roomy limit into the blocked range.
+    known.bitrate = Some(100_000);
+    let mut p = plan_export(&known, &settings(10.0, 50, H264), &caps()).unwrap();
+    assert_eq!(p.estimate.viability, ViabilityLevel::Green);
+    assert_eq!(p.estimate.video_bps, Some(2_488_320)); // 0.02 bits per pixel
+    p.use_software(&caps()).unwrap();
+}
+#[test]
+fn fit_ceiling_uses_the_real_rate_of_variable_frame_rate_sources() {
+    let mut m = media();
+    m.audio_tracks.truncate(1);
+    m.bitrate = Some(10_000_000);
+    m.video.r_frame_rate = Rational { num: 240, den: 1 };
+    m.video.avg_frame_rate = Rational { num: 50, den: 1 };
+    let mut s = settings(10.0, 500, VideoCodec::H264);
+    let bps = |s: &ExportSettings| {
+        plan_export(&m, s, &caps())
+            .unwrap()
+            .estimate
+            .video_bps
+            .unwrap()
+    };
+    assert_eq!(bps(&s), 30_000_000);
+    s.fps = Fps::Custom(Rational { num: 25, den: 1 });
+    assert_eq!(bps(&s), 15_000_000);
 }
 #[test]
 fn quality_controls_and_bitrate_are_separate() {
@@ -468,4 +730,30 @@ fn suggestions_preserve_portrait_orientation_and_ntsc_cadence() {
                 den: 1001
             }))
     );
+}
+
+#[test]
+fn low_target_bitrate_warns_without_blocking() {
+    for (video_kbps, level) in [
+        (300, ViabilityLevel::Amber),
+        (50_000, ViabilityLevel::Green),
+    ] {
+        let plan = plan_export(
+            &media(),
+            &ExportSettings {
+                rate_control: RateControl::TargetBitrate { video_kbps },
+                ..Default::default()
+            },
+            &caps(),
+        )
+        .unwrap();
+        assert_eq!(plan.estimate.viability, level);
+        assert_eq!(
+            plan.estimate
+                .notes
+                .iter()
+                .any(|note| note.contains("looks sharp")),
+            level == ViabilityLevel::Amber
+        );
+    }
 }

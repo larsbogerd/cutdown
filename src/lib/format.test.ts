@@ -10,17 +10,22 @@ import {
   createDefaultSettings,
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
+  describeQueueItem,
   folderFromPath,
   formatBitrate,
   formatBytes,
   formatBytesRange,
+  formatClipLength,
   formatFps,
+  formatSizeUnderLimit,
+  formatTimeLeft,
   formatTimecode,
   friendlyEncoderLabel,
   getClipDuration,
   getCropBounds,
   getDisplayToCropScale,
   isAspectRatioMismatch,
+  isOverSizeLimit,
   joinPath,
   KNOWN_VIDEO_EXTENSIONS,
   normalizeTemplateAudio,
@@ -30,9 +35,10 @@ import {
   shortEncoderLabel,
   snapToFrameStart,
   stripKnownVideoExtension,
+  suggestionLabel,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
-import type { MediaInfo } from "../types/ipc";
+import type { ExportEstimate, MediaInfo, QueueItemView } from "../types/ipc";
 
 const mockMedia: MediaInfo = {
   path: "/clips/obs_match.mkv",
@@ -485,6 +491,11 @@ describe("L5: fallback built-in presets match Rust defaults", () => {
     expect(prores?.settings.codec).toBe("proRes");
     expect(prores?.settings.container).toBe("mov");
 
+    expect(boot.builtInPresets[0].name).toBe("Match Source — H.264");
+    expect(boot.builtInPresets[0].settings.rateControl).toEqual({
+      quality: "balanced",
+    });
+
     const web1080 = boot.builtInPresets.find(
       (p) => p.name === "Web 1080p H.264"
     );
@@ -682,5 +693,58 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
       parY
     );
     expect(presetSquare).toEqual({ x: 162, y: 0, width: 396, height: 576 });
+  });
+});
+
+describe("labels in the export panel and queue", () => {
+  it("never rounds a size up to its limit", () => {
+    expect(formatSizeUnderLimit(9_979_999)).toBe("9.97 MB");
+    expect(formatSizeUnderLimit(9_999_999)).toBe("9.99 MB");
+    expect(formatSizeUnderLimit(500_000)).toBe(formatBytes(500_000));
+  });
+
+  it("shows how long a clip and an export take", () => {
+    expect(formatClipLength(12.05)).toBe("12.05 s");
+    expect(formatClipLength(159.68)).toBe("2:39.68");
+    expect(formatTimeLeft(0.4)).toBe("Almost done");
+    expect(formatTimeLeft(12.4)).toBe("12 s left");
+    expect(formatTimeLeft(150)).toBe("3 min left");
+  });
+
+  it("names the exact result of a suggestion", () => {
+    expect(
+      suggestionLabel({ dropResolution: { width: 360, height: 638 } })
+    ).toBe("Use 360×638");
+    expect(suggestionLabel({ raiseLimitMb: 12 })).toBe("Allow 12 MB");
+  });
+
+  it("blocks only a size limit that can't be reached", () => {
+    const red = { viability: "red" } as ExportEstimate;
+    const settings = createDefaultSettings();
+    const fit = {
+      ...settings,
+      rateControl: { fitToSize: { targetMb: 2, maxQuality: false } },
+    };
+    expect(isOverSizeLimit(fit, red)).toBe(true);
+    expect(isOverSizeLimit(fit, null)).toBe(false);
+    expect(isOverSizeLimit({ ...fit, codec: "proRes" }, red)).toBe(false);
+    expect(isOverSizeLimit(settings, red)).toBe(false);
+  });
+
+  it("describes what a queue item will produce", () => {
+    const view = {
+      resolutionLabel: "608 × 1080",
+      item: {
+        settings: {
+          ...createDefaultSettings(),
+          rateControl: { fitToSize: { targetMb: 10, maxQuality: false } },
+        },
+      },
+    } as QueueItemView;
+    expect(describeQueueItem(view)).toEqual([
+      "608×1080",
+      "H.264",
+      "Up to 10 MB",
+    ]);
   });
 });

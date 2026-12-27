@@ -1,18 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  AlertCircle,
-  Check,
-  Download,
-  Loader2,
-  RefreshCw,
-  RotateCcw,
-} from "lucide-react";
+import { Check, Loader2 } from "lucide-react";
 import { formatBytes } from "../lib/format";
 import {
   checkForUpdates,
   getAppVersion,
   useUpdaterState,
 } from "../lib/updater";
+import { Button, CheckField, Notice, ProgressBar } from "./controls";
 
 interface UpdatesSectionProps {
   checkOnLaunch: boolean;
@@ -24,9 +18,6 @@ interface UpdatesSectionProps {
   onInstallAndRestart: () => void;
   onRestart: () => void;
 }
-
-const PRIMARY_BUTTON =
-  "h-7 px-3 rounded bg-[#2D8CFF] hover:bg-[#3B95FF] text-white text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed";
 
 function formatReleaseDate(date: string | null): string | null {
   const parsed = date ? new Date(date) : null;
@@ -74,21 +65,16 @@ export function UpdatesSection({
       ref={sectionRef}
       tabIndex={-1}
       aria-labelledby="updates-heading"
-      className="space-y-2 scroll-mt-4 outline-none!"
+      className="px-4 py-3 bg-panel space-y-2 outline-none!"
     >
-      <div className="flex items-center justify-between gap-2">
-        <h3
-          id="updates-heading"
-          className="text-[12px] font-medium text-[#ECECEF] flex items-center gap-1.5"
-        >
-          <Download className="w-3.5 h-3.5 text-[#9C9CA6]" />
-          <span>Updates</span>
-          {version && (
-            <span className="font-mono text-[11px] text-[#9C9CA6]">v{version}</span>
-          )}
+      <div className="h-7 flex items-center gap-2">
+        <h3 id="updates-heading" className="font-semibold">
+          Updates
         </h3>
-        <button
-          type="button"
+        <span className="flex-1 text-ink-2">
+          {version && `You have version ${version}`}
+        </span>
+        <Button
           disabled={
             checking ||
             updater.status === "downloading" ||
@@ -96,129 +82,94 @@ export function UpdatesSection({
             updater.status === "restarting"
           }
           onClick={() => void checkForUpdates()}
-          className="h-6.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
         >
-          <RefreshCw className={`w-3 h-3 ${checking ? "animate-spin" : ""}`} />
-          <span>{checking ? "Checking…" : "Check for updates"}</span>
-        </button>
+          {checking ? "Checking…" : "Check now"}
+        </Button>
       </div>
 
-      <label className="flex items-start gap-2.5 p-2.5 rounded bg-[#18181A] border border-[#34343B] cursor-pointer">
-        <input
-          type="checkbox"
-          checked={checkOnLaunch}
-          onChange={(e) => onCheckOnLaunchChange(e.target.checked)}
-          className="mt-0.5 w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
-        />
-        <div>
-          <div className="text-[12px] text-[#ECECEF]">Check for updates on launch</div>
-          <div className="text-[11px] text-[#6C6C76]">
-            Checks GitHub for new releases when Cutdown starts and shows an update
-            button in the top bar when one is available. Turn off for zero network traffic.
-          </div>
-        </div>
-      </label>
+      <CheckField
+        label="Check for updates when Cutdown starts"
+        hint="Asks GitHub for the latest version. When this is off, Cutdown only goes online if you check yourself."
+        checked={checkOnLaunch}
+        onChange={onCheckOnLaunchChange}
+      />
 
-      <div aria-live="polite">
+      <div aria-live="polite" className="space-y-2 empty:m-0!">
         {updater.status === "up-to-date" && (
-          <div className="text-[11.5px] text-[#2CC56E] flex items-center gap-1.5">
-            <Check className="w-3.5 h-3.5 shrink-0" />
-            <span>You have the latest version.</span>
-          </div>
+          <p className="flex items-center gap-2">
+            <Check aria-hidden="true" className="w-4 h-4 text-ok shrink-0" />
+            You have the latest version.
+          </p>
         )}
 
         {updater.status === "error" && (
-          <div className="text-[11.5px] text-[#ECECEF] flex items-start gap-1.5">
-            <AlertCircle className="w-3.5 h-3.5 text-[#E5A024] shrink-0 mt-px" />
-            <span>{updater.message}</span>
-          </div>
+          <Notice tone="warn">{updater.message}</Notice>
         )}
 
         {updater.status === "available" && (
-          <div className="p-2.5 rounded bg-[#18181A] border border-[#2D8CFF]/45 space-y-2">
+          <>
             <div className="flex items-center justify-between gap-2">
-              <div className="text-[12px] text-[#ECECEF]">
-                Cutdown v{updater.version} is available
+              <span>
+                <span className="font-medium">
+                  Cutdown {updater.version} is available
+                </span>
                 {releaseDate && (
-                  <span className="text-[11px] text-[#6C6C76]"> · {releaseDate}</span>
+                  <span className="block text-note text-ink-2">
+                    Released {releaseDate}
+                  </span>
                 )}
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={onInstallAndRestart}
-                className={PRIMARY_BUTTON}
-              >
-                <Download className="w-3 h-3" />
-                <span>Update &amp; restart</span>
-              </button>
+              </span>
+              <Button disabled={busy} onClick={onInstallAndRestart}>
+                Update and restart
+              </Button>
             </div>
             {updater.notes && (
-              <p className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[11.5px] text-[#9C9CA6]">
+              <p className="max-h-32 overflow-y-auto whitespace-pre-wrap text-ink-2">
                 {updater.notes}
               </p>
             )}
-          </div>
+          </>
         )}
 
         {updater.status === "ready" && (
-          <div className="p-2.5 rounded bg-[#18181A] border border-[#2CC56E]/45 flex items-center justify-between gap-2">
-            <span className="text-[12px] text-[#ECECEF]">
-              Cutdown v{updater.version} is installed.
-            </span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onRestart}
-              className={PRIMARY_BUTTON}
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Restart to update</span>
-            </button>
+          <div className="flex items-center justify-between gap-2">
+            <span>Cutdown {updater.version} is installed.</span>
+            <Button disabled={busy} onClick={onRestart}>
+              Restart to update
+            </Button>
           </div>
         )}
 
         {updater.status === "restarting" && (
-          <div className="p-2.5 rounded bg-[#18181A] border border-[#2CC56E]/45 flex items-center gap-2 text-[12px] text-[#ECECEF]">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2CC56E]" />
-            <span>Restarting to finish updating to v{updater.version}…</span>
-          </div>
-        )}
-
-        {busy && (updater.status === "available" || updater.status === "ready") && (
-          <p className="mt-1.5 text-[11px] text-[#6C6C76]">
-            Finish or cancel the running export first.
+          <p className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Restarting to finish the update…
           </p>
         )}
+
+        {busy &&
+          (updater.status === "available" || updater.status === "ready") && (
+            <p className="text-note text-ink-2">
+              Finish or cancel the running export first.
+            </p>
+          )}
       </div>
 
       {updater.status === "downloading" && (
-        <div className="p-2.5 rounded bg-[#18181A] border border-[#34343B] space-y-1.5">
-          <div className="flex items-center justify-between text-[11.5px] text-[#ECECEF]">
-            <span className="flex items-center gap-1.5">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2D8CFF]" />
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span>
               {updater.percent === 100
-                ? `Installing v${updater.version}…`
-                : `Downloading v${updater.version}…`}
+                ? `Installing ${updater.version}…`
+                : `Downloading ${updater.version}…`}
             </span>
-            <span className="font-mono text-[11px] text-[#9C9CA6]">
+            <span className="text-ink-2">
               {formatBytes(updater.downloadedBytes)}
-              {updater.totalBytes !== null && ` / ${formatBytes(updater.totalBytes)}`}
+              {updater.totalBytes !== null &&
+                ` of ${formatBytes(updater.totalBytes)}`}
             </span>
           </div>
-          <div
-            role="progressbar"
-            aria-label="Update download"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={updater.percent ?? undefined}
-            className="h-1 rounded-full bg-[#2A2A2F] overflow-hidden"
-          >
-            <div
-              className="h-full bg-[#2D8CFF]"
-              style={{ width: `${updater.percent ?? 0}%` }}
-            />
-          </div>
+          <ProgressBar percent={updater.percent} label="Update download" />
         </div>
       )}
     </section>

@@ -33,7 +33,7 @@ describe("generate-latest-json", () => {
     addSigned("cutdown-ubuntu-latest/appimage/Cutdown_0.2.0_amd64.AppImage", "linux-sig");
     addFile("cutdown-macos-latest/dmg/Cutdown_0.2.0_aarch64.dmg");
     addFile("cutdown-ubuntu-latest/deb/Cutdown_0.2.0_amd64.deb");
-    addFile("cutdown-windows-latest/msi/Cutdown_0.2.0_x64_en-US.msi");
+    addFile("cutdown-windows-latest/portable/Cutdown_0.2.0_x64_portable.zip");
 
     const base = "https://github.com/larsbogerd/cutdown/releases/download/v0.2.0";
     expect(

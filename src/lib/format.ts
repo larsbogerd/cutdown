@@ -4,9 +4,11 @@ import type {
   CropAspectPreset,
   CropRect,
   Dimensions,
+  ExportEstimate,
   ExportSettings,
   MediaInfo,
   PreviewSession,
+  QueueItemView,
   Rational,
   Resolution,
   ViabilitySuggestion,
@@ -111,6 +113,25 @@ export function formatBytes(bytes: number): string {
 }
 
 /**
+ * Two decimals, rounded down, so a 9.97 MB file under a 10 MB limit never reads
+ * as "10.0 MB".
+ */
+export function formatSizeUnderLimit(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1_000_000 || bytes >= 1_000_000_000) {
+    return formatBytes(bytes);
+  }
+  return `${(Math.floor(bytes / 10_000) / 100).toFixed(2)} MB`;
+}
+
+/** Remaining export time, rounded so it does not flicker between updates. */
+export function formatTimeLeft(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  if (safe < 1) return "Almost done";
+  if (safe < 60) return `${Math.round(safe)} s left`;
+  return `${Math.round(safe / 60)} min left`;
+}
+
+/**
  * Format an honest min–max byte range for variable Quality-mode estimates
  * (e.g. "~45–95 MB", "~1.8–3.6 MB", "~800 KB–1.6 MB").
  */
@@ -169,6 +190,16 @@ export function formatFps(rational: Rational): string {
     return `${rounded} fps`;
   }
   return `${val.toFixed(2).replace(/\.?0+$/, "")} fps`;
+}
+
+/** Precise clip length for the timeline: "12.05 s", "2:39.68". */
+export function formatClipLength(sec: number): string {
+  const hundredths = Math.round(
+    (Number.isFinite(sec) && sec > 0 ? sec : 0) * 100
+  );
+  if (hundredths < 6_000) return `${(hundredths / 100).toFixed(2)} s`;
+  const whole = formatDurationCompactClock(Math.floor(hundredths / 100));
+  return `${whole}.${pad2(hundredths % 100)}`;
 }
 
 export function formatDurationShort(sec: number): string {
@@ -727,12 +758,25 @@ export function applyViabilitySuggestion(
   return settings;
 }
 
+/** True when Fit to size cannot reach the limit, so exporting is blocked. */
+export function isOverSizeLimit(
+  settings: ExportSettings,
+  estimate: ExportEstimate | null
+): boolean {
+  return (
+    settings.codec !== "proRes" &&
+    "fitToSize" in settings.rateControl &&
+    estimate?.viability === "red"
+  );
+}
+
 export function suggestionLabel(suggestion: ViabilitySuggestion): string {
   if ("dropResolution" in suggestion) {
-    return `Drop to ${suggestion.dropResolution.height}p`;
+    const { width, height } = suggestion.dropResolution;
+    return `Use ${width}×${height}`;
   }
   if ("dropFps" in suggestion) {
-    return `Drop to ${formatFps(suggestion.dropFps)}`;
+    return `Use ${formatFps(suggestion.dropFps)}`;
   }
   if ("switchCodec" in suggestion) {
     const labelMap: Record<VideoCodec, string> = {
@@ -747,7 +791,7 @@ export function suggestionLabel(suggestion: ViabilitySuggestion): string {
     return `Trim to ${formatDurationCompactClock(suggestion.trimUnderSeconds)}`;
   }
   if ("raiseLimitMb" in suggestion) {
-    return `Raise to ${suggestion.raiseLimitMb} MB`;
+    return `Allow ${suggestion.raiseLimitMb} MB`;
   }
   return "Apply fix";
 }
@@ -871,6 +915,13 @@ export function replaceFileExtension(
   return `${trimmed}.${container}`;
 }
 
+/** Name of the HDR format, or null for SDR clips. */
+export function hdrFormatLabel(media: MediaInfo): string | null {
+  if (!media.video.isHdr) return null;
+  if (media.video.hdrFormat === "pq") return "HDR10";
+  return media.video.hdrFormat === "hlg" ? "HLG" : "HDR";
+}
+
 export function codecDisplayName(codec: VideoCodec): string {
   switch (codec) {
     case "h264":
@@ -884,34 +935,30 @@ export function codecDisplayName(codec: VideoCodec): string {
   }
 }
 
-export function summarizeSettingsBadge(settings: ExportSettings): string {
-  const codec = codecDisplayName(settings.codec);
-  const res =
-    settings.resolution === "matchSource"
-      ? "Source"
-      : `${settings.resolution.custom.height}p`;
+/** What a queued export will produce, for example ["608×1080", "H.264", "Up to 10 MB"]. */
+export function describeQueueItem(view: QueueItemView): string[] {
+  const { settings } = view.item;
+  const dimensions = view.resolutionLabel?.replace(/\s/g, "") ?? null;
+  let rate: string;
   if (settings.codec === "proRes") {
-    const map = {
-      proxy: "Proxy",
-      lt: "LT",
-      standard: "422",
-      hq: "422 HQ",
-    } as const;
-    return `ProRes ${map[settings.proResProfile]} · ${res}`;
+    rate = { proxy: "Proxy", lt: "LT", standard: "422", hq: "422 HQ" }[
+      settings.proResProfile
+    ];
+  } else if ("fitToSize" in settings.rateControl) {
+    rate = `Up to ${settings.rateControl.fitToSize.targetMb} MB`;
+  } else if ("targetBitrate" in settings.rateControl) {
+    rate = formatBitrate(settings.rateControl.targetBitrate.videoKbps * 1000);
+  } else {
+    rate = {
+      low: "Low quality",
+      balanced: "Balanced quality",
+      high: "High quality",
+      nearLossless: "Near-lossless",
+    }[settings.rateControl.quality];
   }
-  if ("fitToSize" in settings.rateControl) {
-    return `${codec} · ${res} · ${settings.rateControl.fitToSize.targetMb} MB`;
-  }
-  if ("targetBitrate" in settings.rateControl) {
-    return `${codec} · ${res} · ${(settings.rateControl.targetBitrate.videoKbps / 1000).toFixed(1)} Mbps`;
-  }
-  const qMap = {
-    low: "Low",
-    balanced: "Balanced",
-    high: "High",
-    nearLossless: "Near-lossless",
-  } as const;
-  return `${codec} · ${res} · ${qMap[settings.rateControl.quality]}`;
+  return [dimensions, codecDisplayName(settings.codec), rate].filter(
+    (part): part is string => part !== null
+  );
 }
 
 export function createDefaultSettings(): ExportSettings {
@@ -924,7 +971,7 @@ export function createDefaultSettings(): ExportSettings {
     codec: "h264",
     container: "mp4",
     proResProfile: "standard",
-    rateControl: { quality: "high" },
+    rateControl: { quality: "balanced" },
     hdrHandling: "matchSource",
     audio: {
       tracks: {
