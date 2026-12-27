@@ -58,6 +58,7 @@ import {
   onCapabilitiesReady,
   onExportProgress,
   onMenuAction,
+  setMenuState,
   onNativeFileDrop,
   onPreviewReady,
   onQueueUpdated,
@@ -90,7 +91,9 @@ import {
   restartToUpdate,
   useUpdaterState,
 } from "./lib/updater";
-import { Banner } from "./components/controls";
+import { ShortcutsModal } from "./components/ShortcutsModal";
+import { allowsMenuAction, hasUnsavedClipEdits, opensShortcuts } from "./lib/clipActions";
+import { Banner, Button, Dialog } from "./components/controls";
 import { TopBar } from "./components/TopBar";
 import { changePreviewVolume, loadPreviewAudio, savePreviewAudio, togglePreviewMute } from "./lib/previewAudio";
 import { VideoMonitor } from "./components/VideoMonitor";
@@ -448,6 +451,35 @@ export default function App() {
     }
   }, [queueItems, editingQueueItemId]);
 
+  const savedEdits = useRef(settings);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [pendingChange, setPendingChange] = useState<(() => void) | null>(null);
+  const [savingClip, setSavingClip] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const modalOpen = settingsOpen || splitModalOpen || shortcutsOpen || !!pendingChange || logOpen;
+  const hasClip = !!media && !exporting;
+  const idle = !exporting && !queueRunning && updater.status !== "downloading" &&
+    updater.status !== "restarting" && !!ffmpegStatus?.available;
+  const canExport = hasClip && idle && !!buildOutputFileName(outputFileStem, settings.container) &&
+    !isOverSizeLimit(settings, estimate);
+  const canStartQueue = idle && queueItems.some(({ item }) => item.status === "pending");
+
+  useEffect(() => {
+    void setMenuState(hasClip, canExport, canStartQueue).catch((err) =>
+      setAppError(normalizeCutdownError(err).summary)
+    );
+  }, [hasClip, canExport, canStartQueue]);
+
+  const requestChange = useCallback((proceed: () => void) => {
+    if (modalOpen) return;
+    if (media && hasUnsavedClipEdits(settings, savedEdits.current, clipDuration)) {
+      setSaveError(null);
+      setPendingChange(() => proceed);
+    } else {
+      proceed();
+    }
+  }, [modalOpen, media, settings, clipDuration]);
+
   // Load a clip into the workbench
   const loadClip = useCallback(
     async (
@@ -517,6 +549,7 @@ export default function App() {
                     },
             };
 
+        savedEdits.current = nextSettings;
         setSettings(nextSettings);
         setCurrentTime(nextSettings.trimIn);
         setSeekVersion((v) => v + 1);
@@ -606,7 +639,7 @@ export default function App() {
   }, [media]);
 
   // Close current clip & reset workbench to clean dropzone state
-  const handleCloseClip = useCallback(() => {
+  const closeClip = useCallback(() => {
     if (exporting) return;
     loadSeqRef.current += 1;
     previewSessionRef.current = null;
@@ -653,6 +686,10 @@ export default function App() {
             },
     }));
   }, [exporting]);
+
+  const handleCloseClip = useCallback(() => {
+    if (hasClip) requestChange(closeClip);
+  }, [hasClip, requestChange, closeClip]);
 
   // Debounced live estimate_export_cmd (80ms)
   useEffect(() => {
@@ -719,8 +756,33 @@ export default function App() {
   mediaRef.current = media;
   const queueExpandedRef = useRef(queueExpanded);
   queueExpandedRef.current = queueExpanded;
-  const loadClipRef = useRef(loadClip);
-  loadClipRef.current = loadClip;
+  const requestLoad = (...args: Parameters<typeof loadClip>) =>
+    requestChange(() => void loadClip(...args));
+  const dropRef = useRef<(paths: string[], overQueue: boolean) => void>(() => {});
+  dropRef.current = (paths, overQueue) => {
+    const addFiles = () => {
+      const template = createBatchTemplate(settings, media, baseResolutionRef.current);
+      void queueBulkAdd(paths, template)
+        .then((res) => {
+          if (res) {
+            setQueueItems(res.items);
+            setQueueRunning(res.running);
+          }
+        })
+        .catch((err) => setAppError(normalizeCutdownError(err).summary));
+    };
+    if (overQueue) {
+      addFiles();
+      return;
+    }
+    requestChange(() => {
+      if (paths.length > 1) {
+        setQueueExpanded(true);
+        addFiles();
+      }
+      void loadClip(paths[0]);
+    });
+  };
 
   useEffect(() => {
     let disposed = false;
@@ -757,39 +819,7 @@ export default function App() {
           const paths = ev.paths ?? [];
           if (paths.length === 0) return;
 
-          if (overQueue) {
-            const batchTemplate = createBatchTemplate(
-              settingsRef.current,
-              mediaRef.current,
-              baseResolutionRef.current
-            );
-            void queueBulkAdd(paths, batchTemplate)
-              .then((res) => {
-                if (res) {
-                  setQueueItems(res.items);
-                  setQueueRunning(res.running);
-                }
-              })
-              .catch((err) => setAppError(normalizeCutdownError(err).summary));
-          } else if (paths.length > 1) {
-            const batchTemplate = createBatchTemplate(
-              settingsRef.current,
-              mediaRef.current,
-              baseResolutionRef.current
-            );
-            setQueueExpanded(true);
-            void queueBulkAdd(paths, batchTemplate)
-              .then((res) => {
-                if (res) {
-                  setQueueItems(res.items);
-                  setQueueRunning(res.running);
-                }
-              })
-              .catch((err) => setAppError(normalizeCutdownError(err).summary));
-            void loadClipRef.current(paths[0]);
-          } else {
-            void loadClipRef.current(paths[0]);
-          }
+          dropRef.current(paths, overQueue);
         }
       });
       if (disposed) {
@@ -806,12 +836,12 @@ export default function App() {
   }, []);
 
   // Handlers
-  const handleOpenClip = useCallback(async () => {
-    const picked = await pickVideoFile();
-    if (picked) {
-      await loadClip(picked);
-    }
-  }, [loadClip]);
+  const handleOpenClip = useCallback(() => {
+    requestChange(async () => {
+      const picked = await pickVideoFile();
+      if (picked) await loadClip(picked);
+    });
+  }, [requestChange, loadClip]);
 
   const handleSettingsChange = useCallback((next: ExportSettings) => {
     if (next.resolution !== settingsRef.current.resolution) {
@@ -1038,6 +1068,7 @@ export default function App() {
 
     try {
       const result = await startExport(media, settings, destination, jobId);
+      if (mediaRef.current === media) savedEdits.current = settings;
       setLastExportResult(result);
       setLogContext({
         title: fileNameFromPath(media.path),
@@ -1112,6 +1143,7 @@ export default function App() {
       try {
         await queueAdd(media.path, settingsPart1, dest1);
         const res = await queueAdd(media.path, settingsPart2, dest2);
+        if (mediaRef.current === media) savedEdits.current = settings;
         if (res) {
           setQueueItems(res.items);
           setQueueRunning(res.running);
@@ -1150,6 +1182,13 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
 
+      if (opensShortcuts(e, isEditableElement(e.target), modalOpen)) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+      if (shortcutsOpen || pendingChange) return;
+
       if (e.key === "Escape") {
         if (splitModalOpen) {
           setSplitModalOpen(false);
@@ -1173,6 +1212,7 @@ export default function App() {
         /mac/i.test(navigator.platform || navigator.userAgent);
       const key = e.key.toLowerCase();
       const ctrlY = !isMac && e.ctrlKey && !e.shiftKey && key === "y";
+      if (logOpen && !(mod && key === "l")) return;
       if (mod && !e.altKey && (key === "z" || ctrlY)) {
         if (isEditableElement(e.target) || settingsOpen || splitModalOpen) return;
         // Cocoa dispatches these through the Edit menu, including key repeats.
@@ -1351,6 +1391,9 @@ export default function App() {
     preview?.ready,
     settingsOpen,
     splitModalOpen,
+    modalOpen,
+    shortcutsOpen,
+    pendingChange,
     logOpen,
     handleOpenClip,
     handleCloseClip,
@@ -1498,20 +1541,27 @@ export default function App() {
   };
 
   const handleAddCurrentToQueue = async () => {
-    if (!media || isOverSizeLimit(settings, estimate)) return;
+    if (!media || isOverSizeLimit(settings, estimate)) {
+      setSaveError("Adjust the export size before adding this clip to the queue.");
+      return false;
+    }
     const fullName = buildOutputFileName(outputFileStem, settings.container);
     const dest = fullName
       ? joinPath(outputFolder || folderFromPath(media.path), fullName)
       : null;
     try {
       const res = await queueAdd(media.path, settings, dest);
-      if (res) {
-        setQueueItems(res.items);
-        setQueueRunning(res.running);
-      }
+      if (!res) throw new Error("Could not add the clip to the queue.");
+      if (mediaRef.current === media) savedEdits.current = settings;
+      setQueueItems(res.items);
+      setQueueRunning(res.running);
       setQueueExpanded(true);
+      return true;
     } catch (err) {
-      setAppError(normalizeCutdownError(err).summary);
+      const message = normalizeCutdownError(err).summary;
+      if (pendingChange) setSaveError(message);
+      else setAppError(message);
+      return false;
     }
   };
 
@@ -1524,6 +1574,7 @@ export default function App() {
       : null;
     try {
       const res = await queueUpdate(editingQueueItemId, settings, dest);
+      if (mediaRef.current === media) savedEdits.current = settings;
       if (res) {
         setQueueItems(res.items);
         setQueueRunning(res.running);
@@ -1545,7 +1596,7 @@ export default function App() {
         (v) => v.item.id === res.duplicatedItemId
       );
       if (copy) {
-        await loadClipRef.current(
+        requestLoad(
           copy.item.source,
           copy.item.settings,
           copy.item.id,
@@ -1646,7 +1697,7 @@ export default function App() {
       if (isEditableElement(document.activeElement)) {
         // Use the webview's own text undo stack, including inside modals.
         document.execCommand(action);
-      } else if (!settingsOpen && !splitModalOpen) {
+      } else if (!modalOpen) {
         restoreEdit(action);
       }
       return;
@@ -1658,12 +1709,13 @@ export default function App() {
     }
     lastShortcutDispatchRef.current = { action, at: now };
 
-    const modalOpen = settingsOpen || splitModalOpen;
-    if (modalOpen && action !== "open-settings" && action !== "check-updates") {
-      return;
-    }
+    const closingLog = logOpen && action === "toggle-log";
+    if (!allowsMenuAction(action, modalOpen && !closingLog, canStartQueue)) return;
 
     switch (action) {
+      case "start-queue-export":
+        void handleStartQueue();
+        break;
       case "open-clip":
         void handleOpenClip();
         break;
@@ -1847,7 +1899,7 @@ export default function App() {
         updater={updater}
         onToggleQueue={() => setQueueExpanded((v) => !v)}
         onCloseClip={handleCloseClip}
-        onOpenClip={() => void handleOpenClip()}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onOpenLog={() => setLogOpen(true)}
         onOpenSettings={openSettings}
         onOpenUpdates={openUpdates}
@@ -1914,7 +1966,7 @@ export default function App() {
                     )
                 }
                 onSelectItem={(view) => {
-                  void loadClip(
+                  requestLoad(
                     view.item.source,
                     view.item.settings,
                     view.item.id,
@@ -2076,6 +2128,35 @@ export default function App() {
       </main>
 
       {/* Modals & Drawers */}
+      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
+      {pendingChange && media && (
+        <Dialog
+          title={<span className="block truncate">Keep changes to {fileNameFromPath(media.path)}?</span>}
+          className="w-110"
+          onClose={() => { if (!savingClip) setPendingChange(null); }}
+        >
+          <div className="bg-panel p-4 space-y-3">
+            <p>You have trim or crop edits that haven't been exported or queued yet.</p>
+            {saveError && <p role="alert" className="text-error">{saveError}</p>}
+            <div className="flex justify-end gap-2">
+              <Button disabled={savingClip} onClick={() => setPendingChange(null)}>Cancel</Button>
+              <Button disabled={savingClip} onClick={async () => {
+                setSavingClip(true);
+                const queued = await handleAddCurrentToQueue();
+                setSavingClip(false);
+                if (queued) {
+                  setPendingChange(null);
+                  pendingChange();
+                }
+              }}>Add to queue</Button>
+              <Button disabled={savingClip} onClick={() => {
+                setPendingChange(null);
+                pendingChange();
+              }}>Discard</Button>
+            </div>
+          </div>
+        </Dialog>
+      )}
       <SplitConfirmModal
         open={splitModalOpen}
         splitTime={pendingSplitTime}

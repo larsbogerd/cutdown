@@ -231,6 +231,7 @@ export type MenuAction =
   | "open-clip"
   | "close-clip"
   | "add-to-queue"
+  | "start-queue-export"
   | "export"
   | "open-settings"
   | "toggle-queue"
