@@ -4,7 +4,9 @@ use tauri::{
 };
 
 /// Item IDs forwarded to the frontend. Keep in sync with `MenuAction` in `src/types/ipc.ts`.
-const ACTIONS: [&str; 9] = [
+const ACTIONS: [&str; 11] = [
+    "undo",
+    "redo",
     "open-clip",
     "close-clip",
     "add-to-queue",
@@ -58,10 +60,13 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     }
     let file = file.separator().close_window().build()?;
 
-    // Without these, macOS text fields ignore the standard editing shortcuts.
+    // Predefined Undo/Redo target the responder on macOS and simulate keystrokes
+    // on Windows. Route clicks through the frontend so it can choose the focused
+    // editor or the clip. Only Cocoa needs accelerators for WKWebView text edits.
+    // Elsewhere the webview handles shortcuts directly, avoiding double dispatch.
     let edit = SubmenuBuilder::new(app, "Edit")
-        .undo()
-        .redo()
+        .item(&item("undo", "Undo", mac.then_some("CmdOrCtrl+Z"))?)
+        .item(&item("redo", "Redo", mac.then_some("CmdOrCtrl+Shift+Z"))?)
         .separator()
         .cut()
         .copy()

@@ -226,6 +226,8 @@ export interface AppSettings {
 }
 
 export type MenuAction =
+  | "undo"
+  | "redo"
   | "open-clip"
   | "close-clip"
   | "add-to-queue"

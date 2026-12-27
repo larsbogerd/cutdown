@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  syncClipHistory,
+  redo,
+  undo,
+  type ClipHistory,
+} from "./lib/history";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -167,6 +173,47 @@ export default function App() {
   // Tracks the user's chosen uncropped base resolution so clip-specific crops
   // never overwrite presets, subsequent clips, or batch templates.
   const baseResolutionRef = useRef<Resolution>("matchSource");
+  const historyRef = useRef<ClipHistory | null>(null);
+  const [editDragging, setEditDragging] = useState(false);
+
+  // Capture a single snapshot after React batches all parts of an edit.
+  useLayoutEffect(() => {
+    const snapshot = {
+      settings,
+      cropAspect,
+      customCropAspectRatio,
+      aspectRatioLocked,
+      baseResolution: baseResolutionRef.current,
+      activePresetName,
+    };
+    historyRef.current = syncClipHistory(
+      historyRef.current, media, snapshot, editDragging
+    );
+  }, [
+    media,
+    settings,
+    cropAspect,
+    customCropAspectRatio,
+    aspectRatioLocked,
+    activePresetName,
+    editDragging,
+  ]);
+
+  const restoreEdit = useCallback((action: "undo" | "redo") => {
+    const history = historyRef.current;
+    if (!history) return;
+    const next = action === "undo" ? undo(history.edits) : redo(history.edits);
+    if (next === history.edits) return;
+    historyRef.current = { ...history, edits: next };
+    const snapshot = next.present;
+    baseResolutionRef.current = snapshot.baseResolution;
+    setSettings(snapshot.settings);
+    setCropAspect(snapshot.cropAspect);
+    setCustomCropAspectRatio(snapshot.customCropAspectRatio);
+    setAspectRatioLocked(snapshot.aspectRatioLocked);
+    setActivePresetName(snapshot.activePresetName);
+  }, []);
+
   const splitInFlightRef = useRef(false);
   const lastShortcutDispatchRef = useRef<{ action: MenuAction; at: number } | null>(
     null
@@ -413,8 +460,6 @@ export default function App() {
       setTimelineZoom(1);
       setSoloAudioTrackIndex(null);
       setCropMode(false);
-      setCropAspect("free");
-      setCustomCropAspectRatio(null);
       setSplitModalOpen(false);
       setLastExportResult(null);
       setLastExportError(null);
@@ -427,6 +472,9 @@ export default function App() {
         const probed = await probeClip(path);
         if (seq !== loadSeqRef.current) return;
 
+        setEditDragging(false);
+        setCropAspect("free");
+        setCustomCropAspectRatio(null);
         setMedia(probed);
         setEditingQueueItemId(queueItemId);
 
@@ -558,6 +606,7 @@ export default function App() {
     previewSessionRef.current = null;
     proxyFallbackAttemptedRef.current = false;
 
+    setEditDragging(false);
     setMedia(null);
     setPreview(null);
     setPreviewError(null);
@@ -1116,6 +1165,16 @@ export default function App() {
       const isMac =
         typeof navigator !== "undefined" &&
         /mac/i.test(navigator.platform || navigator.userAgent);
+      const key = e.key.toLowerCase();
+      const ctrlY = !isMac && e.ctrlKey && !e.shiftKey && key === "y";
+      if (mod && !e.altKey && (key === "z" || ctrlY)) {
+        if (isEditableElement(e.target) || settingsOpen || splitModalOpen) return;
+        // Cocoa dispatches these through the Edit menu, including key repeats.
+        if (isMac && isTauriEnvironment()) return;
+        e.preventDefault();
+        restoreEdit(key === "y" || e.shiftKey ? "redo" : "undo");
+        return;
+      }
       const claimShortcut = (action: MenuAction): boolean => {
         const now = Date.now();
         const prev = lastShortcutDispatchRef.current;
@@ -1275,6 +1334,7 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    restoreEdit,
     media,
     preview?.ready,
     settingsOpen,
@@ -1546,6 +1606,15 @@ export default function App() {
 
   // Wire native desktop menu bar actions to latest React handlers
   menuActionHandlerRef.current = (action: MenuAction) => {
+    if (action === "undo" || action === "redo") {
+      if (isEditableElement(document.activeElement)) {
+        // Use the webview's own text undo stack, including inside modals.
+        document.execCommand(action);
+      } else if (!settingsOpen && !splitModalOpen) {
+        restoreEdit(action);
+      }
+      return;
+    }
     const now = Date.now();
     const prev = lastShortcutDispatchRef.current;
     if (prev && prev.action === action && now - prev.at < 250) {
@@ -1873,6 +1942,7 @@ export default function App() {
               onTimeUpdate={setCurrentTime}
               onPlayingChange={setPlaying}
               onToggleCropMode={handleToggleCropMode}
+              onEditDrag={setEditDragging}
               onCropChange={handleCropChange}
               onCropAspectChange={handleCropAspectChange}
               onClearSoloAudio={() => setSoloAudioTrackIndex(null)}
@@ -1908,6 +1978,7 @@ export default function App() {
               setShuttleRate(0);
               seekTo(t);
             }}
+            onEditDrag={setEditDragging}
             onTrimChange={handleTrimChange}
             onResetTrim={() => {
               if (!media) return;

@@ -42,6 +42,7 @@ interface VideoMonitorProps {
   onTimeUpdate: (t: number) => void;
   onPlayingChange: (playing: boolean) => void;
   onToggleCropMode: () => void;
+  onEditDrag: (active: boolean) => void;
   onCropChange: (
     crop: CropRect | null,
     options?: {
@@ -89,6 +90,7 @@ export function VideoMonitor({
   onTimeUpdate,
   onPlayingChange,
   onToggleCropMode,
+  onEditDrag,
   onCropChange,
   onCropAspectChange,
   onClearSoloAudio,
@@ -720,6 +722,7 @@ export function VideoMonitor({
                 aspectPreset={cropAspect}
                 customAspectRatio={effectiveOverlayAspectRatio}
                 interactive={cropMode}
+                onEditDrag={onEditDrag}
                 onChange={(next) => onCropChange(next)}
               />
             )}

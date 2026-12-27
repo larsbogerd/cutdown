@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CropAspectPreset, CropRect } from "../types/ipc";
 import {
   aspectRatioValue,
@@ -19,6 +19,7 @@ interface CropOverlayProps {
   aspectPreset: CropAspectPreset;
   customAspectRatio?: number | null;
   interactive: boolean;
+  onEditDrag: (active: boolean) => void;
   onChange: (next: CropRect) => void;
 }
 
@@ -44,9 +45,13 @@ export function CropOverlay({
   aspectPreset,
   customAspectRatio = null,
   interactive,
+  onEditDrag,
   onChange,
 }: CropOverlayProps) {
   const dragRef = useRef<DragState | null>(null);
+  useEffect(() => () => {
+    if (dragRef.current) onEditDrag(false);
+  }, [onEditDrag]);
   const [dragging, setDragging] = useState(false);
 
   if (displayWidth <= 0 || displayHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
@@ -89,6 +94,7 @@ export function CropOverlay({
       startCrop: { ...crop },
       startRatio: ratio,
     };
+    onEditDrag(true);
     setDragging(true);
   };
 
@@ -204,6 +210,7 @@ export function CropOverlay({
         // ignore
       }
       dragRef.current = null;
+      onEditDrag(false);
       setDragging(false);
     }
   };
@@ -242,6 +249,7 @@ export function CropOverlay({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={handlePointerUp}
       >
         {/* Rule-of-thirds guides while dragging */}
         {dragging && (
@@ -269,6 +277,7 @@ export function CropOverlay({
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
+              onLostPointerCapture={handlePointerUp}
             />
           ))}
       </div>
