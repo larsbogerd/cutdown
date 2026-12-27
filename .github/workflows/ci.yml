@@ -249,8 +249,9 @@ jobs:
           Set-Content "$stage/portable.txt" "Keep this file next to cutdown.exe. It makes Cutdown use the FFmpeg in the binaries folder."
           Copy-Item -Recurse "$env:RUNNER_TEMP\ffmpeg" "$stage\binaries"
           foreach ($program in "ffmpeg", "ffprobe") {
-            & "$stage/binaries/$program.exe" -version | Select-Object -First 1
+            $versionOutput = & "$stage/binaries/$program.exe" -version
             if ($LASTEXITCODE -ne 0) { throw "$program does not run" }
+            $versionOutput | Select-Object -First 1
           }
           Compress-Archive -Path $stage -DestinationPath "$outDir/$name.zip"
 
