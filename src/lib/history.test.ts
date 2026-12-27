@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { createDefaultSettings } from "./format";
+import type { MediaInfo } from "../types/ipc";
+import {
+  applyContainerChange,
+  createDefaultSettings,
+  createMatchSourceSettings,
+  matchSourceFormat,
+} from "./format";
 import {
   beginTransaction,
   commitTransaction,
   createHistory,
+  mapSettings,
   recordEdit,
   redo,
   revertCropEdits,
@@ -26,7 +33,7 @@ const original: EditSnapshot = {
   customCropAspectRatio: null,
   aspectRatioLocked: true,
   baseResolution: { custom: { width: 1280, height: 720 } },
-  activePresetName: "HD",
+  activePreset: { name: "HD", builtIn: false },
 };
 
 const resetTrim: EditSnapshot = {
@@ -38,7 +45,7 @@ const resetCrop: EditSnapshot = {
   ...original,
   settings: { ...original.settings, crop: null, resolution: original.baseResolution },
   cropAspect: "free",
-  activePresetName: null,
+  activePreset: null,
 };
 
 const custom: EditSnapshot = {
@@ -52,7 +59,7 @@ const custom: EditSnapshot = {
   customCropAspectRatio: 1,
   aspectRatioLocked: false,
   baseResolution: { custom: { width: 960, height: 540 } },
-  activePresetName: null,
+  activePreset: null,
 };
 
 describe("clip edit history", () => {
@@ -94,6 +101,27 @@ describe("clip edit history", () => {
     expect(committed.past).toHaveLength(1);
     expect(undo(committed).present).toStrictEqual(original);
     expect(redo(undo(committed)).present).toStrictEqual(last);
+  });
+
+  it("undoes an automatic codec fallback and its preset change together", () => {
+    const clip = {};
+    const opened = syncClipHistory(null, clip, original, false);
+    const changed = syncClipHistory(
+      opened,
+      clip,
+      {
+        ...original,
+        settings: applyContainerChange(original.settings, "webm"),
+        activePreset: null,
+      },
+      false
+    )!;
+    expect(changed.edits.present.settings).toMatchObject({
+      container: "webm",
+      codec: "vp9",
+    });
+    expect(changed.edits.past).toHaveLength(1);
+    expect(undo(changed.edits).present).toStrictEqual(original);
   });
 
   it("preserves redo when a drag ends back at its starting point", () => {
@@ -151,7 +179,7 @@ describe("crop session", () => {
       resolution: { custom: { width: width / 2, height: 200 } },
     },
     cropAspect: "free",
-    activePresetName: null,
+    activePreset: null,
   });
   const trimTo = (trimIn: number, from: EditSnapshot): EditSnapshot => ({
     ...from,
@@ -268,7 +296,7 @@ describe("crop session", () => {
     const reverted = revertCropEdits(recoded, original);
     expect(reverted.settings).toStrictEqual({ ...original.settings, codec: "hevc" });
     // "HD" would no longer describe these settings.
-    expect(reverted.activePresetName).toBeNull();
+    expect(reverted.activePreset).toBeNull();
   });
 
   it("drops the session with its clip", () => {
@@ -279,5 +307,62 @@ describe("crop session", () => {
       edits: createHistory(resetCrop),
       crop: null,
     });
+  });
+});
+
+describe("settings that follow from the clip", () => {
+  const media = {
+    container: "mov", bitrate: 9e6, audioTracks: [], video: { codec: "hevc" },
+  } as unknown as MediaInfo;
+  // The encoder check found no HEVC after the clip had opened as HEVC.
+  const capabilities = {
+    encoders: { libx264: { quality: true, main10: false, cbr: false, device: null } },
+    toneMap: "unavailable" as const,
+    version: "8.0",
+  };
+  const rematch = (settings: EditSnapshot["settings"]) =>
+    matchSourceFormat(settings, media, capabilities).settings;
+  const opened: EditSnapshot = {
+    ...original,
+    settings: matchSourceFormat(createMatchSourceSettings(), media, null).settings,
+  };
+  const at = (trimIn: number): EditSnapshot => ({
+    ...opened,
+    settings: { ...opened.settings, trimIn },
+  });
+
+  it("updates every step without adding one", () => {
+    const edited = undo(recordEdit(recordEdit(createHistory(opened), at(1)), at(2)));
+    const mapped = mapSettings(edited, rematch);
+    expect([mapped.past.length, mapped.future.length]).toEqual([1, 1]);
+    for (const { settings } of [...mapped.past, mapped.present, ...mapped.future]) {
+      expect(settings).toMatchObject({ codec: "h264", container: "mp4", matchFormat: true });
+    }
+    expect(mapped.present.settings.trimIn).toBe(1);
+    // Showing the new settings afterwards isn't an edit either.
+    expect(recordEdit(mapped, { ...at(1), settings: rematch(at(1).settings) })).toBe(mapped);
+  });
+
+  it("leaves other settings alone, also during a drag", () => {
+    const dragging = beginTransaction(createHistory(original));
+    const mapped = mapSettings(dragging, rematch);
+    expect(mapped).toEqual(dragging);
+    expect(mapped.present).toBe(original);
+  });
+
+  it("turns a whole bitrate drag into one Undo step", () => {
+    const rate = (videoKbps: number): EditSnapshot => ({
+      ...original,
+      settings: { ...original.settings, rateControl: { targetBitrate: { videoKbps } } },
+    });
+    const clip = {};
+    let history = syncClipHistory(null, clip, rate(8000), false);
+    history = syncClipHistory(history, clip, rate(8000), true);
+    for (const kbps of [8400, 8800, 9200]) {
+      history = syncClipHistory(history, clip, rate(kbps), true);
+    }
+    history = syncClipHistory(history, clip, rate(9200), false, null);
+    expect(history!.edits.past).toEqual([rate(8000)]);
+    expect(undo(history!.edits).present).toEqual(rate(8000));
   });
 });

@@ -148,6 +148,9 @@ fn every_fix_keeps_its_promise() {
             vec![vec![Codec(Hevc)], vec![P720], vec![FPS30]]),
         ("already HEVC at 25 MB", hd(), settings(45.0, 25, Hevc), caps(), Amber,
             vec![vec![P720], vec![FPS30], vec![Codec(Av1)]]),
+        ("MOV cannot use AV1", hd(), ExportSettings {
+            container: ContainerFormat::Mov, ..settings(45.0, 25, Hevc)
+        }, caps(), Amber, vec![vec![P720], vec![FPS30]]),
         ("4K60 at 50 MB", uhd(), settings(30.0, 50, H264), caps(), Amber,
             vec![vec![P1080], hevc(FPS30)]),
         ("longer 4K60 at 50 MB", uhd(), settings(60.0, 50, H264), caps(), Amber,

@@ -7,6 +7,7 @@ use cutdown_core::{
     CancellationToken, ContainerFormat, CropRect, CutdownError, ExportEstimate, ExportProgress,
     ExportResult, ExportSettings, MediaInfo, Result, estimate_export,
     ffmpeg::new_tokio_command,
+    match_source_format,
     naming::{available_path, output_path},
     plan_export,
     presets::{self, Preset},
@@ -237,6 +238,8 @@ impl Job {
         let plan = plan_export(&media, &settings, &caps)?;
         if let Some(id) = self.queue_item_id {
             let mut jobs = state.jobs.lock().unwrap();
+            let (matched, _) = match_source_format(&media, &settings, &caps);
+            jobs.queue.set_matched_format(id, &matched);
             jobs.estimates.insert(id, plan.estimate.clone());
             jobs.publish(app);
         }
@@ -441,11 +444,13 @@ fn apply_estimate(
     jobs: &mut Jobs,
     id: u64,
     settings: &ExportSettings,
+    matched: &ExportSettings,
     estimate: ExportEstimate,
 ) -> bool {
     if pending(jobs, id).is_none_or(|row| &row.settings != settings) {
         return false;
     }
+    jobs.queue.set_matched_format(id, matched);
     jobs.estimates.insert(id, estimate);
     true
 }
@@ -480,8 +485,9 @@ fn estimate_pending(
             let Ok(estimate) = estimate_export(&media, &item.settings, &caps) else {
                 continue;
             };
+            let (matched, _) = match_source_format(&media, &item.settings, &caps);
             let mut jobs = state.jobs.lock().unwrap();
-            if apply_estimate(&mut jobs, id, &item.settings, estimate) {
+            if apply_estimate(&mut jobs, id, &item.settings, &matched, estimate) {
                 jobs.publish(&app);
             }
         }
@@ -747,7 +753,8 @@ mod tests {
         let mut caps = cutdown_core::HardwareCapabilities::default();
         caps.encoders.insert("libx264".into(), Default::default());
         let estimate = estimate_export(&media, &settings, &caps).unwrap();
-        let apply = |jobs: &mut Jobs| apply_estimate(jobs, id, &settings, estimate.clone());
+        let apply =
+            |jobs: &mut Jobs| apply_estimate(jobs, id, &settings, &settings, estimate.clone());
         assert!(apply(&mut jobs));
         let snapshot = serde_json::to_value(jobs.snapshot()).unwrap();
         let row = &snapshot["items"][0];
@@ -771,6 +778,60 @@ mod tests {
         jobs.queue.cancel(id).unwrap();
         jobs.queue.remove(id).unwrap();
         assert!(!apply(&mut jobs));
+    }
+
+    #[test]
+    fn bulk_jobs_show_the_format_of_their_own_file() {
+        let mut caps = cutdown_core::HardwareCapabilities::default();
+        for name in ["libx264", "libx265", "libvpx-vp9", "libopus"] {
+            caps.encoders.insert(name.into(), Default::default());
+        }
+        let template = presets::built_in_presets().remove(0).settings;
+        let files = [
+            ("a.mp4", "mov,mp4", "h264"),
+            ("b.mov", "mov,mp4", "hevc"),
+            ("c.webm", "matroska,webm", "vp9"),
+            ("d.ts", "mpegts", "mpeg2video"),
+        ];
+        let mut jobs = Jobs::default();
+        let ids = jobs
+            .queue
+            .bulk_add(files.map(|(name, ..)| PathBuf::from(name)), &template);
+        for (id, (name, format, codec)) in ids.into_iter().zip(files) {
+            let json = format!(
+                r#"{{"format":{{"format_name":"{format}"}},"streams":[{{"codec_type":"video","codec_name":"{codec}","width":320,"height":180,"duration":"2","r_frame_rate":"24/1"}}]}}"#
+            );
+            let media =
+                cutdown_core::probe::parse_probe_json(Path::new(name), json.as_bytes()).unwrap();
+            let estimate = estimate_export(&media, &template, &caps).unwrap();
+            let (matched, _) = match_source_format(&media, &template, &caps);
+            assert!(apply_estimate(&mut jobs, id, &template, &matched, estimate));
+            // The export plans the same format as the queue shows.
+            let row = pending(&jobs, id).unwrap();
+            let plan = plan_export(&media, &row.settings, &caps).unwrap();
+            assert_eq!(plan.container, row.settings.container);
+            assert_eq!(plan.codec(), row.settings.codec);
+        }
+        let shown: Vec<_> = jobs
+            .queue
+            .items()
+            .iter()
+            .map(|item| {
+                (
+                    item.settings.container.extension(),
+                    item.settings.codec.name(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("mp4", "h264"),
+                ("mov", "hevc"),
+                ("webm", "vp9"),
+                ("mp4", "h264")
+            ]
+        );
     }
 
     #[test]

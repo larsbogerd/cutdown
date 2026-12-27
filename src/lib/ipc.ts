@@ -23,7 +23,7 @@ import type {
   QueueItemView,
   QueueStateEvent,
 } from "../types/ipc";
-import { createDefaultSettings } from "./format";
+import { createDefaultSettings, createMatchSourceSettings } from "./format";
 
 export function isTauriEnvironment(): boolean {
   return (
@@ -100,50 +100,26 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
     checkUpdatesOnLaunch: true,
   },
   builtInPresets: [
+    { name: "Match source", settings: createMatchSourceSettings() },
+    { name: "Everyday sharing", settings: createDefaultSettings() },
     {
-      name: "Match Source — H.264",
-      settings: createDefaultSettings(),
+      name: "Smaller MP4",
+      settings: { ...createDefaultSettings(), codec: "hevc" },
     },
     {
-      name: "Match Source — Compact HEVC",
+      name: "Fit under 10 MB",
       settings: {
         ...createDefaultSettings(),
-        codec: "hevc",
-        rateControl: { quality: "balanced" },
+        rateControl: { fitToSize: { targetMb: 10, maxQuality: false } },
       },
     },
     {
-      name: "Web 1080p H.264",
-      settings: {
-        ...createDefaultSettings(),
-        resolution: { custom: { width: 1920, height: 1080 } },
-      },
+      name: "Web playback",
+      settings: { ...createDefaultSettings(), codec: "vp9", container: "webm" },
     },
     {
-      name: "Compact AV1",
-      settings: {
-        ...createDefaultSettings(),
-        codec: "av1",
-        rateControl: { quality: "balanced" },
-      },
-    },
-    {
-      name: "Web — Compact WebM",
-      settings: {
-        ...createDefaultSettings(),
-        codec: "vp9",
-        container: "webm",
-        rateControl: { quality: "balanced" },
-      },
-    },
-    {
-      name: "ProRes 422",
-      settings: {
-        ...createDefaultSettings(),
-        codec: "proRes",
-        container: "mov",
-        proResProfile: "standard",
-      },
+      name: "Video editing",
+      settings: { ...createDefaultSettings(), codec: "proRes", container: "mov" },
     },
   ],
   customPresets: [],

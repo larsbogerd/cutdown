@@ -1,12 +1,17 @@
 import type { CropAspectPreset, ExportSettings, Resolution } from "../types/ipc";
 
+export interface PresetSelection {
+  name: string;
+  builtIn: boolean;
+}
+
 export interface EditSnapshot {
   settings: ExportSettings;
   cropAspect: CropAspectPreset;
   customCropAspectRatio: number | null;
   aspectRatioLocked: boolean;
   baseResolution: Resolution;
-  activePresetName: string | null;
+  activePreset: PresetSelection | null;
 }
 
 export interface EditHistory {
@@ -69,6 +74,26 @@ export function redo(history: EditHistory): EditHistory {
 }
 
 /**
+ * Rewrite the settings in every snapshot without adding an edit, for values that
+ * follow from the clip and only became known after it was opened.
+ */
+export function mapSettings(
+  history: EditHistory,
+  change: (settings: ExportSettings) => ExportSettings
+): EditHistory {
+  const map = (snapshot: EditSnapshot) => {
+    const settings = change(snapshot.settings);
+    return settings === snapshot.settings ? snapshot : { ...snapshot, settings };
+  };
+  return {
+    past: history.past.map(map),
+    present: map(history.present),
+    future: history.future.map(map),
+    transaction: history.transaction && map(history.transaction),
+  };
+}
+
+/**
  * An open Crop mode. `before` is what Cancel goes back to. `steps` are the edits
  * since then, which Undo and Redo walk through while Crop mode is open.
  */
@@ -107,7 +132,7 @@ export function revertCropEdits(
     customCropAspectRatio: before.customCropAspectRatio,
     aspectRatioLocked: before.aspectRatioLocked,
     baseResolution: before.baseResolution,
-    activePresetName: samePreset ? before.activePresetName : null,
+    activePreset: samePreset ? before.activePreset : null,
   };
 }
 

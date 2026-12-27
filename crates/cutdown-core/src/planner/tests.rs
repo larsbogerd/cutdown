@@ -278,7 +278,7 @@ fn quality_warns_when_it_would_outgrow_the_source() {
     assert_eq!(
         notes(&m, &high),
         [
-            "This quality level may produce a larger file than your 9.9 Mbps source. Try Balanced, or Fit to size below 12 MB to shrink it."
+            "This quality level may produce a larger file than your 9.9 Mbps source. Try Match source, or Fit to size below 12 MB to shrink it."
         ]
     );
     // Downscaling lowers the output rate below the source rate.
@@ -451,10 +451,12 @@ fn bloat_warning_only_suggests_what_fits_the_source() {
     m.bitrate = Some(100_000);
     m.audio_tracks.truncate(1);
     m.audio_tracks[0].bitrate = Some(64_000);
-    for stop in STOPS {
+    for stop in STOPS.into_iter().chain([QualityStop::MatchSource]) {
         let e = estimate_export(&m, &quality(VideoCodec::H264, stop), &caps()).unwrap();
         assert_eq!(e.notes.len(), 1);
-        assert!(!e.notes[0].contains("Balanced") && !e.notes[0].contains("Low"));
+        for other in ["Match source", "Balanced", "Low"] {
+            assert!(!e.notes[0].contains(other));
+        }
         assert!(e.notes[0].contains("Try Fit to size below 0.1 MB"));
     }
 }
@@ -778,6 +780,19 @@ fn fit(target_mb: f64, max_quality: bool) -> RateControl {
 }
 
 #[test]
+fn container_codecs_match_the_picker_in_order() {
+    use ContainerFormat::*;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/formats.json")).unwrap();
+    for container in [Mp4, Webm, Mov, Mkv] {
+        assert_eq!(
+            serde_json::to_value(container.codecs()).unwrap(),
+            fixture["codecs"][container.extension()]
+        );
+    }
+}
+
+#[test]
 fn incompatible_containers_fall_back_to_the_codec_default() {
     use ContainerFormat::*;
     use VideoCodec::*;
@@ -785,7 +800,7 @@ fn incompatible_containers_fall_back_to_the_codec_default() {
         // Requested: MP4, MKV, MOV, WebM
         (H264, [Mp4, Mkv, Mov, Mp4]),
         (Hevc, [Mp4, Mkv, Mov, Mp4]),
-        (Av1, [Mp4, Mkv, Mov, Webm]),
+        (Av1, [Mp4, Mkv, Mp4, Webm]),
         (Vp9, [Webm, Mkv, Webm, Webm]),
         (ProRes, [Mov, Mov, Mov, Mov]),
     ] {
@@ -970,3 +985,4 @@ fn opus_routing_mute_and_size_steps() {
 }
 
 mod fixes;
+mod match_source;

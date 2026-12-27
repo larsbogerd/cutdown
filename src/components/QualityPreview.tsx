@@ -109,7 +109,7 @@ export function QualityPreview({ media, settings, time, stage, cropping, busy }:
               <img src={images.source} alt="Source" className={`absolute inset-0 w-full h-full object-contain ${source ? "" : "invisible"}`} />
               <span className="absolute left-3 top-3 bg-panel px-2 py-1 text-ui text-ink">
                 <strong className="text-marker">{source ? "Source" : "Sample"}</strong>
-                {!("quality" in settings.rateControl) && " · Estimate — the full clip may distribute bits differently"}
+                {images.estimate && " · Estimate — the full clip may distribute bits differently"}
               </span>
             </div>, stage.current
           )}
