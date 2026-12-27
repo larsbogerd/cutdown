@@ -127,7 +127,20 @@ pub(crate) fn succeeds(
     cmd: &mut std::process::Command,
     timeout: Duration,
 ) -> std::io::Result<bool> {
-    let mut child = cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    // On Linux, another thread forking while a freshly written binary is being closed
+    // can briefly trigger ETXTBSY (ExecutableFileBusy). Retry briefly before failing.
+    let mut attempts = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     match child.wait_timeout(timeout) {
         Ok(Some(status)) => Ok(status.success()),
         result => {
