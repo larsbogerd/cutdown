@@ -52,7 +52,7 @@ describe("checkForUpdates", () => {
 
   it("falls back in the browser preview", async () => {
     vi.stubGlobal("window", {});
-    expect(await updater.getAppVersion()).toBe("0.3.0");
+    expect(await updater.getAppVersion()).toBe("0.3.1");
     expect(await updater.checkForUpdates()).toEqual({
       status: "error",
       phase: "check",
