@@ -96,8 +96,13 @@ export function TrimTimeline({
   onTrimChange,
   onResetTrim,
 }: TrimTimelineProps) {
-  const [inDraft, setInDraft] = useState(formatTimecode(trimIn));
-  const [outDraft, setOutDraft] = useState(formatTimecode(trimOut));
+  const fps = frameDuration > 0 ? 1 / frameDuration : 60;
+  const timelineTimecode = useCallback(
+    (time: number) => disabled || duration <= 0 ? "00:00:00" : formatTimecode(time, fps),
+    [disabled, duration, fps]
+  );
+  const [inDraft, setInDraft] = useState(timelineTimecode(trimIn));
+  const [outDraft, setOutDraft] = useState(timelineTimecode(trimOut));
   const [editingField, setEditingField] = useState<"in" | "out" | null>(null);
   const [zoomedStrip, setZoomedStrip] = useState<LoadedStrip | null>(null);
   const [loadingStrip, setLoadingStrip] = useState<StripWindow | null>(null);
@@ -159,18 +164,17 @@ export function TrimTimeline({
   // Sync formatted drafts whenever trim changes externally
   useEffect(() => {
     if (editingField !== "in") {
-      setInDraft(formatTimecode(trimIn));
+      setInDraft(timelineTimecode(trimIn));
     }
-  }, [trimIn, editingField]);
+  }, [trimIn, editingField, timelineTimecode]);
 
   useEffect(() => {
     if (editingField !== "out") {
-      setOutDraft(formatTimecode(trimOut));
+      setOutDraft(timelineTimecode(trimOut));
     }
-  }, [trimOut, editingField]);
+  }, [trimOut, editingField, timelineTimecode]);
 
   const safeDuration = Math.max(duration, 0.001);
-  const fps = frameDuration > 0 ? 1 / frameDuration : 60;
   const minGap = Math.max(frameDuration, 0.04);
 
   const pct = (sec: number) =>
@@ -470,28 +474,28 @@ export function TrimTimeline({
 
   const commitIn = () => {
     setEditingField(null);
-    const parsed = parseTimecode(inDraft);
+    const parsed = parseTimecode(inDraft, fps);
     if (parsed === null || duration <= 0) {
-      setInDraft(formatTimecode(trimIn));
+      setInDraft(timelineTimecode(trimIn));
       return;
     }
     const clamped = Math.max(0, Math.min(trimOut - minGap, parsed));
     onTrimChange(clamped, trimOut >= duration - 1e-4 ? null : trimOut);
     onSeek(clamped);
-    setInDraft(formatTimecode(clamped));
+    setInDraft(timelineTimecode(clamped));
   };
 
   const commitOut = () => {
     setEditingField(null);
-    const parsed = parseTimecode(outDraft);
+    const parsed = parseTimecode(outDraft, fps);
     if (parsed === null || duration <= 0) {
-      setOutDraft(formatTimecode(trimOut));
+      setOutDraft(timelineTimecode(trimOut));
       return;
     }
     const clamped = Math.min(duration, Math.max(trimIn + minGap, parsed));
     onTrimChange(trimIn, clamped >= duration - 1e-4 ? null : clamped);
     onSeek(clamped);
-    setOutDraft(formatTimecode(clamped));
+    setOutDraft(timelineTimecode(clamped));
   };
 
   // Compute crisp time ruler ticks
@@ -548,11 +552,11 @@ export function TrimTimeline({
           e.currentTarget.blur();
         } else if (e.key === "Escape") {
           setEditingField(null);
-          setDraft(formatTimecode(committed));
+          setDraft(timelineTimecode(committed));
           e.currentTarget.blur();
         }
       }}
-      className="well w-23 px-2 rounded-l-none"
+      className="well w-28 shrink-0 px-2 rounded-l-none"
     />
   );
 
@@ -565,7 +569,7 @@ export function TrimTimeline({
         aria-valuemin={0}
         aria-valuemax={duration}
         aria-valuenow={time}
-        aria-valuetext={formatTimecode(time)}
+        aria-valuetext={timelineTimecode(time)}
         tabIndex={disabled ? -1 : 0}
         onKeyDown={(e) => {
           if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -605,7 +609,7 @@ export function TrimTimeline({
             }`}
             aria-label="Playhead position"
           >
-            {formatTimecode(currentTime)}
+            {timelineTimecode(currentTime)}
           </span>
 
           <div className="flex items-center gap-0.5">
