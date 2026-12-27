@@ -37,6 +37,9 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Lars Bogerd",
+    "homepage": "https://github.com/larsbogerd/cutdown",
+    "copyright": "Copyright © 2026 Lars Bogerd",
     "targets": ["dmg", "app", "nsis", "deb", "appimage"],
     "icon": [
       "icons/32x32.png",
