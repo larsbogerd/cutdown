@@ -761,7 +761,7 @@ export default function App() {
     [appSettings, cancelCropSession]
   );
 
-  // Automatic proxy fallback when WebView fails to decode a non-proxy stream (H11)
+  // Automatic proxy fallback when WebView fails to decode a non-proxy stream
   const handleRequestProxyFallback = useCallback(async () => {
     if (!media || proxyFallbackAttemptedRef.current) return;
     proxyFallbackAttemptedRef.current = true;

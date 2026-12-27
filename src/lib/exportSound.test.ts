@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import glintSoft from "../assets/glint-soft.wav";
+import glintSoft from "../assets/glint-soft.mp3";
 import { playExportSound } from "./exportSound";
 
 describe("export completion sound", () => {

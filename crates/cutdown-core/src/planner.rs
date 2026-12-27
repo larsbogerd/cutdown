@@ -863,7 +863,7 @@ impl SourceRate {
         video * CAP_MARGIN * (pixels / self.pixels).max(1.0)
     }
 
-    /// Measured in docs/PHASE0_ENCODER_FINDINGS.md: the rate where VMAF levels off.
+    /// Empirically calibrated rate where VMAF levels off.
     fn fit_ceiling(
         &self,
         m: &MediaInfo,
