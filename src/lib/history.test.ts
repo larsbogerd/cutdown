@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { applyContainerChange, createDefaultSettings } from "./format";
+import type { MediaInfo } from "../types/ipc";
+import {
+  applyContainerChange,
+  createDefaultSettings,
+  createMatchSourceSettings,
+  matchSourceFormat,
+} from "./format";
 import {
   beginTransaction,
   commitTransaction,
   createHistory,
+  mapSettings,
   recordEdit,
   redo,
   syncClipHistory,
@@ -156,5 +163,62 @@ describe("clip edit history", () => {
     }
     expect(history.past).toHaveLength(100);
     expect(history.past[0].settings.trimIn).toBe(0.5);
+  });
+});
+
+describe("settings that follow from the clip", () => {
+  const media = {
+    container: "mov", bitrate: 9e6, audioTracks: [], video: { codec: "hevc" },
+  } as unknown as MediaInfo;
+  // The encoder check found no HEVC after the clip had opened as HEVC.
+  const capabilities = {
+    encoders: { libx264: { quality: true, main10: false, cbr: false, device: null } },
+    toneMap: "unavailable" as const,
+    version: "8.0",
+  };
+  const rematch = (settings: EditSnapshot["settings"]) =>
+    matchSourceFormat(settings, media, capabilities).settings;
+  const opened: EditSnapshot = {
+    ...original,
+    settings: matchSourceFormat(createMatchSourceSettings(), media, null).settings,
+  };
+  const at = (trimIn: number): EditSnapshot => ({
+    ...opened,
+    settings: { ...opened.settings, trimIn },
+  });
+
+  it("updates every step without adding one", () => {
+    const edited = undo(recordEdit(recordEdit(createHistory(opened), at(1)), at(2)));
+    const mapped = mapSettings(edited, rematch);
+    expect([mapped.past.length, mapped.future.length]).toEqual([1, 1]);
+    for (const { settings } of [...mapped.past, mapped.present, ...mapped.future]) {
+      expect(settings).toMatchObject({ codec: "h264", container: "mp4", matchFormat: true });
+    }
+    expect(mapped.present.settings.trimIn).toBe(1);
+    // Showing the new settings afterwards isn't an edit either.
+    expect(recordEdit(mapped, { ...at(1), settings: rematch(at(1).settings) })).toBe(mapped);
+  });
+
+  it("leaves other settings alone, also during a drag", () => {
+    const dragging = beginTransaction(createHistory(original));
+    const mapped = mapSettings(dragging, rematch);
+    expect(mapped).toEqual(dragging);
+    expect(mapped.present).toBe(original);
+  });
+
+  it("turns a whole bitrate drag into one Undo step", () => {
+    const rate = (videoKbps: number): EditSnapshot => ({
+      ...original,
+      settings: { ...original.settings, rateControl: { targetBitrate: { videoKbps } } },
+    });
+    const clip = {};
+    let history = syncClipHistory(null, clip, rate(8000), false);
+    history = syncClipHistory(history, clip, rate(8000), true);
+    for (const kbps of [8400, 8800, 9200]) {
+      history = syncClipHistory(history, clip, rate(kbps), true);
+    }
+    history = syncClipHistory(history, clip, rate(9200), false);
+    expect(history!.edits.past).toEqual([rate(8000)]);
+    expect(undo(history!.edits).present).toEqual(rate(8000));
   });
 });

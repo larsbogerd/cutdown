@@ -18,8 +18,10 @@ import {
   computeSplitPoint,
   createBatchTemplate,
   createDefaultSettings,
+  createMatchSourceSettings,
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
+  describeAutoBitrate,
   describeFix,
   describeQueueItem,
   describeSizeWarning,
@@ -30,6 +32,7 @@ import {
   formatBytesRange,
   formatClipLength,
   formatFps,
+  formatMbps,
   formatSizeUnderLimit,
   formatTimeLeft,
   formatTimecode,
@@ -41,6 +44,7 @@ import {
   isOverSizeLimit,
   joinPath,
   KNOWN_VIDEO_EXTENSIONS,
+  matchSourceFormat,
   normalizeTemplateAudio,
   parseTimecode,
   replaceFileExtension,
@@ -48,6 +52,9 @@ import {
   shortEncoderLabel,
   slideTrimRange,
   snapToFrameStart,
+  sourceFormat,
+  sourceVideoBitrate,
+  staysWithinSource,
   stripKnownVideoExtension,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
@@ -68,6 +75,7 @@ const mockMedia: MediaInfo = {
   durationSeconds: 300,
   sizeBytes: 1_250_000_000,
   format: "matroska,webm",
+  container: "mkv",
   bitrate: 33_000_000,
   video: {
     streamIndex: 0,
@@ -712,7 +720,7 @@ describe("export presets", () => {
         expect(
           applyPreset({ ...settings, audio }, preset.settings, true, mockMedia)
         ).toEqual({
-          ...preset.settings,
+          ...matchSourceFormat(preset.settings, mockMedia, null).settings,
           trimIn: settings.trimIn,
           trimOut: settings.trimOut,
           crop: settings.crop,
@@ -1099,7 +1107,7 @@ describe("file type and codec", () => {
     expect(proRes).toEqual({ ...settings, codec: "proRes", container: "mov" });
     expect(applyContainerChange(proRes, "mp4")).toEqual(settings);
     expect(applyCodecChange(proRes, "hevc")).toEqual({ ...mov, codec: "hevc" });
-    const editing = (await getAppBootstrap()).builtInPresets[4];
+    const editing = (await getAppBootstrap()).builtInPresets[5];
     expect(applyPreset(settings, editing.settings, true, mockMedia)).toEqual(proRes);
   });
 
@@ -1159,5 +1167,143 @@ describe("file type and codec", () => {
   it("names VP9 and its encoder", () => {
     expect(codecDisplayName("vp9")).toBe("VP9");
     expect(friendlyEncoderLabel("libvpx-vp9")).toBe("CPU (VP9)");
+  });
+});
+
+describe("matching the source format", () => {
+  const matching = createMatchSourceSettings();
+  const clip = (
+    container: ContainerFormat | null,
+    codec: string,
+    profile: string | null = null
+  ): MediaInfo => ({
+    ...mockMedia,
+    container,
+    video: { ...mockMedia.video, codec, profile },
+    audioTracks: [{ audioIndex: 0, bitrate: null }] as MediaInfo["audioTracks"],
+  });
+  const caps = (missing: string[] = []): HardwareCapabilities => ({
+    encoders: Object.fromEntries(
+      formats.encoders
+        .filter((name) => !missing.includes(name))
+        .map((name) => [name, { quality: false, main10: false, cbr: false, device: null }])
+    ),
+    toneMap: "unavailable",
+    version: "8.0",
+  });
+
+  it.each(formats.matching)("follows the table shared with Rust: $source", (row) => {
+    const { container, codec, profile } = row.source;
+    const media = clip(container as ContainerFormat | null, codec, profile);
+    expect(matchSourceFormat(matching, media, caps(row.missing))).toEqual({
+      settings: {
+        ...matching,
+        container: row.container,
+        codec: row.codec,
+        proResProfile: row.proResProfile ?? "standard",
+      },
+      note: row.note,
+    });
+  });
+
+  it("only touches settings that match the source", () => {
+    const media = clip("mov", "hevc");
+    const fixed = createDefaultSettings();
+    expect(matchSourceFormat(fixed, media, caps()).settings).toBe(fixed);
+    const { settings } = matchSourceFormat(matching, media, caps());
+    expect(settings).toMatchObject({ matchFormat: true, container: "mov", codec: "hevc" });
+    expect(matchSourceFormat(settings, media, caps()).settings).toBe(settings);
+  });
+
+  it("goes back to MP4 with H.264 without a clip", () => {
+    const { settings } = matchSourceFormat(matching, clip("mov", "prores", "HQ"), null);
+    expect(settings.codec).toBe("proRes");
+    expect(matchSourceFormat(settings, null, null)).toEqual({ settings: matching, note: null });
+  });
+
+  it("falls back when a setting rules out the clip's codec", () => {
+    const media = clip("mov", "hevc");
+    const hardwareOnly = caps(["libx265"]);
+    hardwareOnly.encoders.hevc_videotoolbox = {
+      quality: false, main10: true, cbr: true, device: null,
+    };
+    expect(matchSourceFormat(matching, media, hardwareOnly).settings.codec).toBe("hevc");
+    // Without the clip's bitrate, Match source needs a quality mode.
+    const unknown = { ...media, bitrate: null };
+    expect(matchSourceFormat(matching, unknown, hardwareOnly).settings.codec).toBe("h264");
+    const cpu = { ...matching, hardwareAcceleration: false };
+    expect(matchSourceFormat(cpu, media, hardwareOnly).settings.codec).toBe("h264");
+  });
+
+  it("stops matching when the user picks a file type or codec, or a fix does", () => {
+    const { settings } = matchSourceFormat(matching, clip("mov", "h264"), null);
+    expect(applyCodecChange(settings, "hevc").matchFormat).toBe(false);
+    expect(applyContainerChange(settings, "mkv").matchFormat).toBe(false);
+    const fix = (change: FixChange): ViabilityFix => ({
+      changes: [change], resultingViability: "green", slower: false,
+    });
+    expect(applyViabilityFix(settings, fix({ codec: "hevc" })).matchFormat).toBe(false);
+    expect(
+      applyViabilityFix(settings, fix({ fps: { num: 30, den: 1 } })).matchFormat
+    ).toBe(true);
+  });
+
+  it("resolves presets for the open clip", () => {
+    const media = clip("webm", "vp9");
+    const next = applyPreset(createDefaultSettings(), matching, true, media, caps());
+    expect(next).toEqual({ ...matching, container: "webm", codec: "vp9" });
+    // Bulk templates keep the choice, and every file then gets its own format.
+    expect(createBatchTemplate(next, media).matchFormat).toBe(true);
+  });
+
+  it("marks only values the clip really has as its own", () => {
+    expect(sourceFormat(null)).toEqual({ container: null, codec: null, proResProfile: null });
+    expect(sourceFormat(clip("mov", "prores", "LT"))).toEqual({
+      container: "mov", codec: "proRes", proResProfile: "lt",
+    });
+    expect(sourceFormat(clip("mov", "prores", "4444")).proResProfile).toBeNull();
+    expect(sourceFormat(clip("mov", "h264", "High")).proResProfile).toBeNull();
+    expect(sourceFormat(clip(null, "mpeg2video"))).toEqual({
+      container: null, codec: null, proResProfile: null,
+    });
+  });
+});
+
+describe("Match source size", () => {
+  const media: MediaInfo = {
+    ...mockMedia,
+    bitrate: 10_000_000,
+    audioTracks: [{ audioIndex: 0, bitrate: 200_000 }] as MediaInfo["audioTracks"],
+  };
+  const estimate = (bytes: number, max?: number) =>
+    ({ durationSeconds: 8, estimatedBytes: bytes, estimatedBytesMax: max }) as ExportEstimate;
+
+  it("reads the clip's video bitrate without its audio", () => {
+    expect(sourceVideoBitrate(media)).toBe(9_800_000);
+    expect(sourceVideoBitrate({ ...media, bitrate: null })).toBeNull();
+    expect(sourceVideoBitrate({ ...media, bitrate: 150_000 })).toBeNull();
+  });
+
+  it("promises to stay within the source only when that is certain", () => {
+    expect(staysWithinSource(null, null)).toBe(true);
+    expect(staysWithinSource(media, null)).toBe(true);
+    expect(staysWithinSource(media, estimate(6_000_000, 9_900_000))).toBe(true);
+    // A larger resolution needs more data than the source has.
+    expect(staysWithinSource(media, estimate(6_000_000, 10_100_000))).toBe(false);
+    expect(staysWithinSource(media, estimate(10_100_000))).toBe(false);
+    expect(staysWithinSource({ ...media, bitrate: null }, null)).toBe(false);
+  });
+
+  it("labels bitrates without needless decimals", () => {
+    expect(formatMbps(12_000_000)).toBe("12 Mbps");
+    expect(formatMbps(9_215_000)).toBe("9.2 Mbps");
+    expect(formatMbps(999_900)).toBe("1 Mbps");
+    expect(formatMbps(640_000)).toBe("640 kbps");
+    const rate = (videoBps: number | null, maxVideoBps: number | null = null) =>
+      describeAutoBitrate({ videoBps, maxVideoBps } as ExportEstimate);
+    expect(rate(10_500_000)).toBe("Auto (10.5 Mbps)");
+    expect(rate(null, 9_215_000)).toBe("Auto (up to 9.2 Mbps)");
+    expect(rate(null)).toBe("Auto");
+    expect(describeAutoBitrate(null)).toBe("Auto");
   });
 });

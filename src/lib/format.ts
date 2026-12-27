@@ -9,6 +9,7 @@ import type {
   HardwareCapabilities,
   MediaInfo,
   PreviewSession,
+  ProResProfile,
   QueueItemView,
   Rational,
   Resolution,
@@ -202,6 +203,18 @@ export function formatBitrate(bps: number): string {
     return `${Math.round(safe / 1_000)} kbps`;
   }
   return `${(safe / 1_000_000).toFixed(1)} Mbps`;
+}
+
+/** Short form for labels: "12 Mbps", "9.2 Mbps", "640 kbps". */
+export function formatMbps(bps: number): string {
+  return bps < 999_500 ? formatBitrate(bps) : `${Number((bps / 1e6).toFixed(1))} Mbps`;
+}
+
+/** The automatic video bitrate, for example "Auto (up to 9.2 Mbps)". */
+export function describeAutoBitrate(estimate: ExportEstimate | null): string {
+  if (estimate?.videoBps) return `Auto (${formatMbps(estimate.videoBps)})`;
+  if (estimate?.maxVideoBps) return `Auto (up to ${formatMbps(estimate.maxVideoBps)})`;
+  return "Auto";
 }
 
 export function rationalToNumber(r: Rational): number {
@@ -767,7 +780,12 @@ export function codecUnavailableReason(
     if (!support) return false;
     if (proRes) return true;
     if (hdr && !support.main10) return false;
-    return !("quality" in rateControl) || support.quality;
+    if (!("quality" in rateControl) || support.quality) return true;
+    // Match source sets a bitrate instead, if it knows the clip's own.
+    return (
+      rateControl.quality === "matchSource" &&
+      (!media || sourceVideoBitrate(media) !== null)
+    );
   });
   if (!hardware) return "unavailable";
   return cpuOnly ? "CPU encoder unavailable" : null;
@@ -793,7 +811,7 @@ export function applyCodecChange(
   capabilities: HardwareCapabilities | null = null,
   media: MediaInfo | null = null
 ): ExportSettings {
-  const next = { ...settings, codec };
+  const next = { ...settings, codec, matchFormat: false };
   return codecUnavailableReason(next, capabilities, media) ? settings : next;
 }
 
@@ -809,7 +827,7 @@ export function applyContainerChange(
   const codec = available(settings.codec)
     ? settings.codec
     : CONTAINER_CODECS[container].find(available);
-  return codec ? { ...settings, container, codec } : settings;
+  return codec ? { ...settings, container, codec, matchFormat: false } : settings;
 }
 
 export function codecSwitchNote(
@@ -832,14 +850,109 @@ export function normalizeSavedFormat(settings: ExportSettings): ExportSettings {
   return { ...settings, container: fallback };
 }
 
+const SOURCE_CODECS: Record<string, VideoCodec> = {
+  h264: "h264",
+  hevc: "hevc",
+  av1: "av1",
+  vp9: "vp9",
+  prores: "proRes",
+};
+const SOURCE_PROFILES: Record<string, ProResProfile> = {
+  Proxy: "proxy",
+  LT: "lt",
+  Standard: "standard",
+  HQ: "hq",
+};
+const CODEC_NOTE =
+  "Cutdown can't export this clip's codec, so it uses MP4 with H.264 instead.";
+const PRO_RES_4444_NOTE =
+  "ProRes 4444 clips are exported as 422 HQ, without transparency.";
+
+/** What the clip itself uses, where Cutdown can write the same. */
+export function sourceFormat(media: MediaInfo | null): {
+  container: ContainerFormat | null;
+  codec: VideoCodec | null;
+  proResProfile: ProResProfile | null;
+} {
+  const codec = SOURCE_CODECS[media?.video.codec ?? ""] ?? null;
+  return {
+    container: media?.container ?? null,
+    codec,
+    proResProfile:
+      (codec === "proRes" && SOURCE_PROFILES[media?.video.profile ?? ""]) || null,
+  };
+}
+
+/**
+ * Fill in the format of this clip for settings that match their source. Mirrors
+ * match_source_format in match_source.rs, and both are tested against formats.json.
+ * Returns the same object when nothing changes.
+ */
+export function matchSourceFormat(
+  settings: ExportSettings,
+  media: MediaInfo | null,
+  capabilities: HardwareCapabilities | null
+): { settings: ExportSettings; note: string | null } {
+  if (!settings.matchFormat) return { settings, note: null };
+  let matched: ExportSettings = {
+    ...settings,
+    codec: "h264",
+    container: "mp4",
+    proResProfile: "standard",
+  };
+  let note = media && CODEC_NOTE;
+  const source = sourceFormat(media);
+  if (media && source.codec) {
+    const own = normalizeSavedFormat({
+      ...matched,
+      codec: source.codec,
+      container: source.container ?? "mp4",
+    });
+    if (!codecUnavailableReason(own, capabilities, media)) {
+      matched = own;
+      note = null;
+    }
+  }
+  if (media && matched.codec === "proRes") {
+    const is4444 = ["4444", "XQ"].includes(media.video.profile ?? "");
+    if (is4444) note = PRO_RES_4444_NOTE;
+    matched.proResProfile = is4444 ? "hq" : (source.proResProfile ?? "standard");
+  }
+  const same =
+    matched.codec === settings.codec &&
+    matched.container === settings.container &&
+    matched.proResProfile === settings.proResProfile;
+  return { settings: same ? settings : matched, note };
+}
+
+/** Same as SourceRate in planner.rs. Null when the bitrate is missing or implausible. */
+export function sourceVideoBitrate(media: MediaInfo): number | null {
+  const audio = media.audioTracks.reduce((sum, track) => sum + (track.bitrate ?? 0), 0);
+  const video = (media.bitrate ?? 0) - audio;
+  return video > 0 ? video : null;
+}
+
+/** Whether a Match source export of this range is sure to be no larger than the source. */
+export function staysWithinSource(
+  media: MediaInfo | null,
+  estimate: ExportEstimate | null
+): boolean {
+  if (!media) return true;
+  if (!media.bitrate || sourceVideoBitrate(media) === null) return false;
+  if (!estimate) return true;
+  const largest = estimate.estimatedBytesMax ?? estimate.estimatedBytes;
+  return largest <= (media.bitrate * estimate.durationSeconds) / 8;
+}
+
 export function applyPreset(
   current: ExportSettings,
   preset: ExportSettings,
   builtIn: boolean,
   media: MediaInfo | null,
+  capabilities: HardwareCapabilities | null = null,
   preview?: PreviewSession | null
 ): ExportSettings {
-  return {
+  const next: ExportSettings = {
     ...normalizeSavedFormat(preset),
     trimIn: current.trimIn,
     trimOut: current.trimOut,
@@ -853,6 +966,7 @@ export function applyPreset(
         ? current.rateControl
         : preset.rateControl,
   };
+  return matchSourceFormat(next, media, capabilities).settings;
 }
 
 /**
@@ -871,6 +985,7 @@ export function applyViabilityFix(
       }
     } else if ("codec" in change) {
       next.codec = change.codec;
+      next.matchFormat = false;
     } else if ("resolution" in change) {
       next.resolution = { custom: change.resolution };
     } else {
@@ -1160,6 +1275,7 @@ export function describeQueueItem(view: QueueItemView): string[] {
       balanced: "Balanced quality",
       high: "High quality",
       nearLossless: "Near-lossless",
+      matchSource: "Match source",
     }[settings.rateControl.quality];
   }
   return [dimensions, codecDisplayName(settings.codec), rate].filter(
@@ -1177,6 +1293,7 @@ export function createDefaultSettings(): ExportSettings {
     codec: "h264",
     container: "mp4",
     proResProfile: "standard",
+    matchFormat: false,
     rateControl: { quality: "balanced" },
     hdrHandling: "matchSource",
     audio: {
@@ -1190,6 +1307,15 @@ export function createDefaultSettings(): ExportSettings {
       },
     },
     hardwareAcceleration: true,
+  };
+}
+
+/** The built-in Match source preset, which new clips start with. */
+export function createMatchSourceSettings(): ExportSettings {
+  return {
+    ...createDefaultSettings(),
+    matchFormat: true,
+    rateControl: { quality: "matchSource" },
   };
 }
 

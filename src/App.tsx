@@ -2,12 +2,14 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRe
 import { resolvePlaybackStart } from "./lib/playback";
 import { playExportSound } from "./lib/exportSound";
 import {
+  mapSettings,
   syncClipHistory,
   redo,
   undo,
   type ClipHistory,
   type PresetSelection,
 } from "./lib/history";
+import { INITIAL_RATE_MEMORY, rememberRate } from "./lib/rateMemory";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -37,7 +39,7 @@ import {
   computeCroppedOutputResolution,
   computeSplitPoint,
   createBatchTemplate,
-  createDefaultSettings,
+  createMatchSourceSettings,
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
   fileNameFromPath,
@@ -48,6 +50,7 @@ import {
   isAspectRatioMismatch,
   isOverSizeLimit,
   joinPath,
+  matchSourceFormat,
   normalizeSavedFormat,
   rationalToNumber,
   snapEvenFloor,
@@ -100,7 +103,13 @@ import {
   useUpdaterState,
 } from "./lib/updater";
 import { ShortcutsModal } from "./components/ShortcutsModal";
-import { allowsMenuAction, hasUnsavedClipEdits, opensShortcuts } from "./lib/clipActions";
+import {
+  allowsMenuAction,
+  hasUnsavedClipEdits,
+  newClipSettings,
+  opensShortcuts,
+  withoutClipEdits,
+} from "./lib/clipActions";
 import { Banner, Button, Dialog } from "./components/controls";
 import { TopBar } from "./components/TopBar";
 import { changePreviewVolume, loadPreviewAudio, savePreviewAudio, togglePreviewMute } from "./lib/previewAudio";
@@ -192,8 +201,20 @@ export default function App() {
 
   // Export settings, estimate & output path
   const [settings, setSettings] = useState<ExportSettings>(
-    createDefaultSettings
+    createMatchSourceSettings
   );
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const activePresetRef = useRef(activePreset);
+  activePresetRef.current = activePreset;
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
+  const mediaRef = useRef(media);
+  mediaRef.current = media;
+  // Derived while rendering, so that it also follows Undo, presets and queue items.
+  const [storedRates, setStoredRates] = useState(INITIAL_RATE_MEMORY);
+  const rateMemory = rememberRate(storedRates, settings.rateControl);
+  if (rateMemory !== storedRates) setStoredRates(rateMemory);
   // Tracks the user's chosen uncropped base resolution so clip-specific crops
   // never overwrite presets, subsequent clips, or batch templates.
   const baseResolutionRef = useRef<Resolution>("matchSource");
@@ -222,6 +243,18 @@ export default function App() {
     activePreset,
     editDragging,
   ]);
+
+  // The encoder check may finish after the clip has opened. That can change which
+  // format matches the clip, but it isn't an edit to undo.
+  useLayoutEffect(() => {
+    const match = (value: ExportSettings) =>
+      matchSourceFormat(value, media, capabilities).settings;
+    if (historyRef.current) {
+      const { clip, edits } = historyRef.current;
+      historyRef.current = { clip, edits: mapSettings(edits, match) };
+    }
+    setSettings(match);
+  }, [media, capabilities]);
 
   const restoreEdit = useCallback((action: "undo" | "redo") => {
     const history = historyRef.current;
@@ -540,6 +573,7 @@ export default function App() {
         setFormatNote(null);
         setEditingQueueItemId(queueItemId);
 
+        let nextSettings: ExportSettings;
         if (overrideSettings) {
           setActivePreset(null);
           baseResolutionRef.current = deriveBaseResolutionFromCropped(
@@ -547,30 +581,23 @@ export default function App() {
             overrideSettings.crop,
             probed
           );
+          nextSettings = matchSourceFormat(
+            normalizeSavedFormat(overrideSettings),
+            probed,
+            capabilitiesRef.current
+          ).settings;
+        } else {
+          const next = newClipSettings(
+            settingsRef.current,
+            baseResolutionRef.current,
+            activePresetRef.current,
+            probed,
+            capabilitiesRef.current
+          );
+          setActivePreset(next.activePreset);
+          baseResolutionRef.current = next.baseResolution;
+          nextSettings = next.settings;
         }
-
-        const nextSettings: ExportSettings = overrideSettings
-          ? normalizeSavedFormat(overrideSettings)
-          : {
-              ...settings,
-              trimIn: 0,
-              trimOut: null,
-              crop: null,
-              resolution: baseResolutionRef.current,
-              audio:
-                settings.audio === "mute"
-                  ? "mute"
-                  : {
-                      tracks: {
-                        ...settings.audio.tracks,
-                        trackMode:
-                          settings.audio.tracks.trackMode === "all"
-                            ? "all"
-                            : "first",
-                        audioIndices: [],
-                      },
-                    },
-            };
 
         savedEdits.current = nextSettings;
         setSettings(nextSettings);
@@ -623,7 +650,7 @@ export default function App() {
         setClipLoadError(norm.summary);
       }
     },
-    [appSettings, settings]
+    [appSettings]
   );
 
   // Automatic proxy fallback when WebView fails to decode a non-proxy stream (H11)
@@ -691,24 +718,7 @@ export default function App() {
     setOutputFileStem("");
     setOutputFolder("");
     setSplitModalOpen(false);
-    setSettings((prev) => ({
-      ...prev,
-      trimIn: 0,
-      trimOut: null,
-      crop: null,
-      resolution: baseResolutionRef.current,
-      audio:
-        prev.audio === "mute"
-          ? "mute"
-          : {
-              tracks: {
-                ...prev.audio.tracks,
-                trackMode:
-                  prev.audio.tracks.trackMode === "all" ? "all" : "first",
-                audioIndices: [],
-              },
-            },
-    }));
+    setSettings((prev) => withoutClipEdits(prev, baseResolutionRef.current));
   }, [exporting]);
 
   const handleCloseClip = useCallback(() => {
@@ -770,10 +780,6 @@ export default function App() {
   }, [playing, shuttleRate, media, preview?.ready]);
 
   // Native OS drag-and-drop routing
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-  const mediaRef = useRef(media);
-  mediaRef.current = media;
   const queueExpandedRef = useRef(queueExpanded);
   queueExpandedRef.current = queueExpanded;
   const requestLoad = (...args: Parameters<typeof loadClip>) =>
@@ -863,10 +869,15 @@ export default function App() {
     });
   }, [requestChange, loadClip]);
 
-  const handleSettingsChange = useCallback((next: ExportSettings) => {
+  const handleSettingsChange = useCallback((edited: ExportSettings) => {
     const previous = settingsRef.current;
+    // Turning off hardware acceleration, for example, can rule out the clip's codec.
+    const next = matchSourceFormat(
+      edited, mediaRef.current, capabilitiesRef.current
+    ).settings;
     if (next.container !== previous.container || next.codec !== previous.codec) {
-      setFormatNote(codecSwitchNote(previous, next));
+      // The inspector explains a matched format itself.
+      setFormatNote(next.matchFormat ? null : codecSwitchNote(previous, next));
     }
     if (next.resolution !== previous.resolution) {
       baseResolutionRef.current = next.resolution;
@@ -1443,7 +1454,7 @@ export default function App() {
     setCustomCropAspectRatio(null);
     setFormatNote(null);
     setActivePreset({ name: preset.name, builtIn });
-    setSettings((prev) => applyPreset(prev, preset.settings, builtIn, media, preview));
+    setSettings((prev) => applyPreset(prev, preset.settings, builtIn, media, capabilities, preview));
   };
 
   const handleSavePreset = async (name: string) => {
@@ -1489,7 +1500,9 @@ export default function App() {
     if (estimating || !estimate?.fixes.includes(fix)) return;
     const prev = settings;
     // One update for all changes, so one Undo step takes them all back.
-    const next = applyViabilityFix(prev, fix);
+    const next = matchSourceFormat(
+      applyViabilityFix(prev, fix), media, capabilities
+    ).settings;
     if (next.codec !== prev.codec) setFormatNote(null);
     if (next.resolution !== prev.resolution) {
       baseResolutionRef.current = deriveBaseResolutionFromCropped(
@@ -2115,6 +2128,7 @@ export default function App() {
         <ExportInspector
           media={media}
           settings={settings}
+          rateMemory={rateMemory}
           estimate={estimate}
           estimateError={estimateError}
           estimating={estimating}
@@ -2135,6 +2149,7 @@ export default function App() {
           lastExportError={lastExportError}
           editingQueueItemId={editingQueueItemId}
           onSettingsChange={handleSettingsChange}
+          onEditDrag={setEditDragging}
           onCustomResolutionCommit={handleCustomResolutionCommit}
           onToggleAspectRatioLock={() => setAspectRatioLocked((v) => !v)}
           onSelectPreset={handleSelectPreset}

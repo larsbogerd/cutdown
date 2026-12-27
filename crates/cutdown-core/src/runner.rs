@@ -187,7 +187,7 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         }
         Err(CutdownError::infeasible())
     }
-    // None means the output exceeded the limit and the next attempt has been replanned.
+    // None means the output is too large and the next attempt has been replanned.
     async fn attempt(
         &mut self,
         plan: &mut ExportPlan,
@@ -218,6 +218,14 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
                 plan.use_software(caps)?;
             } else {
                 plan.backoff(size, video)?;
+            }
+            return Ok(None);
+        }
+        if plan.outgrew_source(size) && self.attempt < 3 {
+            if caps.supports(plan.codec().software_encoder()) {
+                plan.use_software(caps)?;
+            } else {
+                plan.backoff(size, self.video_bytes(part).await?)?;
             }
             return Ok(None);
         }

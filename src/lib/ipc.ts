@@ -23,7 +23,7 @@ import type {
   QueueItemView,
   QueueStateEvent,
 } from "../types/ipc";
-import { createDefaultSettings } from "./format";
+import { createDefaultSettings, createMatchSourceSettings } from "./format";
 
 export function isTauriEnvironment(): boolean {
   return (
@@ -100,6 +100,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
     checkUpdatesOnLaunch: true,
   },
   builtInPresets: [
+    { name: "Match source", settings: createMatchSourceSettings() },
     { name: "Everyday sharing", settings: createDefaultSettings() },
     {
       name: "Smaller MP4",
