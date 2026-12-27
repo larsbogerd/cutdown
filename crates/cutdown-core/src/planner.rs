@@ -433,12 +433,19 @@ fn rate_mode(s: &ExportSettings) -> RateControl {
         s.rate_control
     }
 }
-fn preserves_hdr(m: &MediaInfo, s: &ExportSettings) -> bool {
-    m.video.is_hdr && s.hdr_handling != HdrHandling::ToneMapSdr && s.codec != VideoCodec::H264
+fn preserves_hdr(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> bool {
+    if !m.video.is_hdr || s.hdr_handling == HdrHandling::ToneMapSdr || s.codec == VideoCodec::H264 {
+        return false;
+    }
+    // Some static FFmpeg builds compile libvpx-vp9 without 10-bit support; avoid tagging 8-bit frames as HDR.
+    if s.codec == VideoCodec::Vp9 && caps.encoders.get("libvpx-vp9").is_some_and(|e| !e.main10) {
+        return false;
+    }
+    true
 }
 /// Whether this FFmpeg can write the chosen codec and container at all.
 pub(crate) fn can_encode(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> bool {
-    let hdr = preserves_hdr(m, s);
+    let hdr = preserves_hdr(m, s, caps);
     let has_audio = match &s.audio {
         AudioSelection::Mute => false,
         AudioSelection::Tracks {
@@ -516,7 +523,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let container = s.codec.container(s.container);
     let mode = rate_mode(s);
     let match_source = mode == RateControl::Quality(QualityStop::MatchSource);
-    let preserve_hdr = preserves_hdr(m, s);
+    let preserve_hdr = preserves_hdr(m, s, caps);
     if m.video.is_hdr && !preserve_hdr {
         if caps.tone_map == ToneMapStrategy::Unavailable {
             return Err(CutdownError::new(
@@ -525,6 +532,11 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         }
         if s.codec == VideoCodec::H264 {
             notes.push("H.264 is 8-bit. HDR will be tone-mapped to SDR.".into());
+        } else if s.codec == VideoCodec::Vp9 && s.hdr_handling != HdrHandling::ToneMapSdr {
+            notes.push(
+                "This FFmpeg build's VP9 encoder is 8-bit only. HDR will be tone-mapped to SDR."
+                    .into(),
+            );
         }
     }
     let target = match mode {
