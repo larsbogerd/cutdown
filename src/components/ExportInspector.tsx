@@ -13,7 +13,7 @@ import type {
   ProResProfile,
   QualityStop,
   Rational,
-  ViabilitySuggestion,
+  ViabilityFix,
   VideoCodec,
 } from "../types/ipc";
 import {
@@ -22,12 +22,13 @@ import {
   buildOutputFileName,
   codecDisplayName,
   cropToDisplayDimensions,
+  describeFix,
+  describeSizeWarning,
   fileNameFromPath,
   formatBitrate,
   formatBytes,
   formatBytesMax,
   formatBytesRange,
-  formatDurationCompactClock,
   formatDurationShort,
   formatFps,
   formatSizeUnderLimit,
@@ -39,7 +40,6 @@ import {
   shortEncoderLabel,
   snapEvenFloor,
   snapEvenRound,
-  suggestionLabel,
 } from "../lib/format";
 import {
   Button,
@@ -84,7 +84,7 @@ interface ExportInspectorProps {
   onSelectPreset: (preset: Preset) => void;
   onSavePreset: (name: string) => void;
   onDeletePreset: (name: string) => void;
-  onApplySuggestion: (suggestion: ViabilitySuggestion) => void;
+  onApplyFix: (fix: ViabilityFix) => void;
   onToggleSoloAudio: (audioIndex: number) => void;
   onOutputFileStemChange: (stem: string) => void;
   onBrowseOutputFolder: () => void;
@@ -192,7 +192,7 @@ export function ExportInspector({
   onSelectPreset,
   onSavePreset,
   onDeletePreset,
-  onApplySuggestion,
+  onApplyFix,
   onToggleSoloAudio,
   onOutputFileStemChange,
   onBrowseOutputFolder,
@@ -677,20 +677,20 @@ export function ExportInspector({
                     </Select>
                   </Row>
 
-                  {media && estimate && (
-                    <SizeAdvice
-                      estimate={estimate}
-                      targetMb={settings.rateControl.fitToSize.targetMb}
-                      onApplySuggestion={onApplySuggestion}
-                    />
-                  )}
-
                   <CheckField
                     label="Best quality, slower export"
                     hint="Uses the CPU. Helps at tight limits."
                     checked={settings.rateControl.fitToSize.maxQuality}
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
+
+                  {media && estimate && (
+                    <SizeAdvice
+                      estimate={estimate}
+                      targetMb={settings.rateControl.fitToSize.targetMb}
+                      onApplyFix={onApplyFix}
+                    />
+                  )}
                 </>
               )}
 
@@ -1363,11 +1363,11 @@ function ExportingBar({
 function SizeAdvice({
   estimate,
   targetMb,
-  onApplySuggestion,
+  onApplyFix,
 }: {
   estimate: ExportEstimate;
   targetMb: number;
-  onApplySuggestion: (s: ViabilitySuggestion) => void;
+  onApplyFix: (fix: ViabilityFix) => void;
 }) {
   if (estimate.viability === "green") {
     return (
@@ -1378,26 +1378,27 @@ function SizeAdvice({
     );
   }
 
-  const isRed = estimate.viability === "red";
-  const sharpLength = estimate.maxRecommendedSeconds
-    ? formatDurationCompactClock(estimate.maxRecommendedSeconds)
-    : null;
-
+  const { message, hint } = describeSizeWarning(estimate, targetMb);
   return (
     <div className="space-y-2">
-      <Notice tone={isRed ? "error" : "warn"}>
-        {isRed
-          ? `This part is too long for ${targetMb} MB.`
-          : "This may look soft."}
-        {sharpLength && ` Up to ${sharpLength} looks sharp with these settings.`}
+      <Notice tone={estimate.viability === "red" ? "error" : "warn"}>
+        <p>{message}</p>
+        {hint && <p>{hint}</p>}
       </Notice>
-      {estimate.suggestions.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {estimate.suggestions.map((s) => {
-            const label = suggestionLabel(s);
+      {estimate.fixes.length > 0 && (
+        <div className="space-y-1">
+          {estimate.fixes.map((fix) => {
+            const { action, tradeOff } = describeFix(fix, estimate);
             return (
-              <Button key={label} onClick={() => onApplySuggestion(s)}>
-                {label}
+              <Button
+                key={action}
+                className="w-full h-auto! min-h-7 py-1 justify-between! gap-3!"
+                onClick={() => onApplyFix(fix)}
+              >
+                <span>{action}</span>
+                <span className="min-w-0 whitespace-normal text-right text-note text-ink-2">
+                  {tradeOff}
+                </span>
               </Button>
             );
           })}

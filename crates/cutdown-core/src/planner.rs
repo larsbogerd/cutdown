@@ -1,6 +1,7 @@
 //! Pure planning. Times are rounded to FFmpeg's microsecond time base once.
 //! Rate decisions use integer ratios until the final division.
 mod command;
+mod fixes;
 use crate::{probe::HdrFormat, *};
 pub(crate) use command::quality_args;
 use std::{collections::HashSet, path::PathBuf};
@@ -396,7 +397,8 @@ pub fn estimate_export(
     s: &ExportSettings,
     caps: &HardwareCapabilities,
 ) -> Result<ExportEstimate> {
-    Ok(resolve(media, s, caps)?.estimate)
+    let plan = resolve(media, s, caps)?;
+    Ok(fixes::advise(plan, media, s, caps))
 }
 pub fn plan_export(
     media: &MediaInfo,
@@ -492,7 +494,8 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let encoder = choose_encoder(s, caps, preserve_hdr, mode)?;
     let device = caps.encoders[&encoder].device.clone();
     let pixels = dimensions.width as f64 * dimensions.height as f64 * fps.as_f64();
-    let bpp = target.map(|_| remaining as f64 * 8.0 / duration / pixels);
+    let moving = moving_pixels(m, dimensions, fps);
+    let bpp = target.map(|_| remaining as f64 * 8.0 / duration / moving);
     let estimate = ExportEstimate {
         dimensions,
         fps,
@@ -507,8 +510,9 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         target_bytes: target,
         bits_per_pixel: bpp,
         viability: ViabilityLevel::Green,
-        max_recommended_seconds: None,
-        suggestions: vec![],
+        fixes: vec![],
+        longest_fitting_seconds: None,
+        smallest_limit_mb: None,
         notes,
     };
     let needs_scale = crop.map_or((m.video.crop_width, m.video.crop_height), |r| {
@@ -570,7 +574,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         ceiling: None,
         quality_cap: None,
     };
-    if let Some(t) = target {
+    if target.is_some() {
         let two_pass = matches!(
             mode,
             RateControl::FitToSize {
@@ -619,11 +623,11 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 _ => {}
             }
         }
-        // Viability depends on the budget alone, so tight limits ignore the ceiling.
-        classify(&mut plan, pixels, t, overhead);
-        if let Some(source) = &source {
-            let ceiling = source.fit_ceiling(m, crop, dimensions, fps, s.codec);
-            plan.ceiling = Some(ceiling);
+        plan.ceiling = source
+            .as_ref()
+            .map(|source| source.fit_ceiling(m, crop, dimensions, fps, s.codec));
+        classify(&mut plan, moving);
+        if let Some(ceiling) = plan.ceiling {
             if ceiling < plan.floor {
                 plan.floor = ceiling / 2;
             }
@@ -642,7 +646,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             // One pass missed the requested bitrate by up to 39%.
             plan.passes = 2;
         }
-        let (_, sharp) = bitrate_bounds(s.codec, pixels);
+        let (_, sharp) = bitrate_bounds(s.codec, moving);
         if (bps as f64) < sharp {
             plan.estimate.viability = ViabilityLevel::Amber;
             plan.estimate.notes.push(format!(
@@ -712,6 +716,18 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     Ok(plan)
 }
 
+/// Variable frame rate clips report a nominal rate far above the real one.
+fn average_fps(m: &MediaInfo) -> f64 {
+    Some(m.video.avg_frame_rate.as_f64())
+        .filter(|&fps| fps > 0.0)
+        .unwrap_or(m.video.nominal_fps().as_f64())
+}
+/// Output pixels per second that need bitrate. Going above the source's real
+/// frame rate only repeats frames, which cost almost nothing.
+fn moving_pixels(m: &MediaInfo, d: Dimensions, fps: Rational) -> f64 {
+    f64::from(d.width) * f64::from(d.height) * fps.as_f64().min(average_fps(m))
+}
+
 /// What the probe says about the source's own bitrate.
 struct SourceRate {
     total_bps: f64,
@@ -768,13 +784,8 @@ impl SourceRate {
         } else {
             resize
         };
-        // Variable frame rate clips report a nominal rate far above the real one.
-        // Matching it only repeats frames, which cost almost nothing.
-        let nominal = v.nominal_fps();
-        let average = Some(v.avg_frame_rate.as_f64())
-            .filter(|&fps| fps > 0.0)
-            .unwrap_or(nominal.as_f64());
-        let cadence = if fps == nominal {
+        let average = average_fps(m);
+        let cadence = if fps == v.nominal_fps() {
             1.0
         } else {
             fps.as_f64() / average
@@ -789,7 +800,7 @@ impl SourceRate {
             multiple *= 1.5;
         }
         let matched = self.video_bps * kept * resize * cadence;
-        let pixels = output_area * fps.as_f64().min(average);
+        let pixels = moving_pixels(m, output, fps);
         (matched * multiple)
             .min(matched.max(pixels * enough_bpp))
             // Hardware rate control is unreliable below this rate.
@@ -868,7 +879,9 @@ fn bloat_note(source: &SourceRate, source_bytes: f64, smaller: Option<QualitySto
 fn bitrate_bounds(codec: VideoCodec, pixels: f64) -> (f64, f64) {
     let (min_bpp, sharp_bpp, minimum) = match codec {
         VideoCodec::H264 => (0.008, 0.06, 180000.0_f64),
-        VideoCodec::Hevc | VideoCodec::Vp9 => (0.005, 0.04, 120000.0),
+        // At 0.038 bpp, HEVC scored 85 VMAF on 1080p60 gameplay. H.264 at 0.06 scored 76.
+        VideoCodec::Hevc => (0.005, 0.036, 120000.0),
+        VideoCodec::Vp9 => (0.005, 0.04, 120000.0),
         _ => (0.004, 0.03, 96000.0),
     };
     (
@@ -877,60 +890,19 @@ fn bitrate_bounds(codec: VideoCodec, pixels: f64) -> (f64, f64) {
     )
 }
 
-fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
+/// Needs the ceiling. A budget that reaches it already looks as good as the source.
+fn classify(plan: &mut ExportPlan, pixels: f64) {
     let (floor, sharp) = bitrate_bounds(plan.codec, pixels);
     plan.floor = floor.ceil() as u64;
-    let rate = sharp * 1000.0 / plan.retained_per_mille() as f64
-        + overhead as f64 * 8.0
-        + plan.estimate.audio_bps.iter().sum::<u64>() as f64;
-    let b = plan.budget_bitrate();
-    let e = &mut plan.estimate;
-    let max_seconds = t.saturating_sub(8193) as f64 * 8.0 / rate;
-    e.max_recommended_seconds = Some(max_seconds);
-    if b < plan.floor {
-        e.viability = ViabilityLevel::Red;
-    } else if (b as f64) < sharp {
-        e.viability = ViabilityLevel::Amber;
-    } else {
-        return;
-    }
-    let d = e.dimensions;
-    let short = d.width.min(d.height);
-    if short > 360 {
-        let limit = if short > 720 { 720 } else { 360 };
-        let scale = |n: u32| ((n * limit / short) & !1).max(2);
-        e.suggestions
-            .push(ViabilitySuggestion::DropResolution(Dimensions {
-                width: scale(d.width),
-                height: scale(d.height),
-            }));
-    }
-    if e.fps.as_f64() > 30.0 {
-        // Above 30 fps doubling the denominator always fits in u32.
-        let (mut a, mut b) = (e.fps.num, e.fps.den * 2);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        e.suggestions.push(ViabilitySuggestion::DropFps(Rational {
-            num: e.fps.num / a,
-            den: e.fps.den * 2 / a,
-        }));
-    }
-    for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
-        if plan.codec == VideoCodec::H264
-            || matches!(plan.codec, VideoCodec::Hevc | VideoCodec::Vp9) && codec == VideoCodec::Av1
-        {
-            e.suggestions.push(ViabilitySuggestion::SwitchCodec(codec));
-        }
-    }
-    if max_seconds > 0.0 {
-        e.suggestions
-            .push(ViabilitySuggestion::TrimUnderSeconds(max_seconds));
-    }
-    let limit = ((8193.0 + rate * e.duration_seconds / 8.0) / 1e6).ceil() as u64;
-    e.suggestions.push(ViabilitySuggestion::RaiseLimitMb(
-        limit.max(t / 1_000_000 + 1),
-    ));
+    let budget = plan.budget_bitrate();
+    plan.estimate.viability =
+        if budget as f64 >= sharp || plan.ceiling.is_some_and(|ceiling| budget >= ceiling) {
+            ViabilityLevel::Green
+        } else if budget < plan.floor {
+            ViabilityLevel::Red
+        } else {
+            ViabilityLevel::Amber
+        };
 }
 
 #[cfg(test)]

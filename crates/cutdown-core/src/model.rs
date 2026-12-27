@@ -242,14 +242,38 @@ pub enum ViabilityLevel {
     Amber,
     Red,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One setting a fix changes. Applying it leaves every other setting alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum ViabilitySuggestion {
-    DropResolution(Dimensions),
-    DropFps(Rational),
-    SwitchCodec(VideoCodec),
-    TrimUnderSeconds(f64),
-    RaiseLimitMb(u64),
+pub enum FixChange {
+    Codec(VideoCodec),
+    Resolution(Dimensions),
+    Fps(Rational),
+    /// Mix the separate audio tracks into one.
+    MixAudio,
+}
+impl FixChange {
+    pub fn apply(self, settings: &mut ExportSettings) {
+        match self {
+            Self::Codec(codec) => settings.codec = codec,
+            Self::Resolution(size) => settings.resolution = Resolution::Custom(size),
+            Self::Fps(fps) => settings.fps = Fps::Custom(fps),
+            Self::MixAudio => {
+                if let AudioSelection::Tracks { mix_down, .. } = &mut settings.audio {
+                    *mix_down = true;
+                }
+            }
+        }
+    }
+}
+/// A fix the planner has already tried. Its changes belong together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViabilityFix {
+    pub changes: Vec<FixChange>,
+    pub resulting_viability: ViabilityLevel,
+    /// Moves the export to a slower encoder.
+    pub slower: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,8 +293,12 @@ pub struct ExportEstimate {
     pub target_bytes: Option<u64>,
     pub bits_per_pixel: Option<f64>,
     pub viability: ViabilityLevel,
-    pub max_recommended_seconds: Option<f64>,
-    pub suggestions: Vec<ViabilitySuggestion>,
+    /// Best first. Empty for exports that look sharp.
+    pub fixes: Vec<ViabilityFix>,
+    /// Only set when no fix makes the export fit: the longest length that would,
+    /// in whole seconds, and the smallest limit. Both count on a fix as well.
+    pub longest_fitting_seconds: Option<f64>,
+    pub smallest_limit_mb: Option<u64>,
     pub notes: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
