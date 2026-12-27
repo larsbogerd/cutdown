@@ -322,3 +322,8 @@ export interface QueueDuplicateResult {
   state: QueueStateEvent;
   duplicatedItemId: number;
 }
+
+export interface QualitySample {
+  source: string;
+  sample: string;
+}

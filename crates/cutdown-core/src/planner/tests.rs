@@ -757,3 +757,24 @@ fn low_target_bitrate_warns_without_blocking() {
         );
     }
 }
+
+#[test]
+fn preview_keeps_full_budget_and_obeys_trim_edges() {
+    let mut s = settings(12., 5, VideoCodec::H264);
+    s.trim_in = 2.;
+    s.hardware_acceleration = false;
+    let plan = plan_export(&media(), &s, &caps()).unwrap();
+    let (window, offset_us) = plan.clone().quality_window(6.).unwrap();
+    assert_eq!(window.estimate.video_bps, plan.estimate.video_bps);
+    assert_eq!(
+        (window.start_us, window.duration_us, offset_us),
+        (4_250_000, 2_000_000, 1_750_000)
+    );
+    assert_eq!(plan.clone().quality_window(2.).unwrap().1, 0);
+    assert_eq!(
+        plan.clone().quality_window(11.9).unwrap().0.start_us,
+        10_000_000
+    );
+    assert!(plan.clone().quality_window(12.).is_err());
+    assert!(plan.quality_window(f64::NAN).is_err());
+}

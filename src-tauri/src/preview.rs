@@ -1,4 +1,5 @@
 mod cache;
+mod quality;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -10,6 +11,7 @@ use axum::{
 use cache::{BUDGET, Launch};
 use cutdown_core::ffmpeg::new_tokio_command;
 use cutdown_core::{CancellationToken, CutdownError, HardwareCapabilities, MediaInfo, Result};
+pub use quality::QualitySample;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -170,6 +172,7 @@ struct Server {
 }
 
 pub struct PreviewManager {
+    sample: Mutex<Option<(String, CancellationToken)>>,
     server: Arc<Server>,
     origin: String,
     shutdown: CancellationToken,
@@ -227,6 +230,7 @@ impl PreviewManager {
             }
         });
         Ok(Self {
+            sample: Mutex::default(),
             server,
             origin,
             shutdown,
@@ -236,6 +240,7 @@ impl PreviewManager {
     }
 
     pub fn clear_cache(&self) -> u64 {
+        self.cancel_sample(None);
         self.server.sessions.lock().unwrap().trim(0, 1)
     }
 

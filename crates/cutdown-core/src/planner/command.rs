@@ -41,6 +41,56 @@ fn add(args: &mut Vec<OsString>, items: &[&str]) {
 }
 
 impl ExportPlan {
+    /// Window an already budgeted export. Replanning the shorter trim would
+    /// spend the entire size target on just two seconds of video.
+    pub fn quality_window(mut self, time: f64) -> Result<(Self, u64)> {
+        let start = self.start_us;
+        let end = start + self.duration_us;
+        let at = (time * 1e6).round() as u64;
+        if !time.is_finite() || time < 0. || at < start || at >= end {
+            return Err(CutdownError::new(
+                "Move the playhead inside the export range.",
+            ));
+        }
+        let lead = if matches!(self.rate_control, RateControl::Quality(_)) {
+            1_000_000
+        } else {
+            1_750_000
+        };
+        self.start_us = at
+            .saturating_sub(lead)
+            .min(end.saturating_sub(2_000_000))
+            .max(start);
+        self.duration_us = (end - self.start_us).min(2_000_000);
+        self.audio.clear();
+        let offset_us = at - self.start_us;
+        Ok((self, offset_us))
+    }
+
+    /// Repeat the encoder's input seek and spatial/color transforms at the
+    /// actual input PTS reported by stats_enc_pre, before CFR drops/duplicates.
+    pub fn reference_args(&self, pts: i64, display: &str) -> Vec<OsString> {
+        let filters = self.video_filters(&mut vec![], false);
+        let mut args = vec![];
+        add(&mut args, &["-ss", &seconds(self.start_us), "-i"]);
+        args.push(self.input.as_os_str().into());
+        let stream = if self.video_index == 0 {
+            "0:v:0".to_string()
+        } else {
+            format!("0:{}", self.video_index)
+        };
+        add(
+            &mut args,
+            &[
+                "-map",
+                &stream,
+                "-vf",
+                &format!(r"select=eq(pts\,{pts}),{filters}{display}"),
+            ],
+        );
+        args
+    }
+
     /// One-based pass number. The runner supplies a private absolute destination.
     pub fn ffmpeg_args(&self, part: &Path, pass: u8) -> Result<Vec<OsString>> {
         if pass == 0 || pass > self.passes {
@@ -162,6 +212,12 @@ impl ExportPlan {
                 }
             }
         }
+        self.video_filters(a, true);
+    }
+
+    fn video_filters(&self, a: &mut Vec<OsString>, upload: bool) -> String {
+        let prores = self.codec == VideoCodec::ProRes;
+        let vt = self.estimate.encoder.ends_with("_videotoolbox");
         let mut filters = Vec::new();
         if let Some(r) = self.crop {
             filters.push(format!("crop={}:{}:{}:{}", r.width, r.height, r.x, r.y));
@@ -206,7 +262,7 @@ impl ExportPlan {
             "yuv420p"
         };
         filters.push(format!("setparams=range=tv:colorspace={space}:color_primaries={primaries}:color_trc={trc},format={pix}"));
-        if self.device.is_some() {
+        if upload && self.device.is_some() {
             filters.push(
                 if self.preserve_hdr {
                     "format=p010le,hwupload"
@@ -223,11 +279,12 @@ impl ExportPlan {
             };
             add(a, &["-pix_fmt", output]);
         }
+        let graph = filters.join(",");
         add(
             a,
             &[
                 "-vf",
-                &filters.join(","),
+                &graph,
                 "-color_range",
                 "tv",
                 "-colorspace",
@@ -238,6 +295,7 @@ impl ExportPlan {
                 trc,
             ],
         );
+        graph
     }
     // Matroska includes the AAC encoder's 1024-sample delay in its stream end
     // timestamp. Trim the tail only, keeping intentional start offsets intact.
