@@ -1,4 +1,60 @@
-import type { ExportSettings, MenuAction } from "../types/ipc";
+import type {
+  ExportSettings,
+  HardwareCapabilities,
+  MediaInfo,
+  MenuAction,
+  Resolution,
+} from "../types/ipc";
+import type { PresetSelection } from "./history";
+import { createMatchSourceSettings, matchSourceFormat } from "./format";
+
+export const MATCH_SOURCE_PRESET: PresetSelection = { name: "Match source", builtIn: true };
+
+/** Settings without anything that belongs to one clip. */
+export function withoutClipEdits(
+  settings: ExportSettings,
+  baseResolution: Resolution
+): ExportSettings {
+  const { audio } = settings;
+  return {
+    ...settings,
+    trimIn: 0,
+    trimOut: null,
+    crop: null,
+    resolution: baseResolution,
+    audio:
+      audio === "mute"
+        ? "mute"
+        : {
+            tracks: {
+              ...audio.tracks,
+              trackMode: audio.tracks.trackMode === "all" ? "all" : "first",
+              audioIndices: [],
+            },
+          },
+  };
+}
+
+/**
+ * What a newly opened clip starts with. A chosen preset stays. Loose edits were
+ * meant for the previous clip, so they make way for Match source.
+ */
+export function newClipSettings(
+  current: ExportSettings,
+  baseResolution: Resolution,
+  activePreset: PresetSelection | null,
+  media: MediaInfo,
+  capabilities: HardwareCapabilities | null
+): { settings: ExportSettings; activePreset: PresetSelection; baseResolution: Resolution } {
+  const settings = activePreset
+    ? withoutClipEdits(current, baseResolution)
+    : createMatchSourceSettings();
+  return {
+    settings: matchSourceFormat(settings, media, capabilities).settings,
+    activePreset: activePreset ?? MATCH_SOURCE_PRESET,
+    baseResolution: settings.resolution,
+  };
+}
 
 type ClipEdits = Pick<ExportSettings, "trimIn" | "trimOut" | "crop">;
 

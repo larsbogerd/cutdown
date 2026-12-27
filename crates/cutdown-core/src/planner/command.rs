@@ -3,22 +3,23 @@ use std::{ffi::OsString, path::Path};
 
 pub(crate) fn quality_args(name: &str, stop: QualityStop) -> Vec<String> {
     let i = stop as usize;
-    let qp = [30, 24, 19, 13][i];
-    let av1 = [160, 128, 96, 64][i];
+    // Match source comes last. It has the High level, or CRF 18 on the CPU.
+    let qp = [30, 24, 19, 13, 19][i];
+    let av1 = [160, 128, 96, 64, 96][i];
     let flags = match name {
-        "libx264" => format!("-crf {}", [28, 23, 18, 12][i]),
-        "libx265" => format!("-crf {}", [32, 27, 22, 16][i]),
-        "libsvtav1" => format!("-crf {}", [42, 34, 26, 16][i]),
+        "libx264" => format!("-crf {}", [28, 23, 18, 12, 18][i]),
+        "libx265" => format!("-crf {}", [32, 27, 22, 16, 18][i]),
+        "libsvtav1" => format!("-crf {}", [42, 34, 26, 16, 26][i]),
         // The caller adds the bitrate that libvpx needs next to a CRF.
-        "libvpx-vp9" => format!("-crf {}", [44, 36, 29, 18][i]),
+        "libvpx-vp9" => format!("-crf {}", [44, 36, 29, 18, 29][i]),
         "hevc_amf" => format!("-rc:v cqp -qp_i {qp} -qp_p {qp}"),
         "av1_vaapi" => format!("-rc_mode:v CQP -global_quality:v {av1}"),
         // Calibrated on Apple M4 with high-motion 1080p60 footage to land near the
         // libx264 stops. Bitrate climbs steeply above 65.
-        _ if name.ends_with("_videotoolbox") => format!("-q:v {}", [35, 48, 58, 70][i]),
+        _ if name.ends_with("_videotoolbox") => format!("-q:v {}", [35, 48, 58, 70, 58][i]),
         _ if name.ends_with("_nvenc") => {
             let cq = if name == "av1_nvenc" {
-                [40, 32, 24, 16][i]
+                [40, 32, 24, 16, 24][i]
             } else {
                 qp
             };
@@ -54,10 +55,10 @@ impl ExportPlan {
                 "Move the playhead inside the export range.",
             ));
         }
-        let lead = if matches!(self.rate_control, RateControl::Quality(_)) {
-            1_000_000
-        } else {
+        let lead = if self.follows_bitrate() {
             1_750_000
+        } else {
+            1_000_000
         };
         self.start_us = at
             .saturating_sub(lead)
@@ -155,6 +156,24 @@ impl ExportPlan {
         Ok(a)
     }
 
+    /// Fixed-quality hardware modes ignore a rate limit, and SVT-AV1 drops whole
+    /// scenes to very low quality to obey one. These use a bitrate instead.
+    pub(super) fn quality_cap_as_bitrate(&self) -> Option<u64> {
+        let share = if self.is_hardware() {
+            95
+        } else if self.codec == VideoCodec::Av1 {
+            87
+        } else {
+            return None;
+        };
+        self.quality_cap.map(|cap| cap * share / 100)
+    }
+    fn is_up_to_1080p60(&self) -> bool {
+        let e = &self.estimate;
+        let frame = u128::from(e.dimensions.width) * u128::from(e.dimensions.height);
+        frame * u128::from(e.fps.num) <= 1920 * 1080 * 60 * u128::from(e.fps.den)
+    }
+
     fn video_args(&self, a: &mut Vec<OsString>, pass: u8) {
         let e = self.estimate.encoder.as_str();
         let vt = e.ends_with("_videotoolbox");
@@ -164,6 +183,7 @@ impl ExportPlan {
             add(a, &["-allow_sw", "0"]);
         }
         if let Some(preset) = match e {
+            "libx264" if self.matches_source() && self.is_up_to_1080p60() => Some("medium"),
             "libx264" => Some("veryfast"),
             "libx265" => Some("superfast"),
             "libsvtav1" => Some("8"),
@@ -199,24 +219,16 @@ impl ExportPlan {
             if self.constant_bit_rate {
                 add(a, &["-constant_bit_rate", "1"]);
             }
+        } else if let Some(rate) = self.quality_cap_as_bitrate() {
+            add(a, &["-b:v", &rate.to_string()]);
         } else if let RateControl::Quality(stop) = self.rate_control {
-            match self.quality_cap {
-                // Fixed-quality hardware modes ignore a rate limit, and SVT-AV1 drops
-                // whole scenes to very low quality to obey one. Use a bitrate instead.
-                Some(cap) if self.is_hardware() || e == "libsvtav1" => {
-                    let share = if self.is_hardware() { 95 } else { 87 };
-                    add(a, &["-b:v", &(cap * share / 100).to_string()]);
-                }
-                cap => {
-                    a.extend(quality_args(e, stop).into_iter().map(OsString::from));
-                    if e == "libvpx-vp9" {
-                        // Next to a CRF this is a limit. Zero means none.
-                        add(a, &["-b:v", &cap.unwrap_or(0).to_string()]);
-                    } else if let Some(cap) = cap {
-                        let rate = cap.to_string();
-                        add(a, &["-maxrate:v", &rate, "-bufsize:v", &rate]);
-                    }
-                }
+            a.extend(quality_args(e, stop).into_iter().map(OsString::from));
+            if e == "libvpx-vp9" {
+                // Next to a CRF this is a limit. Zero means none.
+                add(a, &["-b:v", &self.quality_cap.unwrap_or(0).to_string()]);
+            } else if let Some(cap) = self.quality_cap {
+                let rate = cap.to_string();
+                add(a, &["-maxrate:v", &rate, "-bufsize:v", &rate]);
             }
         }
         if self.passes == 2 {

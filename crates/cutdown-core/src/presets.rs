@@ -12,6 +12,14 @@ pub struct Preset {
 pub fn built_in_presets() -> Vec<Preset> {
     use VideoCodec::*;
     [
+        (
+            "Match source",
+            ExportSettings {
+                match_format: true,
+                rate_control: RateControl::Quality(QualityStop::MatchSource),
+                ..Default::default()
+            },
+        ),
         ("Everyday sharing", ExportSettings::default()),
         (
             "Smaller MP4",
@@ -104,7 +112,8 @@ mod tests {
         let expected: Vec<Preset> = serde_json::from_value(fixture["presets"].clone()).unwrap();
         assert_eq!(presets, expected);
         let defaults: ExportSettings = serde_json::from_value(fixture["defaults"].clone()).unwrap();
-        assert_eq!(presets[0].settings, defaults);
+        assert_eq!(presets[0].name, "Match source");
+        assert_eq!(presets[1].settings, defaults);
         for preset in presets {
             let s = preset.settings;
             assert_eq!(s.codec.container(s.container), s.container);
@@ -121,6 +130,7 @@ mod tests {
         assert_eq!(loaded[0].name, "Smaller MP4");
         let s = &loaded[0].settings;
         assert_eq!(s.codec, VideoCodec::Av1);
+        assert!(!s.match_format);
         assert_eq!(s.codec.container(s.container), ContainerFormat::Mp4);
         assert_eq!(fs::read_to_string(&file).unwrap(), data);
         let mut edited = loaded[0].clone();

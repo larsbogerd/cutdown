@@ -137,6 +137,8 @@ pub enum QualityStop {
     Balanced,
     High,
     NearLossless,
+    /// As close to the source as possible without becoming larger than it.
+    MatchSource,
 }
 #[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -225,6 +227,9 @@ pub struct ExportSettings {
     pub codec: VideoCodec,
     pub container: ContainerFormat,
     pub pro_res_profile: ProResProfile,
+    /// Take the three fields above from each source file. They then only hold the
+    /// result for the latest file. See `match_source_format`.
+    pub match_format: bool,
     pub rate_control: RateControl,
     pub hdr_handling: HdrHandling,
     pub audio: AudioSelection,
@@ -241,6 +246,7 @@ impl Default for ExportSettings {
             codec: VideoCodec::H264,
             container: ContainerFormat::Mp4,
             pro_res_profile: ProResProfile::Standard,
+            match_format: false,
             rate_control: RateControl::default(),
             hdr_handling: HdrHandling::MatchSource,
             audio: AudioSelection::default(),
@@ -269,7 +275,10 @@ pub enum FixChange {
 impl FixChange {
     pub fn apply(self, settings: &mut ExportSettings) {
         match self {
-            Self::Codec(codec) => settings.codec = codec,
+            Self::Codec(codec) => {
+                settings.codec = codec;
+                settings.match_format = false;
+            }
             Self::Resolution(size) => settings.resolution = Resolution::Custom(size),
             Self::Fps(fps) => settings.fps = Fps::Custom(fps),
             Self::MixAudio => {
@@ -298,6 +307,8 @@ pub struct ExportEstimate {
     pub duration_seconds: f64,
     pub encoder: String,
     pub video_bps: Option<u64>,
+    /// Highest likely video bitrate. Only set when quality drives the export.
+    pub max_video_bps: Option<u64>,
     pub audio_bps: Vec<u64>,
     pub overhead_bytes: u64,
     pub estimated_bytes: u64,
