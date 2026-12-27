@@ -96,6 +96,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
     rememberLastOutputFolder: false,
     lastOutputFolder: null,
     skipSplitConfirmation: false,
+    playExportSound: true,
     checkUpdatesOnLaunch: true,
   },
   builtInPresets: [
@@ -391,6 +392,11 @@ export async function onPreviewReady(
   });
 }
 
+export async function onExportCompleted(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen("export-completed", handler);
+}
+
 export async function onExportProgress(
   handler: (ev: ExportProgressEvent) => void
 ): Promise<UnlistenFn> {
@@ -523,4 +529,9 @@ export function previewQualitySample(
 
 export function cancelQualitySample(requestId: string) {
   return invoke<void>("cancel_quality_sample", { requestId });
+}
+
+export async function setMenuState(hasClip: boolean, canExport: boolean, canStartQueue: boolean) {
+  if (!isTauriEnvironment()) return;
+  await invoke("set_menu_state", { hasClip, canExport, canStartQueue });
 }

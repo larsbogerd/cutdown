@@ -11,7 +11,7 @@ import type {
   QueueItemView,
   Rational,
   Resolution,
-  ViabilitySuggestion,
+  ViabilityFix,
   VideoCodec,
 } from "../types/ipc";
 
@@ -23,30 +23,43 @@ function pad3(n: number): string {
   return n.toString().padStart(3, "0");
 }
 
-/**
- * Format seconds as HH:MM:SS.mmm (or MM:SS.mmm when under 1 hour).
- */
-export function formatTimecode(sec: number): string {
-  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
-  const totalMs = Math.round(safe * 1000);
-  const hours = Math.floor(totalMs / 3_600_000);
-  const minutes = Math.floor((totalMs % 3_600_000) / 60_000);
-  const seconds = Math.floor((totalMs % 60_000) / 1_000);
-  const ms = totalMs % 1_000;
+function validFps(fps?: number): fps is number {
+  return fps !== undefined && Number.isFinite(fps) && fps > 0;
+}
 
-  if (hours > 0) {
-    return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}.${pad3(ms)}`;
-  }
-  return `${pad2(minutes)}:${pad2(seconds)}.${pad3(ms)}`;
+/** Format non-drop-frame timecode with fps, or a millisecond clock without it. */
+export function formatTimecode(sec: number, fps?: number): string {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const rate = validFps(fps) ? fps : 1000;
+  const timebase = Math.max(1, Math.round(rate));
+  const ticks = Math.round(safe * rate);
+  const whole = Math.floor(ticks / timebase);
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor(whole / 60) % 60;
+  const remainder = ticks % timebase;
+  const suffix = timebase > 100 ? pad3(remainder) : pad2(remainder);
+  const prefix = hours > 0 ? `${pad2(hours)}:` : "";
+  return `${prefix}${pad2(minutes)}:${pad2(whole % 60)}${validFps(fps) ? ":" : "."}${suffix}`;
 }
 
 /**
- * Parse HH:MM:SS.mmm, MM:SS.mmm, MM:SS, or raw seconds (e.g. "12.5") into seconds.
- * Returns null if invalid.
+ * With fps, three integer fields always mean MM:SS:FF and four mean HH:MM:SS:FF.
+ * HH:MM:SS.ddd is always clock time, as is HH:MM:SS without fps.
+ * Also accepts MM:SS, MM:SS.ddd and raw seconds. Invalid input returns null.
  */
-export function parseTimecode(input: string): number | null {
+export function parseTimecode(input: string, fps?: number): number | null {
   const trimmed = input.trim().replace(",", ".");
   if (!trimmed) return null;
+
+  if (validFps(fps) && /^\d+(?::\d+){2,3}$/.test(trimmed)) {
+    const split = trimmed.lastIndexOf(":");
+    const whole = parseTimecode(trimmed.slice(0, split));
+    if (whole === null) return null;
+    const frames = Number(trimmed.slice(split + 1));
+    // Excess frames carry into the next second.
+    const seconds = (whole * Math.max(1, Math.round(fps)) + frames) / fps;
+    return Number.isFinite(seconds) ? seconds : null;
+  }
 
   // Raw seconds: "12", "12.5", "0.250"
   if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
@@ -485,7 +498,7 @@ export function computeCroppedOutputResolution(
 /**
  * Invert `computeCroppedOutputResolution`: given a custom resolution that targets
  * a cropped frame, recover the equivalent uncropped full-frame base resolution so
- * resetting crop, applying suggestions, editing queued items, or loading the next
+ * resetting crop, applying fixes, editing queued items, or loading the next
  * clip never inherits cropped aspect/dimensions.
  */
 export function deriveBaseResolutionFromCropped(
@@ -658,61 +671,28 @@ export function applyContainerChange(
 }
 
 /**
- * Apply a one-click Fit-to-Size viability suggestion cleanly without clobbering
- * unrelated Match-Source fields.
+ * Apply every change of a Fit to size fix at once. The planner already checked
+ * the codec against the current file type, so the file type stays as it is.
  */
-export function applyViabilitySuggestion(
+export function applyViabilityFix(
   settings: ExportSettings,
-  media: MediaInfo,
-  suggestion: ViabilitySuggestion
+  fix: ViabilityFix
 ): ExportSettings {
-  if ("dropResolution" in suggestion) {
-    return {
-      ...settings,
-      resolution: { custom: suggestion.dropResolution },
-    };
+  const next = { ...settings };
+  for (const change of fix.changes) {
+    if (change === "mixAudio") {
+      if (next.audio !== "mute") {
+        next.audio = { tracks: { ...next.audio.tracks, mixDown: true } };
+      }
+    } else if ("codec" in change) {
+      next.codec = change.codec;
+    } else if ("resolution" in change) {
+      next.resolution = { custom: change.resolution };
+    } else {
+      next.fps = { custom: change.fps };
+    }
   }
-
-  if ("dropFps" in suggestion) {
-    return {
-      ...settings,
-      fps: { custom: suggestion.dropFps },
-    };
-  }
-
-  if ("switchCodec" in suggestion) {
-    return applyCodecChange(settings, suggestion.switchCodec);
-  }
-
-  if ("trimUnderSeconds" in suggestion) {
-    const clipDur = getClipDuration(media);
-    const safeTrimIn = Math.max(0, Math.min(clipDur, settings.trimIn));
-    const maxAllowed = Math.max(0.5, suggestion.trimUnderSeconds);
-    const nextOut = Math.min(clipDur, safeTrimIn + maxAllowed);
-    return {
-      ...settings,
-      trimIn: safeTrimIn,
-      trimOut: nextOut,
-    };
-  }
-
-  if ("raiseLimitMb" in suggestion) {
-    const prevMaxQuality =
-      "fitToSize" in settings.rateControl
-        ? settings.rateControl.fitToSize.maxQuality
-        : false;
-    return {
-      ...settings,
-      rateControl: {
-        fitToSize: {
-          targetMb: suggestion.raiseLimitMb,
-          maxQuality: prevMaxQuality,
-        },
-      },
-    };
-  }
-
-  return settings;
+  return next;
 }
 
 /** True when Fit to size cannot reach the limit, so exporting is blocked. */
@@ -727,24 +707,111 @@ export function isOverSizeLimit(
   );
 }
 
-export function suggestionLabel(suggestion: ViabilitySuggestion): string {
-  if ("dropResolution" in suggestion) {
-    const { width, height } = suggestion.dropResolution;
-    return `Use ${width}×${height}`;
+/** "1080p" or "4K" for common sizes, in any shape. Otherwise the exact size. */
+export function formatResolution({ width, height }: Dimensions): string {
+  const short = Math.min(width, height);
+  if (short === 2160) return "4K";
+  return [1440, 1080, 720, 480, 360].includes(short)
+    ? `${short}p`
+    : `${width}×${height}`;
+}
+
+/** Button text for a fix: what it changes, and what that costs. */
+export function describeFix(
+  fix: ViabilityFix,
+  estimate: ExportEstimate
+): { action: string; tradeOff: string } {
+  let codec: VideoCodec | undefined;
+  let resolution: Dimensions | undefined;
+  let fps: Rational | undefined;
+  let mix = false;
+  for (const change of fix.changes) {
+    if (change === "mixAudio") mix = true;
+    else if ("codec" in change) codec = change.codec;
+    else if ("resolution" in change) resolution = change.resolution;
+    else fps = change.fps;
   }
-  if ("dropFps" in suggestion) {
-    return `Use ${formatFps(suggestion.dropFps)}`;
+
+  const picture = [
+    resolution && formatResolution(resolution),
+    fps && formatFps(fps),
+  ]
+    .filter(Boolean)
+    .join(", ");
+  let action: string;
+  if (codec && picture) action = `Use ${codecDisplayName(codec)} at ${picture}`;
+  else if (codec) action = `Switch to ${codecDisplayName(codec)}`;
+  else if (picture) action = `Use ${picture}`;
+  else action = "Mix audio into one track";
+
+  // Going from 240 to 60 fps still looks smooth. 60 to 30 fps doesn't.
+  const choppier = fps !== undefined && rationalToNumber(fps) < 45;
+  const slower = fix.slower ? "Slower, " : "";
+  let tradeOff: string;
+  if (resolution && choppier) {
+    tradeOff = `${slower}smaller, less smooth`;
+  } else if (resolution) {
+    const keepsFps = !slower && !fps && rationalToNumber(estimate.fps) > 45;
+    tradeOff = `${slower}smaller frame${keepsFps ? `, keeps ${formatFps(estimate.fps)}` : ""}`;
+  } else if (fps) {
+    const motion = choppier ? "less smooth motion" : "still smooth";
+    tradeOff = slower
+      ? `${slower}${motion}`
+      : `Keeps ${formatResolution(estimate.dimensions)}, ${motion}`;
+  } else if (codec) {
+    tradeOff = `${slower}plays on ${codec === "av1" ? "newer" : "most"} devices`;
+  } else {
+    tradeOff = `One track instead of ${estimate.audioBps.length}`;
   }
-  if ("switchCodec" in suggestion) {
-    return `Switch to ${codecDisplayName(suggestion.switchCodec)}`;
+  if (mix && (codec || picture)) tradeOff += ", one audio track";
+  return { action, tradeOff: tradeOff[0].toUpperCase() + tradeOff.slice(1) };
+}
+
+/** Text above the fixes for an export that is soft or doesn't fit. */
+export function describeSizeWarning(
+  estimate: ExportEstimate,
+  targetMb: number
+): { message: string; hint: string | null } {
+  const { fixes, viability, dimensions, fps, durationSeconds } = estimate;
+  if (viability !== "red") {
+    return {
+      message: `${targetMb} MB is tight for this clip. Fast scenes may look blurry.`,
+      hint:
+        fixes.length === 0
+          ? null
+          : `${["This", "Either of these", "Any of these"][Math.min(fixes.length, 3) - 1]} should fix it:`,
+    };
   }
-  if ("trimUnderSeconds" in suggestion) {
-    return `Trim to ${formatDurationCompactClock(suggestion.trimUnderSeconds)}`;
+
+  if (fixes.length > 0) {
+    const soft = fixes.some((fix) => fix.resultingViability !== "green");
+    const these = fixes.length === 1 ? "This fits" : "These fit";
+    return {
+      message: `This clip won't fit in ${targetMb} MB at ${formatResolution(dimensions)}, ${formatFps(fps)}.`,
+      hint: `${these}${soft ? ", but will look soft" : ""}:`,
+    };
   }
-  if ("raiseLimitMb" in suggestion) {
-    return `Allow ${suggestion.raiseLimitMb} MB`;
+
+  const audioMb =
+    (estimate.audioBps.reduce((sum, bps) => sum + bps, 0) * durationSeconds) /
+    8e6;
+  let message = `This clip is too long for ${targetMb} MB.`;
+  if (audioMb >= targetMb) {
+    message = `The audio alone is too big for ${targetMb} MB.`;
+  } else if (audioMb >= targetMb / 2) {
+    message += " Audio takes up most of that.";
   }
-  return "Apply fix";
+  const limit = estimate.smallestLimitMb;
+  const length = estimate.longestFittingSeconds;
+  const options = [
+    length && `keep ${formatDurationCompactClock(length)} or less`,
+    limit && `raise the limit to ${limit} MB`,
+  ].filter(Boolean);
+  const hint = options.join(", or ");
+  return {
+    message,
+    hint: hint ? `${hint[0].toUpperCase()}${hint.slice(1)}.` : null,
+  };
 }
 
 const ENCODER_LABELS: Record<string, string> = {
