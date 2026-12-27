@@ -63,6 +63,7 @@ export function SettingsModal({
   const [askBeforeSplit, setAskBeforeSplit] = useState(
     !settings.skipSplitConfirmation
   );
+  const [playExportSound, setPlayExportSound] = useState(settings.playExportSound);
   const [checkUpdates, setCheckUpdates] = useState(
     settings.checkUpdatesOnLaunch
   );
@@ -78,6 +79,7 @@ export function SettingsModal({
       setFfprobePath(settings.customFfprobePath ?? "");
       setRememberFolder(settings.rememberLastOutputFolder);
       setAskBeforeSplit(!settings.skipSplitConfirmation);
+      setPlayExportSound(settings.playExportSound);
       setCheckUpdates(settings.checkUpdatesOnLaunch);
       setSaveError(null);
       setCacheMessage(null);
@@ -104,6 +106,7 @@ export function SettingsModal({
         rememberLastOutputFolder: rememberFolder,
         lastOutputFolder: rememberFolder ? settings.lastOutputFolder : null,
         skipSplitConfirmation: !askBeforeSplit,
+        playExportSound,
         checkUpdatesOnLaunch: checkUpdates,
       });
       onClose();
@@ -167,6 +170,12 @@ export function SettingsModal({
             hint="When this is off, exports go next to the original clip."
             checked={rememberFolder}
             onChange={setRememberFolder}
+          />
+          <CheckField
+            label="Play a sound when an export finishes"
+            hint="Plays once after a successful export or batch, even when the preview is muted."
+            checked={playExportSound}
+            onChange={setPlayExportSound}
           />
           <CheckField
             label="Ask before splitting a clip"

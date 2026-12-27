@@ -9,9 +9,6 @@ import {
   Scissors,
   SkipBack,
   SkipForward,
-  Volume1,
-  Volume2,
-  VolumeX,
   ZoomIn,
 } from "lucide-react";
 import {
@@ -24,6 +21,7 @@ import {
 } from "../lib/format";
 import { createStripLoader, type LoadedStrip, type StripWindow } from "../lib/zoomStrip";
 import { Button, IconButton } from "./controls";
+import { PreviewVolume } from "./PreviewVolume";
 
 interface TrimTimelineProps {
   previewAudio: PreviewAudio;
@@ -60,6 +58,15 @@ interface TrimTimelineProps {
 const TRACK_PADDING_PX = 16;
 /** Narrower than this, the kept length no longer fits inside its bar. */
 const MIN_LABEL_WIDTH_PX = 64;
+
+/**
+ * Timeline width from which every control fits on one row, including room for
+ * the shuttle speed. Hour-long clips have a wider timecode.
+ */
+const ONE_ROW_MIN_PX = 966;
+const ONE_ROW_LONG_CLIP_MIN_PX = 998;
+/** Narrower than this, two rows need shorter labels to keep the trim controls centred. */
+const FULL_LABELS_MIN_PX = 700;
 
 /** Wait for zooming or scrolling to settle before asking for sharper tiles. */
 const STRIP_DEBOUNCE_MS = 160;
@@ -268,6 +275,12 @@ export function TrimTimeline({
     }
     scheduleZoomedStripUpdate();
   }, [zoom, duration, scheduleZoomedStripUpdate]);
+
+  // Know the width before the first paint, so the controls do not jump.
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    if (scrollEl) setViewportWidth(scrollEl.clientWidth - TRACK_PADDING_PX * 2);
+  }, []);
 
   // Refresh zoomed filmstrip on container resize or clip change
   useEffect(() => {
@@ -526,6 +539,16 @@ export function TrimTimeline({
 
   const trimDuration = Math.max(0, trimOut - trimIn);
 
+  // Measured on the timeline, because the queue and export panel take their own room.
+  const isLongClip = duration >= 3600;
+  const timelineWidth = viewportWidth + TRACK_PADDING_PX * 2;
+  const oneRow =
+    timelineWidth >= (isLongClip ? ONE_ROW_LONG_CLIP_MIN_PX : ONE_ROW_MIN_PX);
+  const shortLabels = !oneRow && timelineWidth < FULL_LABELS_MIN_PX;
+  // Equal outer columns keep the middle one on the centre line of the timeline.
+  const centredRow =
+    "grid grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] items-center gap-x-2";
+
   const keptWidthPx =
     ((pct(trimOut) - pct(trimIn)) / 100) * viewportWidth * zoom;
   const labelFits = keptWidthPx >= MIN_LABEL_WIDTH_PX;
@@ -556,7 +579,7 @@ export function TrimTimeline({
           e.currentTarget.blur();
         }
       }}
-      className="well w-28 shrink-0 px-2 rounded-l-none"
+      className={`well shrink-0 rounded-l-none ${isLongClip ? "w-28 px-1.5" : "w-24 px-2"}`}
     />
   );
 
@@ -594,17 +617,17 @@ export function TrimTimeline({
     );
   };
 
-  const volume = previewAudio.muted ? 0 : previewAudio.level;
-  const Speaker = previewAudio.muted ? VolumeX : volume <= 50 ? Volume1 : Volume2;
-  const muteLabel = previewAudio.muted ? "Unmute preview" : "Mute preview";
-
   return (
     <section className="shrink-0 mt-0.5 bg-panel">
-      {/* Playback on the left, trimming on the right. Keep related controls together when wrapping. */}
-      <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+      {/* One row: playback left, trimming right. Two rows: both centred, sliders right. */}
+      <div
+        className={`px-3 py-2 ${
+          oneRow ? "flex items-center justify-between" : "grid gap-y-2"
+        }`}
+      >
+        <div className={oneRow ? "flex items-center gap-3" : centredRow}>
           <span
-            className={`min-w-24 text-readout font-medium ${
+            className={`${isLongClip ? "min-w-32" : "min-w-24"} text-readout font-medium ${
               disabled ? "text-ink-3" : "text-ink"
             }`}
             aria-label="Playhead position"
@@ -612,7 +635,10 @@ export function TrimTimeline({
             {timelineTimecode(currentTime)}
           </span>
 
-          <div className="flex items-center gap-0.5">
+          {/* When centred, the padding offsets Repeat so that Play is in the middle. */}
+          <div
+            className={`flex items-center gap-0.5 ${oneRow ? "" : "pl-7.5"}`}
+          >
             <IconButton
               label="Back 1 second"
               title="Back 1 second (Shift+Left)"
@@ -669,80 +695,71 @@ export function TrimTimeline({
             </IconButton>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
-            <IconButton
-              label={muteLabel}
-              title={muteLabel + " (M)"}
+          <div
+            className={`flex items-center gap-1 ${
+              oneRow ? "-ml-2" : "flex-row-reverse"
+            }`}
+          >
+            <PreviewVolume
+              audio={previewAudio}
+              inline={!oneRow}
               disabled={disabled}
-              onClick={onTogglePreviewMute}
-            >
-              <Speaker className="w-4 h-4" />
-            </IconButton>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={volume}
-              aria-label="Preview volume"
-              aria-valuetext={volume + "%"}
-              title={volume + "%"}
-              disabled={disabled}
-              className="w-20 h-7 accent-ink-2 hover:accent-ink cursor-pointer disabled:opacity-40"
-              onKeyDown={(e) => {
-                if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
-                  e.stopPropagation();
-                }
-              }}
-              onChange={(e) => onPreviewVolumeChange(e.currentTarget.valueAsNumber)}
+              onToggleMute={onTogglePreviewMute}
+              onVolumeChange={onPreviewVolumeChange}
             />
+            {shuttleRate !== 0 && (
+              <span className="text-note text-ink-2 whitespace-nowrap">
+                {shuttleRate}× speed
+              </span>
+            )}
           </div>
-
-          {shuttleRate !== 0 && (
-            <span className="text-ui text-ink-2">{shuttleRate}× speed</span>
-          )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="flex">
+        <div className={oneRow ? "flex items-center gap-3" : centredRow}>
+          <div className="col-start-2 flex items-center gap-1.5">
+            <div className="flex">
+              <Button
+                disabled={disabled}
+                aria-label="Set in"
+                onClick={onSetIn}
+                className="rounded-r-none"
+                title="Start at the playhead (I)"
+              >
+                {shortLabels ? "In" : "Set in"}
+              </Button>
+              {timeField("in", inDraft, setInDraft, trimIn, commitIn)}
+            </div>
+            <div className="flex">
+              <Button
+                disabled={disabled}
+                aria-label="Set out"
+                onClick={onSetOut}
+                className="rounded-r-none"
+                title="End at the playhead (O)"
+              >
+                {shortLabels ? "Out" : "Set out"}
+              </Button>
+              {timeField("out", outDraft, setOutDraft, trimOut, commitOut)}
+            </div>
             <Button
-              disabled={disabled}
-              onClick={onSetIn}
-              className="rounded-r-none"
-              title="Start at the playhead (I)"
+              variant="quiet"
+              disabled={disabled || !isTrimmed}
+              onClick={onResetTrim}
+              title="Keep the whole clip"
             >
-              Set in
+              Reset
             </Button>
-            {timeField("in", inDraft, setInDraft, trimIn, commitIn)}
-          </div>
-          <div className="flex">
             <Button
-              disabled={disabled}
-              onClick={onSetOut}
-              className="rounded-r-none"
-              title="End at the playhead (O)"
+              disabled={disabled || !canSplit}
+              onClick={onSplitAtPlayhead}
+              title="Split at the playhead and queue both parts (S)"
             >
-              Set out
+              <Scissors className="w-4 h-4 text-ink-2" />
+              Split
             </Button>
-            {timeField("out", outDraft, setOutDraft, trimOut, commitOut)}
           </div>
-          <Button
-            variant="quiet"
-            disabled={disabled || !isTrimmed}
-            onClick={onResetTrim}
-            title="Keep the whole clip"
-          >
-            Reset
-          </Button>
-          <Button
-            disabled={disabled || !canSplit}
-            onClick={onSplitAtPlayhead}
-            title="Split at the playhead and queue both parts (S)"
-          >
-            <Scissors className="w-4 h-4 text-ink-2" />
-            Split
-          </Button>
           <label
-            className="flex items-center gap-1.5 ml-1"
+            className="flex items-center gap-1.5 justify-self-end"
             title="Timeline zoom (+ and −)"
           >
             <ZoomIn aria-hidden="true" className="w-4 h-4 text-ink-2" />
@@ -754,7 +771,7 @@ export function TrimTimeline({
               disabled={disabled}
               value={zoom}
               onChange={(e) => onZoomChange(Number(e.target.value))}
-              className="slider w-20"
+              className="slider w-16"
               aria-label="Timeline zoom"
               aria-valuetext={`${zoom}×`}
             />

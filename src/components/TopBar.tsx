@@ -1,4 +1,4 @@
-import { CircleAlert, Layers, Loader2, Settings, X } from "lucide-react";
+import { CircleAlert, Keyboard, Layers, Loader2, Settings, X } from "lucide-react";
 import type { FfmpegStatus, MediaInfo } from "../types/ipc";
 import type { UpdaterState } from "../lib/updater";
 import {
@@ -23,7 +23,7 @@ interface TopBarProps {
   updater: UpdaterState;
   onToggleQueue: () => void;
   onCloseClip: () => void;
-  onOpenClip: () => void;
+  onOpenShortcuts: () => void;
   onOpenLog: () => void;
   onOpenSettings: () => void;
   onOpenUpdates: () => void;
@@ -42,7 +42,7 @@ export function TopBar({
   updater,
   onToggleQueue,
   onCloseClip,
-  onOpenClip,
+  onOpenShortcuts,
   onOpenLog,
   onOpenSettings,
   onOpenUpdates,
@@ -94,10 +94,13 @@ export function TopBar({
             onOpenUpdates={onOpenUpdates}
           />
 
-          <Button onClick={onOpenClip} title={`Open a clip (${mod}O)`}>
-            Open clip
-          </Button>
-
+          <IconButton
+            label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+            onClick={onOpenShortcuts}
+          >
+            <Keyboard className="w-4 h-4" />
+          </IconButton>
           <IconButton
             label="Settings"
             title={`Settings (${mod},)`}
