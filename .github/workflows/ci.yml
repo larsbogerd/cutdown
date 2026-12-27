@@ -111,6 +111,13 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            gstreamer1.0-alsa \
             xz-utils
 
       - name: Download static FFmpeg & FFprobe (Windows)
@@ -166,6 +173,22 @@ jobs:
             echo "No updater signing key. Building without updater artifacts."
           fi
           bun run tauri build "${args[@]}"
+
+      - name: Verify Linux AppImage bundles GStreamer plugins
+        if: runner.os == 'Linux'
+        run: |
+          appimage="$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+          test -n "$appimage"
+          rm -rf /tmp/verify-appimage
+          mkdir -p /tmp/verify-appimage
+          (cd /tmp/verify-appimage && "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null)
+          for plugin in libgstapp.so libgstautodetect.so libgstisomp4.so libgstlibav.so; do
+            if ! find /tmp/verify-appimage/squashfs-root -name "$plugin" | grep -q .; then
+              echo "::error::Missing bundled GStreamer plugin $plugin in AppImage"
+              exit 1
+            fi
+          done
+          rm -rf /tmp/verify-appimage
 
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
