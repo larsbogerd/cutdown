@@ -447,3 +447,47 @@ The two cases from issue 17, exported from the same G10 file as a 608×1080 crop
 | 6.35 s | 10 MB | 9.99 MB | 7.5 MB | 99.83 | 98.71 | −1.12 |
 
 Sizes before come from the issue. The estimates now read 13.8, 6.6 and 7.3 MB. When the budget is below the ceiling, the plan is identical to before: same encoder, bitrate, viability and retries. A missing source bitrate, or one no larger than the audio alone, disables both the ceiling and the quality cap.
+
+## VP9 and WebM (issue 22)
+
+**Apple M4, macOS 27.2, Homebrew FFmpeg 9.0.2 with libvpx 1.17.0, 27 December 2026.** These clips are public 1080p samples (Big Buck Bunny, Jellyfish, Sintel) and a synthetic 720p60 noise clip, cut to 2–10 s. They are shorter and less varied than the recordings above, so treat the values as starting points.
+
+### Quality stops
+
+Each cell is **video kbps / VMAF** over 3 s. Compare within a clip only: the Jellyfish frames don't line up exactly with the reference, which lowers all of its scores.
+
+| Encoder | CRF | Big Buck Bunny | Jellyfish | Sintel |
+|---|---:|---:|---:|---:|
+| libx264 veryfast | 23 | 4,210 / 85.1 | 5,297 / 55.3 | 3,287 / 99.7 |
+| libx264 veryfast | 18 | 10,444 / 90.9 | 9,993 / 59.0 | 6,059 / 99.8 |
+| libvpx-vp9 | 42 | 1,934 / 83.3 | 2,321 / 54.9 | 1,085 / 98.9 |
+| libvpx-vp9 | 38 | 2,813 / 86.4 | 3,053 / 57.0 | 1,394 / 99.8 |
+| libvpx-vp9 | 33 | 4,617 / 89.4 | 4,247 / 58.9 | 1,895 / 99.9 |
+| libvpx-vp9 | 28 | 7,463 / 91.5 | 5,804 / 60.1 | 2,567 / 99.9 |
+
+* **44 / 36 / 29 / 18** for Low / Balanced / High / Near-lossless, interpolated from these rows. Balanced scores at or above x264 at CRF 23.
+* **Estimates use 0.6× the H.264 rate.** Whole 6 s Balanced exports of the first two clips came out at 2.56 and 2.61 MB. Sintel, at 1.02 MB, falls below its range.
+
+### Rate control
+
+* **One pass is not usable with a bitrate.** Over 5 s it produced 0.73–1.39× the requested rate. A CRF with a one-pass limit still reached 1.37×. VP9 therefore uses two passes for Fit to size, Target bitrate and a capped Low or Balanced.
+* **Two passes** produced 0.92–1.09× at speed 4. Fit to size keeps an **8% margin**, and the retry covers the rest. A two-pass CRF limit stayed at 0.77–0.94× of the cap.
+* **Speed 2 for bitrates, 4 for Quality.** At 9.65 Mbps, speed 4 undershot to 7.27 Mbps and scored 37.6 dB PSNR, below its own result at 6.4 Mbps (38.3 dB). Speed 2 gave 9.45 Mbps and 38.7 dB for about 1.3–1.7× the time.
+* **The Fit to size ceiling matches AV1**, at 2× the source and 0.2 bits per pixel. At 2× VP9 scored 92.5, 99.6 and 97.9 VMAF, against 92.4, 98.9 and 96.9 for SVT-AV1.
+
+Through the planner and runner, 6 s at 1080p in WebM. The time is for three exports running at once.
+
+| Clip | Limit MB | Output MB | Attempts | Seconds |
+|---|---:|---:|---:|---:|
+| Big Buck Bunny | 2 / 6 | 1.80 / 5.44 | 1 / 1 | 24 / 34 |
+| Jellyfish | 2 / 6 | 1.83 / 5.53 | 1 / 1 | 31 / 36 |
+| Sintel | 2 / 6 | 1.79 / 5.45 | 1 / 1 | 20 / 25 |
+
+### Opus and the WebM container
+
+* **`-vbr constrained` is required.** Plain VBR used 0.66–1.55× the requested bitrate depending on the sound. Constrained stayed within 1.5% over 10 s or more, and 4.4% over 1 s.
+* **Encoder delay is 312 samples (6.5 ms)**, and WebM counts it in the file duration. Trimming it from the tail keeps the duration within 1 ms at 240 fps.
+* **libopus rejects FFmpeg's default 3 and 4 channel layouts.** Those become stereo. 5.0 and 5.1 work.
+* **Overhead** at 24 / 60 / 120 / 240 fps with one track: 594 / 822 / 1,183 / 1,892 bytes per second. Three tracks at 60 fps: 1,566. The planner reserves 1,100, plus 7 per frame above 60 fps and 500 per extra track.
+
+VP9 on QSV and VAAPI isn't probed or used, because it could not be measured here. NVENC, AMF and VideoToolbox have no VP9 encoder.

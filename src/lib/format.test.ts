@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyCodecChange,
+  applyContainerChange,
   applyCropAspect,
   applyViabilitySuggestion,
   buildOutputFileName,
+  codecDisplayName,
   computeAspectMatchedCrop,
   computeCroppedOutputResolution,
   computeSplitPoint,
@@ -38,7 +41,14 @@ import {
   suggestionLabel,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
-import type { ExportEstimate, MediaInfo, QueueItemView } from "../types/ipc";
+import type {
+  ContainerFormat,
+  ExportEstimate,
+  ExportSettings,
+  MediaInfo,
+  QueueItemView,
+  VideoCodec,
+} from "../types/ipc";
 
 const mockMedia: MediaInfo = {
   path: "/clips/obs_match.mkv",
@@ -491,6 +501,15 @@ describe("L5: fallback built-in presets match Rust defaults", () => {
     expect(prores?.settings.codec).toBe("proRes");
     expect(prores?.settings.container).toBe("mov");
 
+    const webm = boot.builtInPresets.find(
+      (p) => p.name === "Web — Compact WebM"
+    );
+    expect(webm?.settings).toEqual({
+      ...createDefaultSettings(),
+      codec: "vp9",
+      container: "webm",
+    });
+
     expect(boot.builtInPresets[0].name).toBe("Match Source — H.264");
     expect(boot.builtInPresets[0].settings.rateControl).toEqual({
       quality: "balanced",
@@ -746,5 +765,74 @@ describe("labels in the export panel and queue", () => {
       "H.264",
       "Up to 10 MB",
     ]);
+  });
+});
+
+describe("Issue #22: WebM and VP9", () => {
+  const using = (codec: VideoCodec, container: ContainerFormat) => ({
+    ...createDefaultSettings(),
+    codec,
+    container,
+  });
+  const formatOf = ({ codec, container }: ExportSettings) => [codec, container];
+
+  it("switches the file type only when the new codec can't use it", () => {
+    for (const [from, codec, expected] of [
+      [using("h264", "mp4"), "vp9", "webm"],
+      [using("h264", "mkv"), "vp9", "mkv"],
+      [using("proRes", "mov"), "vp9", "webm"],
+      [using("vp9", "webm"), "av1", "webm"],
+      [using("vp9", "webm"), "h264", "mp4"],
+      [using("av1", "webm"), "hevc", "mp4"],
+      [using("vp9", "webm"), "proRes", "mov"],
+      [using("vp9", "mkv"), "hevc", "mkv"],
+      [using("proRes", "mov"), "av1", "mp4"],
+    ] as Array<[ExportSettings, VideoCodec, ContainerFormat]>) {
+      expect(formatOf(applyCodecChange(from, codec))).toEqual([codec, expected]);
+    }
+  });
+
+  it("switches the codec only when the new file type can't hold it", () => {
+    for (const [from, container, expected] of [
+      [using("h264", "mp4"), "webm", "vp9"],
+      [using("hevc", "mkv"), "webm", "vp9"],
+      [using("av1", "mp4"), "webm", "av1"],
+      [using("vp9", "webm"), "mkv", "vp9"],
+      [using("vp9", "webm"), "mp4", "h264"],
+      [using("av1", "webm"), "mp4", "av1"],
+    ] as Array<[ExportSettings, ContainerFormat, VideoCodec]>) {
+      expect(formatOf(applyContainerChange(from, container))).toEqual([
+        expected,
+        container,
+      ]);
+    }
+  });
+
+  it("leaves every other setting alone", () => {
+    const settings: ExportSettings = {
+      ...createDefaultSettings(),
+      trimIn: 3,
+      rateControl: { fitToSize: { targetMb: 10, maxQuality: true } },
+      audio: "mute",
+    };
+    const expected = { ...settings, codec: "vp9", container: "webm" };
+    expect(applyCodecChange(settings, "vp9")).toEqual(expected);
+    expect(applyContainerChange(settings, "webm")).toEqual(expected);
+  });
+
+  it("locks the file name to .webm", () => {
+    const { container } = applyCodecChange(createDefaultSettings(), "vp9");
+    expect(buildOutputFileName("Match 1.2 highlights", container)).toBe(
+      "Match 1.2 highlights.webm"
+    );
+    expect(buildOutputFileName("clip.mp4", container)).toBe("clip.webm");
+    expect(buildOutputFileName("clip.WEBM", container)).toBe("clip.webm");
+    expect(replaceFileExtension("clip.webm", "mp4")).toBe("clip.mp4");
+  });
+
+  it("names VP9 and its encoder", () => {
+    expect(codecDisplayName("vp9")).toBe("VP9");
+    expect(suggestionLabel({ switchCodec: "vp9" })).toBe("Switch to VP9");
+    expect(friendlyEncoderLabel("libvpx-vp9")).toBe("CPU (VP9)");
   });
 });
