@@ -65,16 +65,30 @@ export function IconButton({
   );
 }
 
-/** Dropdown that opens the operating system's own menu. */
+/**
+ * Dropdown that opens the operating system's own menu. With `fit`, the label of
+ * the chosen option, it is exactly as wide as that label needs.
+ */
 export function Select({
   className = "",
+  fit,
   children,
   ...props
-}: SelectHTMLAttributes<HTMLSelectElement>) {
+}: SelectHTMLAttributes<HTMLSelectElement> & { fit?: string }) {
   return (
     <span className={`relative block min-w-0 ${className}`}>
+      {fit !== undefined && (
+        <span
+          aria-hidden="true"
+          className="block h-7 pl-2.5 pr-8 text-ui whitespace-nowrap invisible"
+        >
+          {fit}
+        </span>
+      )}
       <select
-        className="control w-full pl-2.5 pr-7 appearance-none truncate cursor-pointer"
+        className={`control w-full pl-2.5 pr-7 appearance-none cursor-pointer ${
+          fit === undefined ? "truncate" : "absolute inset-0"
+        }`}
         {...props}
       >
         {children}

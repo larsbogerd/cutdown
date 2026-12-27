@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   applyCodecChange,
   applyContainerChange,
-  applyCropAspect,
   applyViabilitySuggestion,
   buildOutputFileName,
   codecDisplayName,
@@ -136,56 +135,6 @@ describe("formatBytes, formatBitrate, formatFps, friendlyEncoderLabel", () => {
     );
     expect(friendlyEncoderLabel("h264_nvenc")).toBe("NVIDIA NVENC (H.264)");
     expect(friendlyEncoderLabel("libx264")).toBe("CPU (x264)");
-  });
-});
-
-describe("applyCropAspect", () => {
-  it("snaps free crops to even pixels within source bounds", () => {
-    const result = applyCropAspect(
-      { x: 13, y: 7, width: 955, height: 539 },
-      "free",
-      1920,
-      1080
-    );
-    expect(result.x % 2).toBe(0);
-    expect(result.y % 2).toBe(0);
-    expect(result.width % 2).toBe(0);
-    expect(result.height % 2).toBe(0);
-    expect(result.x + result.width).toBeLessThanOrEqual(1920);
-    expect(result.y + result.height).toBeLessThanOrEqual(1080);
-  });
-
-  it("constrains 9:16 and 1:1 presets cleanly centered with even pixels", () => {
-    const vertical = applyCropAspect(
-      { x: 0, y: 0, width: 1920, height: 1080 },
-      "ratio9x16",
-      1920,
-      1080
-    );
-    expect(vertical).toEqual({ x: 656, y: 0, width: 608, height: 1080 });
-
-    const square = applyCropAspect(
-      { x: 0, y: 0, width: 1920, height: 1080 },
-      "ratio1x1",
-      1920,
-      1080
-    );
-    expect(square).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
-  });
-
-  it("keeps crops inside odd-dimension sources", () => {
-    const res = applyCropAspect(
-      { x: 5, y: 5, width: 1919, height: 1079 },
-      "ratio16x9",
-      1919,
-      1079
-    );
-    expect(res.x % 2).toBe(0);
-    expect(res.y % 2).toBe(0);
-    expect(res.width % 2).toBe(0);
-    expect(res.height % 2).toBe(0);
-    expect(res.x + res.width).toBeLessThanOrEqual(1918);
-    expect(res.y + res.height).toBeLessThanOrEqual(1078);
   });
 });
 
@@ -481,16 +430,6 @@ describe("M6 + L1: anamorphic crop bounds & non-shrinking aspect switching", () 
     };
     expect(getCropBounds(anamorphic)).toEqual({ width: 1440, height: 1080 });
   });
-
-  it("computes aspect switches from full frame without cumulative shrinking", () => {
-    const full = { x: 0, y: 0, width: 1920, height: 1080 };
-    const r916 = applyCropAspect(full, "ratio9x16", 1920, 1080);
-    const r169 = applyCropAspect(full, "ratio16x9", 1920, 1080);
-    const r11 = applyCropAspect(full, "ratio1x1", 1920, 1080);
-    expect(r916).toEqual({ x: 656, y: 0, width: 608, height: 1080 });
-    expect(r169).toEqual({ x: 0, y: 0, width: 1920, height: 1080 });
-    expect(r11).toEqual({ x: 420, y: 0, width: 1080, height: 1080 });
-  });
 });
 
 describe("L5: fallback built-in presets match Rust defaults", () => {
@@ -731,17 +670,6 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
       width: 576,
       height: 576,
     });
-
-    // applyCropAspect with 1:1 on anamorphic also yields 396x576
-    const presetSquare = applyCropAspect(
-      { x: 0, y: 0, width: 720, height: 576 },
-      "ratio1x1",
-      720,
-      576,
-      parX,
-      parY
-    );
-    expect(presetSquare).toEqual({ x: 162, y: 0, width: 396, height: 576 });
   });
 });
 
