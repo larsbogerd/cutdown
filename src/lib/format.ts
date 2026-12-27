@@ -131,6 +131,21 @@ export function formatTimeLeft(seconds: number): string {
   return `${Math.round(safe / 60)} min left`;
 }
 
+/** Round Quality estimates up, promoting rounded values at unit boundaries. */
+export function formatBytesMax(maxBytes: number): string {
+  const safe = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
+  if (safe < 1_000) return `Up to ~${Math.ceil(safe)} B`;
+
+  for (const [unit, scale] of [["KB", 1_000], ["MB", 1_000_000]] as const) {
+    const whole = Math.ceil(safe / scale);
+    if (whole >= 1_000) continue;
+    const tenths = Math.ceil(safe / (scale / 10));
+    const value = tenths < 100 ? (tenths / 10).toFixed(1) : whole;
+    return `Up to ~${value} ${unit}`;
+  }
+  return `Up to ~${(Math.ceil(safe / 10_000_000) / 100).toFixed(2)} GB`;
+}
+
 /**
  * Format an honest min–max byte range for variable Quality-mode estimates
  * (e.g. "~45–95 MB", "~1.8–3.6 MB", "~800 KB–1.6 MB").
@@ -683,21 +698,43 @@ export function computeSplitPoint(
   };
 }
 
+/** File types offered for each codec. The first one is the default. */
+const CODEC_CONTAINERS: Record<VideoCodec, readonly ContainerFormat[]> = {
+  h264: ["mp4", "mkv"],
+  hevc: ["mp4", "mkv"],
+  av1: ["mp4", "mkv", "webm"],
+  vp9: ["webm", "mkv"],
+  proRes: ["mov"],
+};
+
+const CONTAINER_DEFAULT_CODEC: Record<ContainerFormat, VideoCodec> = {
+  mp4: "h264",
+  mkv: "h264",
+  mov: "proRes",
+  webm: "vp9",
+};
+
+/** Keeps the file type when the new codec allows it. */
 export function applyCodecChange(
   settings: ExportSettings,
   codec: VideoCodec
 ): ExportSettings {
-  let container: ContainerFormat = settings.container;
-  if (codec === "proRes") {
-    container = "mov";
-  } else if (container === "mov") {
-    container = "mp4";
-  }
-  return {
-    ...settings,
-    codec,
-    container,
-  };
+  const allowed = CODEC_CONTAINERS[codec];
+  const container = allowed.includes(settings.container)
+    ? settings.container
+    : allowed[0];
+  return { ...settings, codec, container };
+}
+
+/** Keeps the codec when the new file type allows it. */
+export function applyContainerChange(
+  settings: ExportSettings,
+  container: ContainerFormat
+): ExportSettings {
+  const codec = CODEC_CONTAINERS[settings.codec].includes(container)
+    ? settings.codec
+    : CONTAINER_DEFAULT_CODEC[container];
+  return { ...settings, codec, container };
 }
 
 /**
@@ -779,13 +816,7 @@ export function suggestionLabel(suggestion: ViabilitySuggestion): string {
     return `Use ${formatFps(suggestion.dropFps)}`;
   }
   if ("switchCodec" in suggestion) {
-    const labelMap: Record<VideoCodec, string> = {
-      h264: "H.264",
-      hevc: "HEVC",
-      av1: "AV1",
-      proRes: "ProRes",
-    };
-    return `Switch to ${labelMap[suggestion.switchCodec]}`;
+    return `Switch to ${codecDisplayName(suggestion.switchCodec)}`;
   }
   if ("trimUnderSeconds" in suggestion) {
     return `Trim to ${formatDurationCompactClock(suggestion.trimUnderSeconds)}`;
@@ -816,6 +847,7 @@ const ENCODER_LABELS: Record<string, string> = {
   libx265: "CPU (x265)",
   libsvtav1: "CPU (SVT-AV1)",
   "libaom-av1": "CPU (libaom AV1)",
+  "libvpx-vp9": "CPU (VP9)",
   prores_ks: "CPU (ProRes)",
 };
 
@@ -930,6 +962,8 @@ export function codecDisplayName(codec: VideoCodec): string {
       return "HEVC";
     case "av1":
       return "AV1";
+    case "vp9":
+      return "VP9";
     case "proRes":
       return "ProRes";
   }

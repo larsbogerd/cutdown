@@ -56,7 +56,7 @@ pub struct EncoderSupport {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HardwareCapabilities {
-    /// Only encoders that successfully produced a frame are present.
+    /// Only encoders that successfully produced a frame are present. Includes libopus.
     pub encoders: BTreeMap<String, EncoderSupport>,
     pub tone_map: ToneMapStrategy,
     pub version: String,
@@ -82,6 +82,8 @@ impl HardwareCapabilities {
 struct Cache {
     path: PathBuf,
     modified: std::time::SystemTime,
+    /// A release that checks other encoders must not reuse this result.
+    probed: Vec<String>,
     caps: HardwareCapabilities,
 }
 
@@ -119,6 +121,7 @@ fn version(binary: &Path) -> Option<String> {
     text.lines().next().map(str::to_owned)
 }
 
+const SILENCE: &str = "anullsrc=r=48000:cl=stereo";
 const PQ: &str = "nullsrc=s=256x256:r=24:d=0.1,format=yuv420p10le,geq=lum='64+659*X/255':cb=512:cr=512,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084";
 struct Probes<'a> {
     binary: &'a Path,
@@ -138,8 +141,14 @@ impl Probes<'_> {
         if let Some(path) = device {
             cmd.arg("-vaapi_device").arg(path);
         }
+        let one_frame: &[&str] = if input == SILENCE {
+            &["-frames:a", "1"]
+        } else {
+            &["-frames:v", "1", "-an"]
+        };
         succeeds(
-            cmd.args(["-f", "lavfi", "-i", input, "-frames:v", "1", "-an"])
+            cmd.args(["-f", "lavfi", "-i", input])
+                .args(one_frame)
                 .args(args)
                 .args(["-f", "null", "-"])
                 .stdout(Stdio::null()),
@@ -154,6 +163,12 @@ impl Probes<'_> {
     }
 
     fn check_encoder(&self, name: &str, device: Option<&Path>) -> Option<EncoderSupport> {
+        if name == "libopus" {
+            let args = ["-c:a".into(), name.to_string()];
+            return self
+                .probe(SOFTWARE_TIMEOUT, None, SILENCE, &args)
+                .then(EncoderSupport::default);
+        }
         let software = !name.contains('_') || name == "prores_ks";
         let test = |ten_bit: bool, extra: &[String]| {
             let mut args = vec!["-c:v".into(), name.to_string()];
@@ -252,17 +267,14 @@ pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> Har
     let binary = &paths.ffmpeg;
     let version = version(binary).unwrap_or_default();
     let modified = fs::metadata(binary).and_then(|m| m.modified()).ok();
-    if let Some(path) = cache_file
-        && !version.is_empty()
-        && let Ok(data) = fs::read(path)
-        && let Ok(cache) = serde_json::from_slice::<Cache>(&data)
-        && cache.path == *binary
-        && Some(cache.modified) == modified
-        && cache.caps.version == version
-    {
-        return cache.caps;
-    }
-    let mut names = vec!["libx264", "libx265", "libsvtav1", "prores_ks"];
+    let mut names = vec![
+        "libx264",
+        "libx265",
+        "libsvtav1",
+        "libvpx-vp9",
+        "prores_ks",
+        "libopus",
+    ];
     let devices = if cfg!(target_os = "linux") {
         render_nodes()
     } else {
@@ -289,6 +301,18 @@ pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> Har
         if !devices.is_empty() {
             names.extend(["h264_vaapi", "hevc_vaapi", "av1_vaapi"]);
         }
+    }
+    let probed: Vec<String> = names.iter().map(|&name| name.into()).collect();
+    if let Some(path) = cache_file
+        && !version.is_empty()
+        && let Ok(data) = fs::read(path)
+        && let Ok(cache) = serde_json::from_slice::<Cache>(&data)
+        && cache.path == *binary
+        && Some(cache.modified) == modified
+        && cache.caps.version == version
+        && cache.probed == probed
+    {
+        return cache.caps;
     }
     let probes = Probes {
         binary,
@@ -345,6 +369,7 @@ pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> Har
             &Cache {
                 path: binary.clone(),
                 modified,
+                probed,
                 caps: caps.clone(),
             },
         );

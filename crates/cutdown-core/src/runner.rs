@@ -298,7 +298,7 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         };
         let text = String::from_utf8_lossy(&result.stderr);
         self.log.stderr.append(&result.stderr);
-        if !result.status.success() || !text.trim().is_empty() {
+        if !result.status.success() || has_unexpected_probe_stderr(&text) {
             return Err(CutdownError::from_ffmpeg(command, text.into_owned(), false));
         }
         Ok(result.stdout)
@@ -423,9 +423,39 @@ impl ProgressParser {
     }
 }
 
+/// FFmpeg 8.0.x logs a benign `[opus @ 0x...] Error parsing Opus packet header.`
+/// warning during `ffprobe -count_packets` on valid WebM/Opus files (upstream
+/// ticket #11433, fixed in commit `618fc15e`). Ignore only that exact line when
+/// `ffprobe` itself exits 0; all other stderr output still fails validation.
+fn is_benign_opus_probe_line(line: &str) -> bool {
+    line.starts_with("[opus @ ") && line.ends_with("] Error parsing Opus packet header.")
+}
+
+fn has_unexpected_probe_stderr(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| !is_benign_opus_probe_line(line))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_stderr_ignores_only_benign_ffmpeg8_opus_header_noise() {
+        assert!(!has_unexpected_probe_stderr(""));
+        assert!(!has_unexpected_probe_stderr(
+            "[opus @ 0x564dad5bc8c0] Error parsing Opus packet header.\n"
+        ));
+        assert!(has_unexpected_probe_stderr(
+            "[opus @ 0x564dad5bc8c0] Error parsing Opus packet header.\n[matroska @ 0x1] Invalid data found\n"
+        ));
+        assert!(has_unexpected_probe_stderr(
+            "[h264 @ 0x1] corrupted macroblock\n"
+        ));
+    }
     #[test]
     fn only_replaces_video_extensions() {
         for (name, expected) in [

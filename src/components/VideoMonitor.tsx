@@ -1,3 +1,4 @@
+import type { PreviewAudio } from "../lib/previewAudio";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Crop, Headphones, Loader2, X } from "lucide-react";
 import type {
@@ -19,6 +20,7 @@ import { NumberField } from "./NumberField";
 import { Button, IconButton, Notice, Select } from "./controls";
 
 interface VideoMonitorProps {
+  previewAudio: PreviewAudio;
   media: MediaInfo | null;
   preview: PreviewSession | null;
   previewError: string | null;
@@ -67,6 +69,7 @@ const ASPECT_OPTIONS: Array<{ id: CropAspectPreset; label: string }> = [
 ];
 
 export function VideoMonitor({
+  previewAudio,
   media,
   preview,
   previewError,
@@ -309,6 +312,13 @@ export function VideoMonitor({
     return () => window.clearTimeout(timer);
   }, [playing, cropMode, preview?.strategy, currentTime]);
 
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.muted = previewAudio.muted;
+    vid.volume = previewAudio.muted ? 0 : previewAudio.level / 100;
+  }, [previewAudio, activeVideoUrl, preview?.ready, media?.path]);
+
   // Sync play/pause & shuttle playbackRate
   useEffect(() => {
     const vid = videoRef.current;
@@ -317,7 +327,6 @@ export function VideoMonitor({
     const forwardRate = shuttleRate > 0 ? shuttleRate : 1;
 
     if (vid && preview?.ready) {
-      vid.muted = false;
       vid.playbackRate = Math.max(0.25, Math.min(8, forwardRate));
       if (playing && shuttleRate >= 0) {
         setSeekStalled(false);

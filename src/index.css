@@ -176,7 +176,48 @@ summary:focus-visible,
   }
 }
 
+/*
+ * A soft light passes over the filmstrip while sharper tiles load. Not yellow,
+ * which is reserved for the kept part. The delay hides it for quick loads.
+ */
+.strip-loading {
+  opacity: 0;
+  animation: strip-loading-in 150ms ease-out 120ms forwards;
+}
+
+.strip-loading::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 30%,
+    rgb(240 240 240 / 0.16) 50%,
+    transparent 70%
+  );
+  transform: translateX(-100%);
+  animation: strip-loading-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes strip-loading-in {
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes strip-loading-sweep {
+  to {
+    transform: translateX(100%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .strip-loading::after {
+    animation: none;
+    transform: none;
+    background: rgb(240 240 240 / 0.08);
+  }
+
   *,
   *::before,
   *::after {
