@@ -10,12 +10,13 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   frontend:
     name: Frontend (TypeScript + Vitest + Build)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -25,20 +26,50 @@ jobs:
 
   rust-and-media:
     name: Rust & Real FFmpeg Suite (${{ matrix.os }})
+    if: github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && fromJson('["macos-latest","windows-latest","ubuntu-latest"]') || fromJson('["ubuntu-latest"]') }}
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether Rust or CI files changed
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+            files="$(git diff --name-only "$base...HEAD")"
+          else
+            before="${{ github.event.before }}"
+            if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
+              echo "rust=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            files="$(git diff --name-only "$before" "${{ github.sha }}" 2>/dev/null || echo "Cargo.toml")"
+          fi
+          if printf '%s\n' "$files" | grep -qE '^(crates/|src-tauri/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "No Rust files changed; skipping Rust checks."
+          fi
 
       - uses: oven-sh/setup-bun@v2
+        if: steps.changes.outputs.rust == 'true'
       - run: bun install --frozen-lockfile
+        if: steps.changes.outputs.rust == 'true'
       - run: bun run build
+        if: steps.changes.outputs.rust == 'true'
 
       - name: Install Linux Tauri & FFmpeg dependencies
-        if: runner.os == 'Linux'
+        if: steps.changes.outputs.rust == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -53,40 +84,33 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
 
-      - name: Install macOS FFmpeg
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-
-      - name: Install Windows FFmpeg
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
-          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract -Force
-          $binDir = (Get-ChildItem -Path ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
-          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & (Join-Path $binDir "ffmpeg.exe") -version | Select-Object -First 2
-
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.rust == 'true'
         with:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.rust == 'true'
 
       - name: Check formatting
+        if: steps.changes.outputs.rust == 'true'
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: steps.changes.outputs.rust == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run full Rust & real FFmpeg/ffprobe tests
-        run: cargo test --workspace -- --nocapture --test-threads=4
+      # Heavy end-to-end FFmpeg re-encode tests (`integration_media`) run on release tags and
+      # manual dispatches; PRs and merges run the fast unit test suite (~5 s).
+      - name: Run Rust unit tests
+        if: steps.changes.outputs.rust == 'true'
+        run: cargo test --workspace --lib -- --nocapture --test-threads=4
 
   ffmpeg-downloads:
     name: Pinned FFmpeg downloads
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -99,17 +123,28 @@ jobs:
 
   package:
     name: Desktop Bundle (${{ matrix.os }})
-    needs: [frontend, rust-and-media, ffmpeg-downloads]
+    needs: [frontend, ffmpeg-downloads]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        include:
+          - os: macos-14
+            platform: macos-aarch64
+            artifact: cutdown-macos-latest
+          - os: windows-latest
+            platform: windows-x86_64
+            artifact: cutdown-windows-latest
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            artifact: cutdown-ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - run: bun run build
 
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
@@ -134,8 +169,33 @@ jobs:
             gstreamer1.0-alsa \
             xz-utils
 
+      # Download the pinned FFmpeg build once: used by the full real-FFmpeg test suite on every OS
+      # (instead of slow brew/apt installs) and reused directly for the Windows portable zip.
+      - name: Download pinned FFmpeg for tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          bun scripts/pack-ffmpeg-assets.mjs download --platform "${{ matrix.platform }}" --out "$RUNNER_TEMP/ffmpeg"
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
       - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full Rust & real FFmpeg/ffprobe tests
+        shell: bash
+        run: |
+          ffmpeg_dir="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || printf '%s' "$RUNNER_TEMP")/ffmpeg"
+          export PATH="$ffmpeg_dir:$PATH"
+          ffmpeg -version | head -n 2
+          cargo test --workspace -- --nocapture --test-threads=4
 
       - name: Build Tauri desktop bundle
         shell: bash
@@ -187,9 +247,7 @@ jobs:
           Copy-Item LICENSE "$stage/LICENSE.txt"
           # Cutdown looks for this file to know that it is a portable copy.
           Set-Content "$stage/portable.txt" "Keep this file next to cutdown.exe. It makes Cutdown use the FFmpeg in the binaries folder."
-          # Adds the license of FFmpeg and a link to its source code too.
-          bun scripts/pack-ffmpeg-assets.mjs download --platform windows-x86_64 --out "$stage/binaries"
-          if ($LASTEXITCODE -ne 0) { throw "Could not get FFmpeg for the portable zip" }
+          Copy-Item -Recurse "$env:RUNNER_TEMP\ffmpeg" "$stage\binaries"
           foreach ($program in "ffmpeg", "ffprobe") {
             & "$stage/binaries/$program.exe" -version | Select-Object -First 1
             if ($LASTEXITCODE -ne 0) { throw "$program does not run" }
@@ -198,7 +256,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cutdown-${{ matrix.os }}
+          name: ${{ matrix.artifact }}
           path: |
             target/release/bundle/dmg/*.dmg
             target/release/bundle/macos/*.app
