@@ -530,9 +530,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 "This FFmpeg cannot tone-map HDR. Preserve HDR with HEVC, AV1, VP9 or ProRes, or choose another FFmpeg build.",
             ));
         }
-        if s.codec == VideoCodec::H264 {
-            notes.push("H.264 is 8-bit. HDR will be tone-mapped to SDR.".into());
-        } else if s.codec == VideoCodec::Vp9 && s.hdr_handling != HdrHandling::ToneMapSdr {
+        if s.codec == VideoCodec::Vp9 && s.hdr_handling != HdrHandling::ToneMapSdr {
             notes.push(
                 "This FFmpeg build's VP9 encoder is 8-bit only. HDR will be tone-mapped to SDR."
                     .into(),
@@ -715,16 +713,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             .as_ref()
             .map(|source| source.fit_ceiling(m, crop, dimensions, fps, s.codec));
         classify(&mut plan, moving);
-        if let Some(ceiling) = plan.ceiling {
-            if ceiling < plan.floor {
-                plan.floor = ceiling / 2;
-            }
-            if ceiling < plan.budget_bitrate() {
-                plan.estimate.notes.push(
-                    "More bitrate wouldn't visibly improve on your source, so this stays below the limit."
-                        .into(),
-                );
-            }
+        if let Some(ceiling) = plan.ceiling
+            && ceiling < plan.floor
+        {
+            plan.floor = ceiling / 2;
         }
         plan.estimate.video_bps = Some(plan.fit_bitrate());
     } else if let RateControl::TargetBitrate { video_kbps } = mode {
@@ -737,10 +729,6 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         let (_, sharp) = bitrate_bounds(s.codec, moving);
         if (bps as f64) < sharp {
             plan.estimate.viability = ViabilityLevel::Amber;
-            plan.estimate.notes.push(format!(
-                "About {:.1} Mbps or more looks sharp at this resolution and frame rate.",
-                sharp / 1e6
-            ));
         }
     }
     let video_bytes =

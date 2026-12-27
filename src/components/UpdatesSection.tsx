@@ -140,7 +140,6 @@ export function UpdatesSection({
 
       <CheckField
         label="Check for updates when Cutdown starts"
-        hint="Asks GitHub for the latest version. When this is off, Cutdown only goes online if you check yourself. FFmpeg is only downloaded when you click Download or Update."
         checked={checkOnLaunch}
         onChange={onCheckOnLaunchChange}
       />

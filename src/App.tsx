@@ -40,7 +40,6 @@ import {
   applyPreset,
   applyViabilityFix,
   buildOutputFileName,
-  codecSwitchNote,
   codecUnavailableReason,
   computeAspectMatchedCrop,
   computeCroppedOutputResolution,
@@ -199,7 +198,6 @@ export default function App() {
   const [builtInPresets, setBuiltInPresets] = useState<Preset[]>([]);
   const [customPresets, setCustomPresets] = useState<Preset[]>([]);
   const [activePreset, setActivePreset] = useState<PresetSelection | null>(null);
-  const [formatNote, setFormatNote] = useState<string | null>(null);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
 
   // Active clip & preview state
@@ -309,7 +307,6 @@ export default function App() {
     setCustomCropAspectRatio(edit.customCropAspectRatio);
     setAspectRatioLocked(edit.aspectRatioLocked);
     setActivePreset(edit.activePreset);
-    setFormatNote(null);
   }, []);
 
   const restoreEdit = useCallback((action: "undo" | "redo") => {
@@ -678,7 +675,6 @@ export default function App() {
         setCropAspect("free");
         setCustomCropAspectRatio(null);
         setMedia(probed);
-        setFormatNote(null);
         setEditingQueueItemId(queueItemId);
 
         let nextSettings: ExportSettings;
@@ -806,7 +802,6 @@ export default function App() {
     cancelCropSession();
     setEditDragging(false);
     setMedia(null);
-    setFormatNote(null);
     setPreview(null);
     setPreviewError(null);
     setClipLoadError(null);
@@ -1009,10 +1004,6 @@ export default function App() {
     const next = matchSourceFormat(
       edited, mediaRef.current, capabilitiesRef.current
     ).settings;
-    if (next.container !== previous.container || next.codec !== previous.codec) {
-      // The inspector explains a matched format itself.
-      setFormatNote(next.matchFormat ? null : codecSwitchNote(previous, next));
-    }
     if (next.resolution !== previous.resolution) {
       baseResolutionRef.current = next.resolution;
     }
@@ -1621,7 +1612,6 @@ export default function App() {
   const handleSelectPreset = (preset: Preset, builtIn: boolean) => {
     baseResolutionRef.current = preset.settings.resolution;
     setCustomCropAspectRatio(null);
-    setFormatNote(null);
     setActivePreset({ name: preset.name, builtIn });
     setSettings((prev) => applyPreset(prev, preset.settings, builtIn, media, capabilities, preview));
   };
@@ -1642,7 +1632,6 @@ export default function App() {
         ]);
       }
       setActivePreset({ name, builtIn: false });
-      setFormatNote(null);
     } catch (err) {
       setAppError(normalizeCutdownError(err).summary);
     }
@@ -1672,7 +1661,6 @@ export default function App() {
     const next = matchSourceFormat(
       applyViabilityFix(prev, fix), media, capabilities
     ).settings;
-    if (next.codec !== prev.codec) setFormatNote(null);
     if (next.resolution !== prev.resolution) {
       baseResolutionRef.current = deriveBaseResolutionFromCropped(
         next.resolution,
@@ -2361,7 +2349,6 @@ export default function App() {
           estimateError={estimateError}
           estimating={estimating}
           capabilities={capabilities}
-          formatNote={formatNote}
           capabilitiesProbing={capabilitiesProbing}
           ffmpegAvailable={ffmpegStatus?.available ?? true}
           builtInPresets={builtInPresets}
