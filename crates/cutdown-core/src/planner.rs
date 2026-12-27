@@ -957,7 +957,12 @@ fn quality_range(
         return (rate * 0.65, rate, rate * 1.45);
     };
     let (typical, max) = if is_capped(stop) {
-        (rate.min(cap), (rate * BUSY).min(cap))
+        let ceiling = if stop == QualityStop::MatchSource {
+            cap.min(pixels * MATCH_MAX_BPP)
+        } else {
+            (rate * BUSY).min(cap)
+        };
+        (rate.min(ceiling), ceiling)
     } else {
         // Even near-lossless exports stay within a few times the source.
         let multiple = if stop == QualityStop::High { 2.5 } else { 4.5 };
