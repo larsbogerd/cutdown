@@ -7,7 +7,6 @@ import {
   applyViabilityFix,
   buildOutputFileName,
   codecDisplayName,
-  codecSwitchNote,
   codecUnavailableReason,
   CONTAINER_CODECS,
   containerUnavailableReason,
@@ -51,7 +50,6 @@ import {
   snapToFrameStart,
   sourceFormat,
   sourceVideoBitrate,
-  staysWithinSource,
   stripKnownVideoExtension,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
@@ -317,7 +315,7 @@ describe("Fit to size warnings", () => {
     );
   });
 
-  it("introduces the fixes for a tight limit", () => {
+  it("warns concisely for a tight limit without a lead-in line", () => {
     const hint = (count: number) =>
       describeSizeWarning(
         estimateOf({ fixes: Array(count).fill(fixOf([to720p])) }),
@@ -325,10 +323,9 @@ describe("Fit to size warnings", () => {
       );
     expect(hint(3)).toEqual({
       message: "100 MB is tight for this clip. Fast scenes may look blurry.",
-      hint: "Any of these should fix it:",
+      hint: null,
     });
-    expect(hint(2).hint).toBe("Either of these should fix it:");
-    expect(hint(1).hint).toBe("This should fix it:");
+    expect(hint(1).hint).toBeNull();
     expect(hint(0).hint).toBeNull();
   });
 
@@ -338,11 +335,11 @@ describe("Fit to size warnings", () => {
     const soft = fixOf([to720p], { resultingViability: "amber" });
     expect(red(soft, soft)).toEqual({
       message: "This clip won't fit in 10 MB at 1080p, 60 fps.",
-      hint: "These fit, but will look soft:",
+      hint: "Fits, but will look soft.",
     });
-    expect(red(soft).hint).toBe("This fits, but will look soft:");
-    expect(red(fixOf([to720p])).hint).toBe("This fits:");
-    expect(red(fixOf([to720p]), fixOf([to30fps])).hint).toBe("These fit:");
+    expect(red(soft).hint).toBe("Fits, but will look soft.");
+    expect(red(fixOf([to720p])).hint).toBeNull();
+    expect(red(fixOf([to720p]), fixOf([to30fps])).hint).toBeNull();
   });
 
   it("explains a dead end in plain text", () => {
@@ -702,11 +699,11 @@ describe("formatBytesMax", () => {
     [1_070_000_000, "1.07 GB"],
     [1_440_000_001, "1.45 GB"],
   ])("rounds %s bytes up to %s", (bytes, expected) => {
-    expect(formatBytesMax(bytes)).toBe(`Up to ~${expected}`);
+    expect(formatBytesMax(bytes)).toBe(`Up to ${expected}`);
   });
 
   it.each([-1, NaN, Infinity, -Infinity])("treats %s as zero", (bytes) => {
-    expect(formatBytesMax(bytes)).toBe("Up to ~0 B");
+    expect(formatBytesMax(bytes)).toBe("Up to 0 B");
   });
 });
 
@@ -1007,20 +1004,6 @@ describe("file type and codec", () => {
     }
   });
 
-  it("explains automatic codec changes only", () => {
-    const base = createDefaultSettings();
-    const webm = applyContainerChange(base, "webm");
-    expect(codecSwitchNote(base, webm)).toBe(
-      "Switched to VP9 — WebM doesn't support H.264."
-    );
-    expect(codecSwitchNote(webm, base)).toBe(
-      "Switched to H.264 — MP4 doesn't support VP9."
-    );
-    const av1 = applyCodecChange(webm, "av1");
-    expect(codecSwitchNote(webm, av1)).toBeNull();
-    expect(codecSwitchNote(av1, applyContainerChange(av1, "mp4"))).toBeNull();
-  });
-
   it("suspends Fit to size for ProRes and restores the exact limit on leaving MOV", async () => {
     const settings: ExportSettings = {
       ...createDefaultSettings(),
@@ -1053,7 +1036,6 @@ describe("file type and codec", () => {
     const cpu = { ...mov, hardwareAcceleration: false };
     const next = applyContainerChange(cpu, "mp4", caps);
     expect(next.codec).toBe("av1");
-    expect(codecSwitchNote(cpu, next)).toBe("Switched to AV1 — HEVC is unavailable.");
   });
 
   it("requires Opus for WebM only when the clip includes selected audio", () => {
@@ -1201,22 +1183,10 @@ describe("Match source size", () => {
     bitrate: 10_000_000,
     audioTracks: [{ audioIndex: 0, bitrate: 200_000 }] as MediaInfo["audioTracks"],
   };
-  const estimate = (bytes: number, max?: number) =>
-    ({ durationSeconds: 8, estimatedBytes: bytes, estimatedBytesMax: max }) as ExportEstimate;
 
   it("reads the clip's video bitrate without its audio", () => {
     expect(sourceVideoBitrate(media)).toBe(9_800_000);
     expect(sourceVideoBitrate({ ...media, bitrate: null })).toBeNull();
     expect(sourceVideoBitrate({ ...media, bitrate: 150_000 })).toBeNull();
-  });
-
-  it("promises to stay within the source only when that is certain", () => {
-    expect(staysWithinSource(null, null)).toBe(true);
-    expect(staysWithinSource(media, null)).toBe(true);
-    expect(staysWithinSource(media, estimate(6_000_000, 9_900_000))).toBe(true);
-    // A larger resolution needs more data than the source has.
-    expect(staysWithinSource(media, estimate(6_000_000, 10_100_000))).toBe(false);
-    expect(staysWithinSource(media, estimate(10_100_000))).toBe(false);
-    expect(staysWithinSource({ ...media, bitrate: null }, null)).toBe(false);
   });
 });

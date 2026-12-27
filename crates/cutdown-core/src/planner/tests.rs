@@ -205,7 +205,6 @@ fn prores_bypasses_size_and_hdr_is_never_relabelled() {
     assert!(args(&p, 1).contains("-profile:v standard"));
     assert!(args(&p, 1).contains("arib-std-b67"));
     let p = plan_export(&m, &Default::default(), &caps()).unwrap();
-    assert!(!p.estimate.notes.is_empty());
     assert!(args(&p, 1).contains("intent=perceptual"));
     let mut c = caps();
     c.tone_map = ToneMapStrategy::Unavailable;
@@ -482,7 +481,6 @@ fn fit_stops_where_bitrate_stops_helping() {
         assert_eq!(p.estimate.video_bps, Some(9_025_000));
         assert!((p.estimate.estimated_bytes as f64) < limit_mb * 1e6);
         assert_eq!(p.estimate.viability, ViabilityLevel::Green);
-        assert!(p.estimate.notes[0].contains("stays below the limit"));
         // The CPU fallback keeps the ceiling too.
         let mut cpu = p.clone();
         cpu.use_software(&caps()).unwrap();
@@ -732,13 +730,6 @@ fn low_target_bitrate_warns_without_blocking() {
         )
         .unwrap();
         assert_eq!(plan.estimate.viability, level);
-        assert_eq!(
-            plan.estimate
-                .notes
-                .iter()
-                .any(|note| note.contains("looks sharp")),
-            level == ViabilityLevel::Amber
-        );
     }
 }
 

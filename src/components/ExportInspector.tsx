@@ -49,7 +49,6 @@ import {
   snapEvenFloor,
   snapEvenRound,
   sourceFormat,
-  staysWithinSource,
 } from "../lib/format";
 import { MATCH_SOURCE_PRESET } from "../lib/clipActions";
 import { rememberedRate, type RateMemory } from "../lib/rateMemory";
@@ -82,7 +81,6 @@ interface ExportInspectorProps {
   estimateError: string | null;
   estimating: boolean;
   capabilities: HardwareCapabilities | null;
-  formatNote: string | null;
   capabilitiesProbing: boolean;
   ffmpegAvailable: boolean;
   builtInPresets: Preset[];
@@ -185,7 +183,6 @@ export function ExportInspector({
   estimateError,
   estimating,
   capabilities,
-  formatNote,
   capabilitiesProbing,
   ffmpegAvailable,
   builtInPresets,
@@ -429,7 +426,9 @@ export function ExportInspector({
           (audioMuted || selectedTrackIndices.length === 0
             ? "No audio"
             : audioCount === 1
-              ? "With audio"
+              ? isWebm
+                ? "Opus"
+                : "AAC"
               : `${selectedTrackIndices.length} of ${audioCount} audio tracks`),
       ].filter((detail): detail is string => Boolean(detail))
     : [];
@@ -607,11 +606,9 @@ export function ExportInspector({
                   ))}
                 </Select>
               </Row>
-              <p className="text-note text-ink-2">
-                {fitTargetMb !== null
-                  ? `ProRes ignores the ${fitTargetMb} MB limit. Choose another codec to restore it.`
-                  : "The profile sets the size."}
-              </p>
+              {fitTargetMb !== null && (
+                <p className="text-note text-ink-2">Size limit paused.</p>
+              )}
             </>
           ) : (
             <>
@@ -647,15 +644,6 @@ export function ExportInspector({
                       ))}
                     </Select>
                   </Row>
-                  {rateMemory.quality === "matchSource" &&
-                    staysWithinSource(media, autoEstimate) && (
-                      // Not true for a custom bitrate, but keep its space.
-                      <p
-                        className={`text-note text-ink-2 ${customKbps === null ? "" : "invisible"}`}
-                      >
-                        Stays within the original&apos;s size.
-                      </p>
-                    )}
                 </>
               )}
 
@@ -692,7 +680,6 @@ export function ExportInspector({
 
                   <CheckField
                     label="Best quality, slower export"
-                    hint="Uses the CPU. Helps at tight limits."
                     checked={fit.maxQuality}
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
@@ -774,9 +761,9 @@ export function ExportInspector({
               })}
             </Select>
           </Row>
-          {(matched.note ?? formatNote) && (
+          {matched.note && (
             <p role="status" className="text-note text-ink-2">
-              {matched.note ?? formatNote}
+              {matched.note}
             </p>
           )}
 
@@ -905,12 +892,6 @@ export function ExportInspector({
             )}
           </Row>
 
-          {media?.video.isVfr && settings.fps === "matchSource" && (
-            <p className="text-note text-ink-2">
-              This clip&apos;s frame rate varies. The export uses a steady one.
-            </p>
-          )}
-
           {settings.codec !== "proRes" && (
             <BitrateControl
               customMbps={customKbps === null ? null : customKbps / 1000}
@@ -925,7 +906,7 @@ export function ExportInspector({
             />
           )}
           {customKbps !== null && media && estimate?.viability === "amber" && (
-            <Notice tone="warn">This may look soft.</Notice>
+            <Notice tone="warn">May look soft.</Notice>
           )}
           <Notes notes={customNotes} />
 
@@ -956,7 +937,11 @@ export function ExportInspector({
           )}
 
           <div className="min-h-7 flex items-center justify-between gap-2">
-            <label className="flex items-center gap-2 whitespace-nowrap cursor-pointer">
+            <label
+              className={`flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                settings.codec === "vp9" || hardwareUnused ? "opacity-50" : ""
+              }`}
+            >
               <Checkbox
                 checked={settings.hardwareAcceleration}
                 onChange={(e) =>
@@ -1003,12 +988,10 @@ export function ExportInspector({
 
           {!media || audioCount === 0 ? (
             <p className="text-ink-2">
-              {media
-                ? "This clip has no audio."
-                : "Open a clip to choose its audio tracks."}
+              {media ? "No audio tracks" : "Open a clip"}
             </p>
           ) : audioMuted ? (
-            <p className="text-ink-2">The export will have no audio.</p>
+            <p className="text-ink-2">Audio muted</p>
           ) : (
             <>
               <ul className="space-y-1">
@@ -1154,22 +1137,11 @@ export function ExportInspector({
                 Can&apos;t fit in {fitTargetMb} MB
               </Notice>
             ) : estimate ? (
-              <>
-                <span className="text-readout font-medium">
-                  {estimate.estimatedBytesMax != null
-                    ? formatBytesMax(estimate.estimatedBytesMax)
-                    : fitTargetMb !== null && settings.codec !== "proRes"
-                      ? `~${formatSizeUnderLimit(estimate.estimatedBytes)}`
-                      : `~${formatBytes(estimate.estimatedBytes)}`}
-                </span>
-                <span className="text-ink-2">
-                  {estimate.estimatedBytesMax != null
-                    ? "usually smaller"
-                    : fitTargetMb !== null && settings.codec !== "proRes"
-                      ? `of ${fitTargetMb} MB`
-                      : "estimated"}
-                </span>
-              </>
+              <span className="text-readout font-medium">
+                {estimate.estimatedBytesMax != null
+                  ? formatBytesMax(estimate.estimatedBytesMax)
+                  : `~${formatBytes(estimate.estimatedBytes)}`}
+              </span>
             ) : (
               <span className="text-ink-2">
                 {estimating

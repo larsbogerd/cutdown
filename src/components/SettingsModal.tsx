@@ -196,7 +196,6 @@ export function SettingsModal({
           />
           <CheckField
             label="Play a sound when an export finishes"
-            hint="Plays once after a successful export or batch, even when the preview is muted."
             checked={playExportSound}
             onChange={setPlayExportSound}
           />
