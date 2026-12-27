@@ -92,6 +92,7 @@ import {
 } from "./lib/updater";
 import { Banner } from "./components/controls";
 import { TopBar } from "./components/TopBar";
+import { changePreviewVolume, loadPreviewAudio, savePreviewAudio, togglePreviewMute } from "./lib/previewAudio";
 import { VideoMonitor } from "./components/VideoMonitor";
 import { TrimTimeline } from "./components/TrimTimeline";
 import { ExportInspector } from "./components/ExportInspector";
@@ -163,6 +164,9 @@ export default function App() {
     number | null
   >(null);
   const [aspectRatioLocked, setAspectRatioLocked] = useState(true);
+  const [previewAudio, setPreviewAudio] = useState(loadPreviewAudio);
+  useEffect(() => savePreviewAudio(previewAudio), [previewAudio]);
+
   const [soloAudioTrackIndex, setSoloAudioTrackIndex] = useState<number | null>(
     null
   );
@@ -1251,6 +1255,12 @@ export default function App() {
       if (!media || mod || e.altKey) return;
 
       switch (e.key) {
+        case "m":
+        case "M":
+          if (e.shiftKey || e.repeat || logOpen) return;
+          e.preventDefault();
+          setPreviewAudio(togglePreviewMute);
+          break;
         case " ":
           e.preventDefault();
           handleTogglePlay();
@@ -1944,6 +1954,7 @@ export default function App() {
             )}
 
             <VideoMonitor
+              previewAudio={previewAudio}
               media={media}
               preview={preview}
               previewError={previewError}
@@ -1977,6 +1988,11 @@ export default function App() {
           </div>
 
           <TrimTimeline
+            previewAudio={previewAudio}
+            onTogglePreviewMute={() => setPreviewAudio(togglePreviewMute)}
+            onPreviewVolumeChange={(level) =>
+              setPreviewAudio((audio) => changePreviewVolume(audio, level))
+            }
             duration={clipDuration}
             frameDuration={frameDuration}
             currentTime={currentTime}

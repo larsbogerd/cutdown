@@ -1,3 +1,4 @@
+import type { PreviewAudio } from "../lib/previewAudio";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
@@ -8,6 +9,9 @@ import {
   Scissors,
   SkipBack,
   SkipForward,
+  Volume1,
+  Volume2,
+  VolumeX,
   ZoomIn,
 } from "lucide-react";
 import {
@@ -21,6 +25,9 @@ import { createStripLoader, type LoadedStrip, type StripWindow } from "../lib/zo
 import { Button, IconButton } from "./controls";
 
 interface TrimTimelineProps {
+  previewAudio: PreviewAudio;
+  onTogglePreviewMute: () => void;
+  onPreviewVolumeChange: (level: number) => void;
   duration: number;
   frameDuration: number;
   currentTime: number;
@@ -69,6 +76,9 @@ export function TrimTimeline({
   disabled,
   playing,
   canPlay,
+  previewAudio,
+  onTogglePreviewMute,
+  onPreviewVolumeChange,
   canSplit,
   shuttleRate,
   loopTrimRange,
@@ -499,11 +509,15 @@ export function TrimTimeline({
     );
   };
 
+  const volume = previewAudio.muted ? 0 : previewAudio.level;
+  const Speaker = previewAudio.muted ? VolumeX : volume <= 50 ? Volume1 : Volume2;
+  const muteLabel = previewAudio.muted ? "Unmute preview" : "Mute preview";
+
   return (
     <section className="shrink-0 mt-0.5 bg-panel">
-      {/* Playback on the left, trimming on the right. Wraps as two whole groups. */}
+      {/* Playback on the left, trimming on the right. Keep related controls together when wrapping. */}
       <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <span
             className={`min-w-24 text-readout font-medium ${
               disabled ? "text-ink-3" : "text-ink"
@@ -568,6 +582,34 @@ export function TrimTimeline({
             >
               <Repeat className="w-4 h-4" />
             </IconButton>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <IconButton
+              label={muteLabel}
+              title={muteLabel + " (M)"}
+              disabled={disabled}
+              onClick={onTogglePreviewMute}
+            >
+              <Speaker className="w-4 h-4" />
+            </IconButton>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={volume}
+              aria-label="Preview volume"
+              aria-valuetext={volume + "%"}
+              title={volume + "%"}
+              disabled={disabled}
+              className="w-20 h-7 accent-ink-2 hover:accent-ink cursor-pointer disabled:opacity-40"
+              onKeyDown={(e) => {
+                if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+                  e.stopPropagation();
+                }
+              }}
+              onChange={(e) => onPreviewVolumeChange(e.currentTarget.valueAsNumber)}
+            />
           </div>
 
           {shuttleRate !== 0 && (
