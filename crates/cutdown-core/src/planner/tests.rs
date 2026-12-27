@@ -343,7 +343,7 @@ fn low_and_balanced_never_outgrow_the_source() {
 }
 #[test]
 fn quality_ranges_contain_the_measured_exports() {
-    // Whole exports of real recordings, from docs/PHASE0_ENCODER_FINDINGS.md.
+    // Whole exports of real recordings used to calibrate quality ranges.
     for (width, height, fps, bitrate, seconds, stop, megabytes) in [
         (
             1920,

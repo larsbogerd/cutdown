@@ -333,7 +333,7 @@ export function VideoMonitor({
     }, 350);
   };
 
-  // Phase 0 finding: aim <video> seeks at frame midpoint (n + 0.5) / fps (40/40 exact vs 26/40 for n/fps)
+  // Aim <video> seeks at frame midpoint (n + 0.5) / fps so frames land accurately,
   // and coalesce rapid scrubs with a latest-wins queue.
   const applyVideoSeek = (targetTime: number) => {
     const vid = videoRef.current;
@@ -363,7 +363,7 @@ export function VideoMonitor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seekVersion]);
 
-  // Debounced full-res snapshot strictly when paused in Crop Mode on a 720p proxy (Phase 0 Sec. 6)
+  // Debounced full-res snapshot strictly when paused in Crop Mode on a 720p proxy
   useEffect(() => {
     if (playing || !cropMode || preview?.strategy !== "proxy") {
       setDebouncedCropSnapTime(null);
@@ -446,7 +446,7 @@ export function VideoMonitor({
     return () => cancelAnimationFrame(rafId);
   }, [playingForward, preview?.ready, syncPlaybackTime]);
 
-  // Phase 0 finding: FFmpeg snapshots need (n - 0.5) / fps (opposite of <video>),
+  // FFmpeg snapshots need (n - 0.5) / fps (opposite of <video>),
   // and snapshots are ONLY shown while proxy builds, if WebView decode/seek fails,
   // or debounced while paused in Crop Mode on a 720p proxy (never spamming during scrubs!).
   const showFrameImg =

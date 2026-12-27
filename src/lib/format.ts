@@ -916,7 +916,7 @@ export function isOverSizeLimit(
 }
 
 /** "1080p" or "4K" for common sizes, in any shape. Otherwise the exact size. */
-export function formatResolution({ width, height }: Dimensions): string {
+function formatResolution({ width, height }: Dimensions): string {
   const short = Math.min(width, height);
   if (short === 2160) return "4K";
   return [1440, 1080, 720, 480, 360].includes(short)

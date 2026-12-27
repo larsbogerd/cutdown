@@ -1,4 +1,4 @@
-import glintSoft from "../assets/glint-soft.wav";
+import glintSoft from "../assets/glint-soft.mp3";
 
 export async function playExportSound(enabled: boolean): Promise<void> {
   if (!enabled) return;
