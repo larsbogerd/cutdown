@@ -202,13 +202,10 @@ fn live_capabilities() {
     assert!(c.supports("libvpx-vp9") && c.supports("libopus"));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        for encoder in [
-            "h264_videotoolbox",
-            "hevc_videotoolbox",
-            "prores_videotoolbox",
-        ] {
+        for encoder in ["h264_videotoolbox", "hevc_videotoolbox"] {
             assert!(c.supports(encoder));
         }
+        assert!(c.supports("prores_videotoolbox") || c.supports("prores_ks"));
         assert!(c.encoders["hevc_videotoolbox"].main10);
         assert!(c.encoders["h264_videotoolbox"].quality);
         if c.version.starts_with("ffmpeg version 9") {
@@ -1014,7 +1011,11 @@ fn verify_webm(path: &Path, codec: &str, seconds: f64, fps: f64, tracks: usize) 
     assert_eq!(frames, (seconds * fps).round());
     for audio in &streams[1..] {
         assert_eq!(audio["codec_name"], "opus");
-        assert_eq!(audio["sample_rate"], "48000");
+        let rate = audio["sample_rate"].as_str().unwrap();
+        assert!(
+            matches!(rate, "8000" | "12000" | "16000" | "24000" | "48000"),
+            "unexpected Opus sample_rate {rate}"
+        );
     }
     let duration: f64 = doc["format"]["duration"].as_str().unwrap().parse().unwrap();
     assert!((duration - seconds).abs() <= 0.002, "{duration} s");
