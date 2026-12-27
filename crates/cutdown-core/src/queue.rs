@@ -56,6 +56,26 @@ impl BatchQueue {
             .map(|source| self.add(source, settings.clone()))
             .collect()
     }
+    /// Copies a job in any state into a new pending job directly below it. The
+    /// original is left alone, so a running export carries on.
+    pub fn duplicate(&mut self, id: u64, destination: PathBuf) -> Result<u64> {
+        let pos = self
+            .items
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or_else(|| CutdownError::new("This job has been removed."))?;
+        let copy = QueueItem {
+            id: self.next_id,
+            source: self.items[pos].source.clone(),
+            destination: Some(destination),
+            settings: self.items[pos].settings.clone(),
+            status: QueueItemStatus::Pending,
+        };
+        let id = copy.id;
+        self.next_id += 1;
+        self.items.insert(pos + 1, copy);
+        Ok(id)
+    }
     fn editable(&self, id: u64) -> Result<usize> {
         self.items
             .iter()
@@ -168,5 +188,96 @@ mod tests {
         assert_eq!(q.next_pending().unwrap().settings.trim_in, 3.0);
         q.remove(ids[1]).unwrap();
         assert_eq!(q.items()[0].settings, Default::default());
+    }
+
+    #[test]
+    fn duplicate_is_an_independent_pending_copy_below_the_original() {
+        let mut q = BatchQueue::default();
+        let settings = ExportSettings {
+            trim_in: 1.0,
+            trim_out: Some(4.0),
+            crop: Some(CropRect {
+                x: 2,
+                y: 4,
+                width: 640,
+                height: 360,
+            }),
+            audio: AudioSelection::Mute,
+            resolution: Resolution::Custom(Dimensions {
+                width: 1280,
+                height: 720,
+            }),
+            codec: VideoCodec::Hevc,
+            rate_control: RateControl::FitToSize {
+                target_mb: 10.0,
+                max_quality: true,
+            },
+            ..Default::default()
+        };
+        let ids = q.bulk_add(["a".into(), "b".into()], &settings);
+
+        let copy = q.duplicate(ids[0], "a_2.mp4".into()).unwrap();
+        assert!(!ids.contains(&copy));
+        assert_eq!(
+            q.items().iter().map(|i| i.id).collect::<Vec<_>>(),
+            [ids[0], copy, ids[1]]
+        );
+        let item = &q.items()[1];
+        assert_eq!(item.source, PathBuf::from("a"));
+        assert_eq!(item.destination, Some("a_2.mp4".into()));
+        assert_eq!(item.settings, settings);
+        assert!(matches!(item.status, QueueItemStatus::Pending));
+
+        q.update(copy, Default::default(), Some("other.mp4".into()))
+            .unwrap();
+        assert_eq!(q.items()[0].settings, settings);
+        assert_eq!(q.items()[0].destination, None);
+
+        assert!(q.duplicate(99, "c.mp4".into()).is_err());
+        assert_eq!(q.items().len(), 3);
+        assert_ne!(q.add("c".into(), Default::default()), copy);
+    }
+
+    #[test]
+    fn duplicate_copies_finished_and_running_jobs_as_pending() {
+        let mut q = BatchQueue::default();
+        let id = q.add("a".into(), Default::default());
+        let pending_copy = |q: &mut BatchQueue, name: &str| {
+            let copy = q.duplicate(id, name.into()).unwrap();
+            let item = &q.items()[1];
+            assert_eq!(item.id, copy);
+            assert!(matches!(item.status, QueueItemStatus::Pending));
+            q.remove(copy).unwrap();
+        };
+
+        q.start_next().unwrap();
+        pending_copy(&mut q, "running.mp4");
+        assert!(matches!(q.items()[0].status, QueueItemStatus::Running));
+
+        q.finish(id, Err(CutdownError::new("Damaged input")))
+            .unwrap();
+        pending_copy(&mut q, "failed.mp4");
+        assert!(matches!(q.items()[0].status, QueueItemStatus::Failed(_)));
+
+        q.update(id, Default::default(), None).unwrap();
+        q.start_next().unwrap();
+        q.cancel(id).unwrap();
+        pending_copy(&mut q, "cancelled.mp4");
+        assert!(matches!(q.items()[0].status, QueueItemStatus::Cancelled));
+
+        q.update(id, Default::default(), None).unwrap();
+        q.start_next().unwrap();
+        let result = ExportResult {
+            output_path: "done.mp4".into(),
+            size_bytes: 1,
+            encoder: "libx264".into(),
+            attempts: 1,
+            elapsed_seconds: 1.0,
+            ffmpeg_command: String::new(),
+            ffmpeg_stderr: String::new(),
+        };
+        q.finish(id, Ok(result)).unwrap();
+        pending_copy(&mut q, "completed.mp4");
+        assert!(matches!(q.items()[0].status, QueueItemStatus::Completed(_)));
     }
 }

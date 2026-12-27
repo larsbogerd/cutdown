@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppBootstrap,
   AppSettings,
+  CropRect,
   ContainerFormat,
   CutdownError,
   ExportEstimate,
@@ -17,6 +18,7 @@ import type {
   Preset,
   PreviewReadyEvent,
   PreviewSession,
+  QueueDuplicateResult,
   QueueItemView,
   QueueStateEvent,
 } from "../types/ipc";
@@ -97,7 +99,7 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
   },
   builtInPresets: [
     {
-      name: "Match Source — H.264 High",
+      name: "Match Source — H.264",
       settings: createDefaultSettings(),
     },
     {
@@ -165,6 +167,19 @@ export async function probeClip(path: string): Promise<MediaInfo> {
     throw normalizeCutdownError("Video probing requires the Cutdown desktop app.");
   }
   return invoke<MediaInfo>("probe_clip", { path });
+}
+
+/** One small JPEG frame of a clip, cropped like the export. */
+export async function clipThumbnail(
+  source: string,
+  at: number,
+  crop: CropRect | null
+): Promise<Blob> {
+  if (!isTauriEnvironment()) {
+    throw normalizeCutdownError("Thumbnails require the Cutdown desktop app.");
+  }
+  const jpeg = await invoke<ArrayBuffer>("clip_thumbnail", { source, at, crop });
+  return new Blob([jpeg], { type: "image/jpeg" });
 }
 
 export async function preparePreview(
@@ -302,6 +317,17 @@ export async function queueUpdate(
     destination,
   });
   return raw ? normalizeQueueState(raw) : null;
+}
+
+export async function queueDuplicate(
+  id: number
+): Promise<QueueDuplicateResult | null> {
+  if (!isTauriEnvironment()) return null;
+  const raw = await invoke<QueueDuplicateResult>("queue_duplicate", { id });
+  return {
+    state: normalizeQueueState(raw.state),
+    duplicatedItemId: raw.duplicatedItemId,
+  };
 }
 
 export async function queueRemove(id: number): Promise<QueueStateEvent | null> {

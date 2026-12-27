@@ -37,6 +37,10 @@ pub struct ExportPlan {
     audio: Vec<AudioOutput>,
     floor: u64,
     remaining: u64,
+    /// Fit to size: more video bitrate than this no longer improves on the source.
+    ceiling: Option<u64>,
+    /// Quality: video bitrate that keeps the export from outgrowing the source.
+    quality_cap: Option<u64>,
 }
 impl ExportPlan {
     pub fn is_hardware(&self) -> bool {
@@ -116,7 +120,12 @@ impl ExportPlan {
             _ => 980,
         }
     }
+    /// The size limit is a maximum, not a goal: stop where bitrate stops helping.
     fn fit_bitrate(&self) -> u64 {
+        let budget = self.budget_bitrate();
+        self.ceiling.map_or(budget, |ceiling| budget.min(ceiling))
+    }
+    fn budget_bitrate(&self) -> u64 {
         let rate = u128::from(self.remaining) * 8000 * self.retained_per_mille()
             / u128::from(self.duration_us);
         rate.min(u64::MAX.into()) as u64
@@ -479,6 +488,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             filter
         })
     };
+    let source = SourceRate::new(m);
     let mut plan = ExportPlan {
         estimate,
         needs_scale,
@@ -502,6 +512,8 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         audio,
         floor: 0,
         remaining,
+        ceiling: None,
+        quality_cap: None,
     };
     if let Some(t) = target {
         let two_pass = matches!(
@@ -545,80 +557,265 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 .notes
                 .push("AV1 uses single-pass SVT preset 8.".into());
         }
-        plan.estimate.video_bps = Some(plan.fit_bitrate());
+        // Viability depends on the budget alone, so tight limits ignore the ceiling.
         classify(&mut plan, pixels, t, overhead);
+        if let Some(source) = &source {
+            let ceiling = source.fit_ceiling(m, crop, dimensions, fps, s.codec);
+            plan.ceiling = Some(ceiling);
+            if ceiling < plan.floor {
+                plan.floor = ceiling / 2;
+            }
+            if ceiling < plan.budget_bitrate() {
+                plan.estimate.notes.push(
+                    "More bitrate wouldn't visibly improve on your source, so this stays below the limit."
+                        .into(),
+                );
+            }
+        }
+        plan.estimate.video_bps = Some(plan.fit_bitrate());
     } else if let RateControl::TargetBitrate { video_kbps } = mode {
-        plan.estimate.video_bps = Some(u64::from(video_kbps) * 1000);
+        let bps = u64::from(video_kbps) * 1000;
+        plan.estimate.video_bps = Some(bps);
+        let (_, sharp) = bitrate_bounds(s.codec, pixels);
+        if (bps as f64) < sharp {
+            plan.estimate.viability = ViabilityLevel::Amber;
+            plan.estimate.notes.push(format!(
+                "About {:.1} Mbps or more looks sharp at this resolution and frame rate.",
+                sharp / 1e6
+            ));
+        }
     }
-    // Quality has no fixed rate. Provide a rough estimate scaled by pixel throughput.
-    let video_rate = plan.estimate.video_bps.unwrap_or_else(|| {
-        let factor = if prores {
-            [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize]
-        } else if let RateControl::Quality(q) = mode {
-            let efficiency = match s.codec {
-                VideoCodec::Hevc => 0.75,
-                VideoCodec::Av1 => 0.58,
-                _ => 1.0,
-            };
-            [0.045, 0.095, 0.145, 0.27][q as usize] * efficiency
-        } else {
-            0.0
-        };
-        (pixels * factor) as u64
-    });
-    let video_bytes = (u128::from(video_rate) * u128::from(duration_us)).div_ceil(8_000_000);
-    let total = |video: u128| (fixed + video).min(u128::from(u64::MAX)) as u64;
-    plan.estimate.estimated_bytes = total(video_bytes);
-    if !prores && let RateControl::Quality(stop) = mode {
+    let video_bytes =
+        |rate: f64| (u128::from(rate as u64) * u128::from(duration_us)).div_ceil(8_000_000);
+    let total = |rate: f64| (fixed + video_bytes(rate)).min(u128::from(u64::MAX)) as u64;
+    if let (RateControl::Quality(stop), false) = (mode, prores) {
+        let cap = source
+            .as_ref()
+            .map(|source| source.quality_cap(pixels, fixed as f64 * 8.0 / duration));
+        let range = |stop| quality_range(s.codec, stop, pixels, source.as_ref(), cap);
+        if let Some(cap) = cap.filter(|_| is_capped(stop)) {
+            let may_outgrow = quality_bpp(s.codec, stop) * pixels * BUSY > cap;
+            // VideoToolbox can't limit its quality mode. On busy clips a plain bitrate there
+            // scored lower than the CPU at the same size, and it wastes space on easy ones.
+            let cpu = s.codec.software_encoder();
+            if may_outgrow && plan.estimate.encoder.ends_with("_videotoolbox") && caps.supports(cpu)
+            {
+                plan.estimate.encoder = cpu.into();
+                plan.device = None;
+            }
+            if may_outgrow {
+                // The encoder may spend its one-second buffer on top of the capped rate.
+                plan.quality_cap = Some((cap * duration / (duration + 1.0)) as u64);
+            }
+        }
         // Actual size depends on the footage, so show a range instead of one number.
-        plan.estimate.estimated_bytes_min = Some(total(video_bytes * 65 / 100));
-        plan.estimate.estimated_bytes_max = Some(total(video_bytes * 145 / 100));
-        plan.estimate
-            .notes
-            .extend(bloat_note(m, pixels, video_rate, stop));
+        let (min, typical, max) = range(stop);
+        plan.estimate.estimated_bytes = total(typical);
+        plan.estimate.estimated_bytes_min = Some(total(min));
+        plan.estimate.estimated_bytes_max = Some(total(max));
+        if let Some(source) = &source {
+            let source_bytes = source.total_bps * duration / 8.0;
+            // Upscales and higher frame rates need more data anyway.
+            let grows = if is_capped(stop) {
+                total(max) as f64 > source_bytes
+            } else {
+                typical > source.video_bps * 1.15
+            };
+            if pixels <= source.pixels * 1.05 && grows {
+                let smaller = [QualityStop::Balanced, QualityStop::Low]
+                    .into_iter()
+                    .filter(|&other| (other as usize) < stop as usize)
+                    .find(|&other| total(range(other).2) as f64 <= source_bytes);
+                plan.estimate
+                    .notes
+                    .push(bloat_note(source, source_bytes, smaller));
+            }
+        }
+    } else {
+        // Bitrate modes know their rate. ProRes scales with the pixel rate.
+        let rate = plan.estimate.video_bps.map_or_else(
+            || pixels * [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize],
+            |rate| rate as f64,
+        );
+        plan.estimate.estimated_bytes = total(rate);
     }
     Ok(plan)
 }
 
-/// Warns when a quality export will likely outgrow its source. Upscales and
-/// higher frame rates are excluded because they need more data anyway.
-fn bloat_note(m: &MediaInfo, pixels: f64, video_rate: u64, stop: QualityStop) -> Option<String> {
-    let bitrate = m.bitrate?;
-    let audio_bps: u64 = m.audio_tracks.iter().filter_map(|a| a.bitrate).sum();
-    // Zero means the probed bitrates contradict each other, not a tiny source.
-    let video_bps = Some(bitrate.saturating_sub(audio_bps)).filter(|&b| b > 0)?;
-    let v = &m.video;
-    let source_pixels =
-        f64::from(v.display_width) * f64::from(v.display_height) * v.nominal_fps().as_f64();
-    let suggestion = match stop {
-        QualityStop::Low => "Fit to size",
-        QualityStop::Balanced => "Low or Fit to size",
-        QualityStop::High | QualityStop::NearLossless => "Balanced or Fit to size",
-    };
-    (pixels <= source_pixels * 1.05 && video_rate > (video_bps as f64 * 1.15) as u64).then(|| {
-        format!(
-            "This quality level may produce a larger file than your {:.1} Mbps source. Try {suggestion} to shrink it.",
-            bitrate as f64 / 1e6
-        )
-    })
+/// What the probe says about the source's own bitrate.
+struct SourceRate {
+    total_bps: f64,
+    video_bps: f64,
+    /// Displayed pixels per second at the nominal frame rate.
+    pixels: f64,
+}
+impl SourceRate {
+    /// None when the bitrate is missing, or no larger than the audio alone.
+    fn new(m: &MediaInfo) -> Option<Self> {
+        let total = m.bitrate?;
+        let audio: u64 = m.audio_tracks.iter().filter_map(|a| a.bitrate).sum();
+        let video = total.checked_sub(audio).filter(|&bps| bps > 0)?;
+        let v = &m.video;
+        Some(Self {
+            total_bps: total as f64,
+            video_bps: video as f64,
+            pixels: f64::from(v.display_width)
+                * f64::from(v.display_height)
+                * v.nominal_fps().as_f64(),
+        })
+    }
+
+    /// Video bitrate that keeps the whole file, including new audio, within the
+    /// source. Only a higher resolution or frame rate raises it.
+    fn quality_cap(&self, pixels: f64, other_bps: f64) -> f64 {
+        // Audio can outweigh a tiny video stream. Never starve the video for it.
+        let video = self
+            .video_bps
+            .min(self.total_bps - other_bps)
+            .max(self.video_bps / 2.0);
+        video * 0.97 * (pixels / self.pixels).max(1.0)
+    }
+
+    /// Measured in docs/PHASE0_ENCODER_FINDINGS.md: the rate where VMAF levels off.
+    fn fit_ceiling(
+        &self,
+        m: &MediaInfo,
+        crop: Option<CropRect>,
+        output: Dimensions,
+        fps: Rational,
+        codec: VideoCodec,
+    ) -> u64 {
+        let v = &m.video;
+        let area = |w: u32, h: u32| f64::from(w) * f64::from(h);
+        let kept = crop.map_or(1.0, |r| {
+            area(r.width, r.height) / area(v.crop_width, v.crop_height)
+        });
+        let output_area = area(output.width, output.height);
+        let resize = output_area / (area(v.display_width, v.display_height) * kept);
+        // Downscaled footage has more detail per pixel.
+        let resize = if resize < 1.0 {
+            resize.powf(0.75)
+        } else {
+            resize
+        };
+        // Variable frame rate clips report a nominal rate far above the real one.
+        // Matching it only repeats frames, which cost almost nothing.
+        let nominal = v.nominal_fps();
+        let average = Some(v.avg_frame_rate.as_f64())
+            .filter(|&fps| fps > 0.0)
+            .unwrap_or(nominal.as_f64());
+        let cadence = if fps == nominal {
+            1.0
+        } else {
+            fps.as_f64() / average
+        };
+        let (mut multiple, enough_bpp) = if codec == VideoCodec::Av1 {
+            (2.0, 0.2)
+        } else {
+            (3.0, 0.3)
+        };
+        // AV1 sources hold more detail per bit.
+        if v.codec == "av1" {
+            multiple *= 1.5;
+        }
+        let matched = self.video_bps * kept * resize * cadence;
+        let pixels = output_area * fps.as_f64().min(average);
+        (matched * multiple)
+            .min(matched.max(pixels * enough_bpp))
+            // Hardware rate control is unreliable below this rate.
+            .max(pixels * 0.02) as u64
+    }
 }
 
-fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
-    // Product heuristics, separate from the measured 0.020 bpp routing cutoff.
-    let (min_bpp, sharp_bpp, minimum) = match plan.codec {
+/// Low and Balanced promise not to outgrow the source. The higher stops only warn.
+fn is_capped(stop: QualityStop) -> bool {
+    matches!(stop, QualityStop::Low | QualityStop::Balanced)
+}
+
+/// The busiest calibration footage needed almost twice the typical rate.
+const BUSY: f64 = 2.0;
+
+fn quality_bpp(codec: VideoCodec, stop: QualityStop) -> f64 {
+    let efficiency = match codec {
+        VideoCodec::Hevc => 0.75,
+        VideoCodec::Av1 => 0.58,
+        _ => 1.0,
+    };
+    [0.045, 0.095, 0.145, 0.27][stop as usize] * efficiency
+}
+
+/// Rough lowest, typical and highest video bitrate for a quality export.
+fn quality_range(
+    codec: VideoCodec,
+    stop: QualityStop,
+    pixels: f64,
+    source: Option<&SourceRate>,
+    cap: Option<f64>,
+) -> (f64, f64, f64) {
+    let bpp = quality_bpp(codec, stop);
+    let rate = pixels * bpp;
+    let (Some(source), Some(cap)) = (source, cap) else {
+        return (rate * 0.65, rate, rate * 1.45);
+    };
+    let (typical, max) = if is_capped(stop) {
+        (rate.min(cap), (rate * BUSY).min(cap))
+    } else {
+        // Even near-lossless exports stay within a few times the source.
+        let multiple = if stop == QualityStop::High { 2.5 } else { 4.5 };
+        let growth = (pixels / source.pixels).max(1.0);
+        let typical = rate.min(source.video_bps * multiple * growth);
+        (typical, typical * 1.45)
+    };
+    // A source far below the usual rate is probably easy to compress, such as a
+    // screen recording, so the export can end up much smaller too.
+    let density = source.video_bps / source.pixels / bpp;
+    (typical * (density * 0.18).clamp(0.06, 0.65), typical, max)
+}
+
+/// Only names a stop when its whole estimate stays below the source.
+fn bloat_note(source: &SourceRate, source_bytes: f64, smaller: Option<QualityStop>) -> String {
+    let stop = match smaller {
+        Some(QualityStop::Balanced) => "Balanced, or ",
+        Some(_) => "Low, or ",
+        None => "",
+    };
+    // Round down so the suggested limit is never above the source.
+    let megabytes = source_bytes / 1e6;
+    let limit = if megabytes >= 10.0 {
+        megabytes.floor()
+    } else {
+        (megabytes * 10.0).floor().max(1.0) / 10.0
+    };
+    format!(
+        "This quality level may produce a larger file than your {:.1} Mbps source. Try {stop}Fit to size below {limit} MB to shrink it.",
+        source.total_bps / 1e6
+    )
+}
+
+/// Lowest usable and lowest sharp video bitrate for a pixel rate.
+/// Product heuristics, separate from the measured 0.020 bpp routing cutoff.
+fn bitrate_bounds(codec: VideoCodec, pixels: f64) -> (f64, f64) {
+    let (min_bpp, sharp_bpp, minimum) = match codec {
         VideoCodec::H264 => (0.008, 0.06, 180000.0_f64),
         VideoCodec::Hevc => (0.005, 0.04, 120000.0),
         _ => (0.004, 0.03, 96000.0),
     };
-    plan.floor = minimum.max(pixels * min_bpp).ceil() as u64;
-    let sharp = (pixels * sharp_bpp).max(minimum * 2.0);
+    (
+        minimum.max(pixels * min_bpp),
+        (pixels * sharp_bpp).max(minimum * 2.0),
+    )
+}
+
+fn classify(plan: &mut ExportPlan, pixels: f64, t: u64, overhead: u64) {
+    let (floor, sharp) = bitrate_bounds(plan.codec, pixels);
+    plan.floor = floor.ceil() as u64;
     let rate = sharp * 1000.0 / plan.retained_per_mille() as f64
         + overhead as f64 * 8.0
         + plan.estimate.audio_bps.iter().sum::<u64>() as f64;
+    let b = plan.budget_bitrate();
     let e = &mut plan.estimate;
     let max_seconds = t.saturating_sub(8193) as f64 * 8.0 / rate;
     e.max_recommended_seconds = Some(max_seconds);
-    let b = e.video_bps.unwrap_or_default();
     if b < plan.floor {
         e.viability = ViabilityLevel::Red;
     } else if (b as f64) < sharp {

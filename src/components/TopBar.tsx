@@ -1,14 +1,15 @@
-import {
-  AlertTriangle,
-  FolderOpen,
-  Layers,
-  Loader2,
-  Settings,
-  Terminal,
-  X,
-} from "lucide-react";
+import { CircleAlert, Layers, Loader2, Settings, X } from "lucide-react";
 import type { FfmpegStatus, MediaInfo } from "../types/ipc";
 import type { UpdaterState } from "../lib/updater";
+import {
+  fileNameFromPath,
+  formatBytes,
+  formatDurationCompactClock,
+  formatFps,
+  getClipDuration,
+  hdrFormatLabel,
+} from "../lib/format";
+import { Banner, Button, IconButton } from "./controls";
 import { UpdateStatusButton } from "./UpdateStatusButton";
 
 interface TopBarProps {
@@ -51,122 +52,39 @@ export function TopBar({
   const isMac =
     typeof navigator !== "undefined" &&
     navigator.platform.toUpperCase().includes("MAC");
+  const mod = isMac ? "⌘" : "Ctrl+";
 
   return (
-    <header className="shrink-0 flex flex-col border-b border-[#34343B] bg-[#202023]">
-      <div className="h-11 px-3 flex items-center justify-between gap-3">
-        {/* Left: Studio mark + title + Batch Queue toggle */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="flex items-center gap-2">
-            <div className="w-6 h-6 rounded bg-[#2D8CFF]/15 border border-[#2D8CFF]/40 flex items-center justify-center">
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <rect
-                  x="1.5"
-                  y="2.5"
-                  width="13"
-                  height="11"
-                  rx="1.5"
-                  stroke="#2D8CFF"
-                  strokeWidth="1.4"
-                />
-                <path
-                  d="M5 2.5V13.5M11 2.5V13.5"
-                  stroke="#2D8CFF"
-                  strokeWidth="1.3"
-                  strokeLinecap="round"
-                />
-                <rect x="6.5" y="5.5" width="3" height="5" rx="0.5" fill="#2D8CFF" />
-              </svg>
-            </div>
-            <span className="font-semibold text-[13.5px] tracking-[-0.01em] text-[#ECECEF]">
-              Cutdown
-            </span>
-          </div>
-
-          <span className="h-4 w-px bg-[#34343B]" aria-hidden="true" />
-
-          <button
-            type="button"
-            onClick={onToggleQueue}
-            className={`h-7 px-2.5 rounded border text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-              queueExpanded
-                ? "bg-[#2D8CFF]/18 border-[#2D8CFF]/60 text-[#ECECEF]"
-                : "bg-[#2A2A2F] hover:bg-[#33333A] border-[#34343B] text-[#ECECEF]"
-            }`}
-            title={`Toggle batch queue (${isMac ? "⌘B" : "Ctrl+B"})`}
-          >
-            {queueRunning ? (
-              <Loader2 className="w-3.5 h-3.5 text-[#2D8CFF] animate-spin" />
-            ) : (
-              <Layers className="w-3.5 h-3.5 text-[#9C9CA6]" />
-            )}
-            <span>Queue</span>
-            {queueCount > 0 && (
-              <span
-                className={`px-1.5 py-0.2 rounded font-mono tabular-nums text-[10.5px] ${
-                  queueRunning
-                    ? "bg-[#2D8CFF] text-white"
-                    : "bg-[#18181A] border border-[#34343B] text-[#9C9CA6]"
-                }`}
-              >
-                {queueCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Center: intentionally clean */}
-        <div className="flex-1 min-w-0" />
-
-        {/* Right: Primary studio actions */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {media && (
-            <button
-              type="button"
-              disabled={exporting}
-              onClick={onCloseClip}
-              className="h-7 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] text-[12px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-              title={`Close clip (${isMac ? "⌘N" : "Ctrl+N"})`}
-            >
-              <X className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Close clip</span>
-            </button>
+    <>
+      <header className="shrink-0 mb-0.5 h-11 px-3 bg-panel flex items-center gap-3">
+        <Button
+          onClick={onToggleQueue}
+          aria-pressed={queueExpanded}
+          className={queueExpanded ? "bg-selected!" : ""}
+          title={`Show or hide the queue (${mod}B)`}
+        >
+          {queueRunning ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Layers className="w-4 h-4 text-ink-2" />
           )}
+          Queue
+          {queueCount > 0 && <span className="text-ink-2">{queueCount}</span>}
+        </Button>
 
-          <button
-            type="button"
-            onClick={onOpenClip}
-            className="h-7 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-            title={`Open video clip (${isMac ? "⌘O" : "Ctrl+O"})`}
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-[#9C9CA6]" />
-            <span>Open clip</span>
-            <kbd className="hidden sm:inline ml-0.5 text-[10px] font-mono text-[#6C6C76]">
-              {isMac ? "⌘O" : "Ctrl+O"}
-            </kbd>
-          </button>
+        {media ? (
+          <SourceDetails media={media} />
+        ) : (
+          <span className="flex-1 min-w-0" />
+        )}
 
-          <button
-            type="button"
-            onClick={onOpenLog}
-            className="relative h-7 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-            title={`View FFmpeg command and log (${isMac ? "⌘L" : "Ctrl+L"})`}
-          >
-            <Terminal className="w-3.5 h-3.5 text-[#9C9CA6]" />
-            <span className="hidden sm:inline">FFmpeg log</span>
-            {hasLogError && (
-              <span
-                className="w-2 h-2 rounded-full bg-[#E5484D]"
-                aria-label="Latest export had an error"
-              />
-            )}
-          </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {hasLogError && (
+            <Button onClick={onOpenLog} title={`View the FFmpeg log (${mod}L)`}>
+              <CircleAlert className="w-4 h-4 text-error" />
+              View error log
+            </Button>
+          )}
 
           <UpdateStatusButton
             updater={updater}
@@ -176,37 +94,81 @@ export function TopBar({
             onOpenUpdates={onOpenUpdates}
           />
 
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="h-7 w-7 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center transition-colors cursor-pointer"
-            title="Settings"
-            aria-label="Settings"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
+          <Button onClick={onOpenClip} title={`Open a clip (${mod}O)`}>
+            Open clip
+          </Button>
 
-      {/* Missing FFmpeg warning bar */}
-      {ffmpegStatus && !ffmpegStatus.available && (
-        <div className="px-3 py-1.5 bg-[#E5A024]/10 border-t border-[#E5A024]/25 flex items-center justify-between gap-2 text-[12px]">
-          <div className="flex items-center gap-2 text-[#E5A024] min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">
-              {ffmpegStatus.error ??
-                "FFmpeg was not found. Configure a custom FFmpeg/FFprobe path in Settings."}
-            </span>
-          </div>
-          <button
-            type="button"
+          <IconButton
+            label="Settings"
+            title={`Settings (${mod},)`}
             onClick={onOpenSettings}
-            className="shrink-0 px-2 py-0.5 rounded bg-[#E5A024]/20 hover:bg-[#E5A024]/30 text-[#ECECEF] text-[11.5px] font-medium transition-colors cursor-pointer"
           >
-            Open settings
-          </button>
+            <Settings className="w-4 h-4" />
+          </IconButton>
+
+          {media && (
+            <IconButton
+              label="Close clip"
+              title={`Close clip (${mod}N)`}
+              disabled={exporting}
+              onClick={onCloseClip}
+            >
+              <X className="w-4 h-4" />
+            </IconButton>
+          )}
         </div>
+      </header>
+
+      {ffmpegStatus && !ffmpegStatus.available && (
+        <Banner
+          tone="warn"
+          action={<Button onClick={onOpenSettings}>Open settings</Button>}
+        >
+          {ffmpegStatus.error ??
+            "FFmpeg was not found. Choose where it is in Settings."}
+        </Banner>
       )}
-    </header>
+    </>
+  );
+}
+
+function SourceDetails({ media }: { media: MediaInfo }) {
+  const { video, audioTracks } = media;
+  const hdr = hdrFormatLabel(media);
+  const details = [
+    `${video.displayWidth}×${video.displayHeight}`,
+    formatFps(video.rFrameRate),
+    formatDurationCompactClock(getClipDuration(media)),
+    formatBytes(media.sizeBytes),
+    hdr,
+    audioTracks.length === 0
+      ? "No audio"
+      : audioTracks.length === 1
+        ? "1 audio track"
+        : `${audioTracks.length} audio tracks`,
+  ].filter(Boolean);
+
+  return (
+    <div className="flex-1 min-w-0 flex items-baseline gap-4 overflow-hidden">
+      <span
+        className="min-w-24 shrink truncate text-ui font-medium text-ink"
+        title={media.path}
+      >
+        {fileNameFromPath(media.path)}
+      </span>
+      <span
+        className="shrink-[2] min-w-0 flex gap-3 overflow-hidden whitespace-nowrap text-ui text-ink-2"
+        title={
+          video.isVfr
+            ? "This clip has a variable frame rate. Exports use a constant one."
+            : undefined
+        }
+      >
+        {details.map((detail) => (
+          <span key={detail}>{detail}</span>
+        ))}
+        {video.isVfr && <span>Variable frame rate</span>}
+      </span>
+    </div>
   );
 }

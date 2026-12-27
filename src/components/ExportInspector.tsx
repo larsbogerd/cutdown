@@ -1,25 +1,5 @@
 import { useMemo, useState } from "react";
-import {
-  AlertCircle,
-  AlertTriangle,
-  BookmarkPlus,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
-  Headphones,
-  Link2,
-  ListPlus,
-  Loader2,
-  RotateCcw,
-  Terminal,
-  Trash2,
-  Unlink2,
-  Volume2,
-  VolumeX,
-  X,
-} from "lucide-react";
+import { BookmarkPlus, Check, ChevronRight, Headphones, Link2, Trash2, Unlink2, X } from "lucide-react";
 import type {
   ContainerFormat,
   CutdownError,
@@ -48,6 +28,10 @@ import {
   formatDurationCompactClock,
   formatDurationShort,
   formatFps,
+  formatSizeUnderLimit,
+  formatTimeLeft,
+  isHardwareEncoder,
+  isOverSizeLimit,
   rationalToNumber,
   resolveSelectedAudioIndices,
   shortEncoderLabel,
@@ -55,6 +39,17 @@ import {
   snapEvenRound,
   suggestionLabel,
 } from "../lib/format";
+import {
+  Button,
+  CheckField,
+  Checkbox,
+  IconButton,
+  Notice,
+  Row,
+  SectionTitle,
+  Segments,
+  Select,
+} from "./controls";
 import { NumberField } from "./NumberField";
 
 interface ExportInspectorProps {
@@ -100,11 +95,11 @@ interface ExportInspectorProps {
 }
 
 const RESOLUTION_PRESETS = [
-  { id: "2160", label: "2160p (4K)", height: 2160 },
-  { id: "1440", label: "1440p (QHD)", height: 1440 },
-  { id: "1080", label: "1080p (Full HD)", height: 1080 },
-  { id: "720", label: "720p (HD)", height: 720 },
-  { id: "480", label: "480p (SD)", height: 480 },
+  { id: "2160", label: "4K", height: 2160 },
+  { id: "1440", label: "1440p", height: 1440 },
+  { id: "1080", label: "1080p", height: 1080 },
+  { id: "720", label: "720p", height: 720 },
+  { id: "480", label: "480p", height: 480 },
 ] as const;
 
 const FPS_PRESETS: Array<{ id: string; label: string; rational: Rational }> = [
@@ -133,7 +128,32 @@ const PRORES_PROFILES: Array<{ id: ProResProfile; label: string }> = [
   { id: "hq", label: "422 HQ" },
 ];
 
-const FIT_MB_CHIPS = [10, 25, 50, 100];
+/** Limits people run into most often. Any other size can be typed. */
+const COMMON_SIZES_MB = [10, 25, 50, 100, 500];
+
+const HDR_OPTIONS: Array<{ id: HdrHandling; label: string }> = [
+  { id: "matchSource", label: "Match source" },
+  { id: "preserveHdr", label: "Keep HDR" },
+  { id: "toneMapSdr", label: "Convert to SDR" },
+];
+
+const RATE_MODES = [
+  { id: "quality", label: "Quality" },
+  { id: "fitToSize", label: "Fit to size" },
+  { id: "targetBitrate", label: "Bitrate" },
+] as const;
+
+// The slider is logarithmic: 1 to 2 Mbps matters as much as 20 to 40.
+const MIN_MBPS = 0.5;
+const MAX_MBPS = 100;
+const mbpsToSlider = (mbps: number) =>
+  (Math.log(Math.max(MIN_MBPS, Math.min(MAX_MBPS, mbps)) / MIN_MBPS) /
+    Math.log(MAX_MBPS / MIN_MBPS)) *
+  100;
+const sliderToMbps = (position: number) => {
+  const mbps = MIN_MBPS * (MAX_MBPS / MIN_MBPS) ** (position / 100);
+  return Number(mbps.toPrecision(2));
+};
 
 export function ExportInspector({
   media,
@@ -174,8 +194,8 @@ export function ExportInspector({
 }: ExportInspectorProps) {
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetDraftName, setPresetDraftName] = useState("");
-  const [showAdvancedAudio, setShowAdvancedAudio] = useState(false);
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
+  const [customSizeSelected, setCustomSizeSelected] = useState(false);
 
   const isCustomPresetActive = useMemo(
     () =>
@@ -204,19 +224,6 @@ export function ExportInspector({
     });
   };
 
-  // Resolved dimensions display when Resolution is Match Source
-  const matchedResolutionLabel = useMemo(() => {
-    if (settings.crop) {
-      return `${settings.crop.width} × ${settings.crop.height} (cropped)`;
-    }
-    if (media) {
-      return `${media.video.displayWidth} × ${media.video.displayHeight}`;
-    }
-    return "Source dimensions";
-  }, [media, settings.crop]);
-
-  const matchedFpsLabel = media ? formatFps(media.video.rFrameRate) : "Source fps";
-
   const rateMode: "quality" | "fitToSize" | "targetBitrate" =
     "fitToSize" in settings.rateControl
       ? "fitToSize"
@@ -227,7 +234,7 @@ export function ExportInspector({
   const handleRateModeSwitch = (mode: "quality" | "fitToSize" | "targetBitrate") => {
     if (mode === rateMode) return;
     if (mode === "quality") {
-      onSettingsChange({ ...settings, rateControl: { quality: "high" } });
+      onSettingsChange({ ...settings, rateControl: { quality: "balanced" } });
     } else if (mode === "fitToSize") {
       onSettingsChange({
         ...settings,
@@ -309,10 +316,7 @@ export function ExportInspector({
     audioTracksConfig?.mixDown && selectedTrackIndices.length > 1
   );
 
-  const isRedBlocked =
-    settings.codec !== "proRes" &&
-    "fitToSize" in settings.rateControl &&
-    estimate?.viability === "red";
+  const isRedBlocked = isOverSizeLimit(settings, estimate);
 
   const canExport =
     Boolean(media) &&
@@ -369,121 +373,169 @@ export function ExportInspector({
       ? "custom"
       : matchedFpsPresetId;
 
-  const hdrLabel = media?.video.isHdr
-    ? media.video.hdrFormat === "pq"
-      ? "HDR10"
-      : media.video.hdrFormat === "hlg"
-        ? "HLG"
-        : "HDR"
-    : null;
-
   const audioCount = media?.audioTracks.length ?? 0;
+  const outputSize = estimate?.dimensions ?? activeSourceDisplay;
+  const outputDetails = media
+    ? [
+        `${outputSize.width}×${outputSize.height}`,
+        formatFps(estimate?.fps ?? media.video.rFrameRate),
+        codecDisplayName(settings.codec),
+        audioCount > 0 &&
+          (audioMuted || selectedTrackIndices.length === 0
+            ? "No audio"
+            : audioCount === 1
+              ? "With audio"
+              : `${selectedTrackIndices.length} of ${audioCount} audio tracks`),
+      ].filter((detail): detail is string => Boolean(detail))
+    : [];
 
-  const summaryOutputDims = useMemo(() => {
-    if (estimate) {
-      return `${estimate.dimensions.width}×${estimate.dimensions.height}`;
-    }
-    if (settings.resolution !== "matchSource") {
-      return `${settings.resolution.custom.width}×${settings.resolution.custom.height}`;
-    }
-    if (settings.crop) {
-      return `${settings.crop.width}×${settings.crop.height}`;
-    }
-    if (media) {
-      return `${media.video.displayWidth}×${media.video.displayHeight}`;
-    }
-    return "—";
-  }, [estimate, settings.resolution, settings.crop, media]);
+  const isMatchingSource =
+    settings.resolution === "matchSource" &&
+    settings.fps === "matchSource" &&
+    settings.hdrHandling === "matchSource" &&
+    (settings.audio === "mute" ||
+      (settings.audio.tracks.sampleRate === "matchSource" &&
+        settings.audio.tracks.channels === "matchSource"));
 
-  const summaryOutputFps = useMemo(() => {
-    if (estimate) return formatFps(estimate.fps);
-    if (settings.fps !== "matchSource") return formatFps(settings.fps.custom);
-    if (media) return formatFps(media.video.rFrameRate);
-    return "—";
-  }, [estimate, settings.fps, media]);
+  const updateAudio = (
+    patch: Partial<Exclude<ExportSettings["audio"], "mute">["tracks"]>
+  ) => {
+    if (!audioTracksConfig) return;
+    onSettingsChange({
+      ...settings,
+      audio: { tracks: { ...audioTracksConfig, ...patch } },
+    });
+  };
 
-  const summaryOutputSize = useMemo(() => {
-    if (hasEstimateRange && estimate) {
-      return formatBytesRange(
-        estimate.estimatedBytesMin!,
-        estimate.estimatedBytesMax!
+  const updateFit = (patch: { targetMb?: number; maxQuality?: boolean }) => {
+    if (!("fitToSize" in settings.rateControl)) return;
+    onSettingsChange({
+      ...settings,
+      rateControl: {
+        fitToSize: { ...settings.rateControl.fitToSize, ...patch },
+      },
+    });
+  };
+
+  const updateBitrate = (mbps: number) =>
+    onSettingsChange({
+      ...settings,
+      rateControl: {
+        targetBitrate: { videoKbps: Math.max(100, Math.round(mbps * 1000)) },
+      },
+    });
+
+  const heightForWidth = (w: number) =>
+    Math.max(16, snapEvenRound(w / activeAspectRatio));
+  const widthForHeight = (h: number) =>
+    Math.max(16, snapEvenRound(h * activeAspectRatio));
+
+  const handleResolutionSelect = (id: string) => {
+    setCustomSizeSelected(id === "custom");
+    if (id === "matchSource") {
+      onSettingsChange({ ...settings, resolution: "matchSource" });
+      return;
+    }
+    const preset = RESOLUTION_PRESETS.find((p) => p.id === id);
+    if (preset) {
+      onCustomResolutionCommit(widthForHeight(preset.height), preset.height, false);
+    } else if (settings.resolution === "matchSource") {
+      onCustomResolutionCommit(
+        Math.max(16, snapEvenFloor(activeSourceW)),
+        Math.max(16, snapEvenFloor(activeSourceH)),
+        false
       );
     }
-    if (estimate) {
-      return `~${formatBytes(estimate.estimatedBytes)}`;
+  };
+
+  const handleFpsSelect = (id: string) => {
+    if (id === "matchSource") {
+      setCustomFpsSelected(false);
+      onSettingsChange({ ...settings, fps: "matchSource" });
+      return;
     }
-    if (fitTargetMb !== null && settings.codec !== "proRes") {
-      return `< ${fitTargetMb} MB`;
+    if (id === "custom") {
+      setCustomFpsSelected(true);
+      if (settings.fps === "matchSource") {
+        onSettingsChange({
+          ...settings,
+          fps: { custom: media?.video.rFrameRate ?? { num: 60, den: 1 } },
+        });
+      }
+      return;
     }
-    return "—";
-  }, [hasEstimateRange, estimate, fitTargetMb, settings.codec]);
+    const preset = FPS_PRESETS.find((f) => f.id === id);
+    if (!preset) return;
+    setCustomFpsSelected(false);
+    onSettingsChange({ ...settings, fps: { custom: preset.rational } });
+  };
+
+  // Hardware encoders overshoot tight limits and can't cap their quality mode, so
+  // the planner may pick the CPU.
+  const hardwareUnused =
+    settings.hardwareAcceleration &&
+    estimate !== null &&
+    !isHardwareEncoder(estimate.encoder);
 
   return (
-    <aside className="w-[360px] shrink-0 bg-[#202023] border-l border-[#34343B] flex flex-col min-h-0">
-      {/* Scrollable Inspector Sections */}
-      <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[#34343B]">
-        {/* 1. Presets Bar */}
-        <div className="p-3 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#ECECEF]">Preset</span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setPresetDraftName(activePresetName ? `${activePresetName} copy` : "");
-                  setSavingPreset((v) => !v);
-                }}
-                className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-1 transition-colors cursor-pointer"
-                title="Save current settings as a custom preset"
-              >
-                <BookmarkPlus className="w-3 h-3" />
-                <span>Save preset</span>
-              </button>
-              {isCustomPresetActive && activePresetName && (
-                <button
-                  type="button"
-                  onClick={() => onDeletePreset(activePresetName)}
-                  className="h-6 w-6 rounded bg-[#2A2A2F] hover:bg-[#E5484D]/20 border border-[#34343B] hover:border-[#E5484D]/40 text-[#9C9CA6] hover:text-[#E5484D] flex items-center justify-center transition-colors cursor-pointer"
-                  title={`Delete preset "${activePresetName}"`}
-                  aria-label="Delete custom preset"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+    <aside className="w-[360px] shrink-0 ml-0.5 flex flex-col gap-0.5 min-h-0">
+      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-0.5">
+        <section className="px-4 py-2.5 bg-panel space-y-2">
+          <Row label="Preset">
+            <Select
+              aria-label="Preset"
+              className="flex-1"
+              value={activePresetName ?? "__custom__"}
+              onChange={(e) => {
+                const name = e.target.value;
+                const found =
+                  builtInPresets.find((p) => p.name === name) ??
+                  customPresets.find((p) => p.name === name);
+                if (found) onSelectPreset(found);
+              }}
+            >
+              {activePresetName === null && (
+                <option value="__custom__">Custom settings</option>
               )}
-            </div>
-          </div>
-
-          <select
-            value={activePresetName ?? "__custom__"}
-            onChange={(e) => {
-              const name = e.target.value;
-              const found =
-                builtInPresets.find((p) => p.name === name) ??
-                customPresets.find((p) => p.name === name);
-              if (found) onSelectPreset(found);
-            }}
-            className="w-full h-7.5 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] text-[12px] cursor-pointer"
-          >
-            {activePresetName === null && (
-              <option value="__custom__">Custom settings</option>
-            )}
-            <optgroup label="Built-in presets">
-              {builtInPresets.map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name}
-                </option>
-              ))}
-            </optgroup>
-            {customPresets.length > 0 && (
-              <optgroup label="Custom presets">
-                {customPresets.map((p) => (
+              <optgroup label="Built in">
+                {builtInPresets.map((p) => (
                   <option key={p.name} value={p.name}>
-                    {p.name}
+                    {presetLabel(p.name)}
                   </option>
                 ))}
               </optgroup>
+              {customPresets.length > 0 && (
+                <optgroup label="Yours">
+                  {customPresets.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </Select>
+            {isCustomPresetActive && activePresetName && (
+              <IconButton
+                label={`Delete preset "${activePresetName}"`}
+                variant="danger"
+                onClick={() => onDeletePreset(activePresetName)}
+              >
+                <Trash2 className="w-4 h-4" />
+              </IconButton>
             )}
-          </select>
+            <IconButton
+              label="Save these settings as a preset"
+              pressed={savingPreset}
+              onClick={() => {
+                setPresetDraftName(
+                  activePresetName ? `${presetLabel(activePresetName)} copy` : ""
+                );
+                setSavingPreset((v) => !v);
+              }}
+            >
+              <BookmarkPlus className="w-4 h-4" />
+            </IconButton>
+          </Row>
 
           {savingPreset && (
             <form
@@ -495,489 +547,564 @@ export function ExportInspector({
                 setSavingPreset(false);
                 setPresetDraftName("");
               }}
-              className="flex items-center gap-1.5 pt-1"
+              className="flex items-center gap-1.5"
             >
               <input
                 type="text"
                 autoFocus
-                placeholder="Preset name…"
+                aria-label="Preset name"
+                placeholder="Preset name"
                 value={presetDraftName}
                 onChange={(e) => setPresetDraftName(e.target.value)}
-                className="flex-1 h-7 px-2 rounded bg-[#18181A] border border-[#2D8CFF] text-[#ECECEF] text-[12px]"
+                className="well flex-1 min-w-0 px-2"
               />
-              <button
-                type="submit"
-                className="h-7 px-2.5 rounded bg-[#2D8CFF] hover:bg-[#3E97FF] text-white text-[11.5px] font-medium cursor-pointer"
-              >
+              <Button type="submit" disabled={!presetDraftName.trim()}>
                 Save
-              </button>
-              <button
-                type="button"
-                onClick={() => setSavingPreset(false)}
-                className="h-7 w-7 rounded bg-[#2A2A2F] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center justify-center cursor-pointer"
-                aria-label="Cancel"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              </Button>
+              <IconButton label="Cancel" onClick={() => setSavingPreset(false)}>
+                <X className="w-4 h-4" />
+              </IconButton>
             </form>
           )}
-        </div>
+        </section>
 
-        {/* 1.5 Source / Output Summary */}
-        {media && (
-          <div className="p-3 space-y-2">
-            <span className="text-[12px] font-medium text-[#ECECEF] block">
-              Summary
-            </span>
-            <div className="rounded bg-[#18181A] border border-[#34343B]/80 divide-y divide-[#2B2B31] text-[11px]">
-              {/* Source */}
-              <div className="px-2.5 py-1.5 space-y-0.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] uppercase tracking-wider text-[#6C6C76] font-medium shrink-0">
-                    Source
-                  </span>
-                  <span
-                    className="text-[#ECECEF] font-medium truncate"
-                    title={media.path}
-                  >
-                    {fileNameFromPath(media.path)}
-                  </span>
-                </div>
-                <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#9C9CA6] font-mono tabular-nums">
-                  <span>
-                    {media.video.displayWidth}×{media.video.displayHeight}
-                  </span>
-                  <span className="text-[#3E3E47]">·</span>
-                  <span className="inline-flex items-center gap-1">
-                    {formatFps(media.video.rFrameRate)}
-                    {media.video.isVfr && (
-                      <span
-                        className="px-1 rounded text-[9.5px] font-sans font-medium bg-[#E5A024]/15 text-[#E5A024] border border-[#E5A024]/30"
-                        title="Variable frame rate source — normalized to CFR on export"
-                      >
-                        VFR
-                      </span>
-                    )}
-                  </span>
-                  <span className="text-[#3E3E47]">·</span>
-                  <span className="uppercase">{media.video.codec}</span>
-                  {hdrLabel && (
-                    <span className="px-1 rounded text-[9.5px] font-sans font-medium bg-[#2D8CFF]/15 text-[#7AB8FF] border border-[#2D8CFF]/35">
-                      {hdrLabel}
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#6C6C76] font-mono tabular-nums text-[10.5px]">
-                  {media.bitrate != null && media.bitrate > 0 && (
-                    <>
-                      <span>{formatBitrate(media.bitrate)}</span>
-                      <span className="text-[#3E3E47]">·</span>
-                    </>
-                  )}
-                  <span>{formatBytes(media.sizeBytes)}</span>
-                  <span className="text-[#3E3E47]">·</span>
-                  <span className="font-sans">
-                    {audioCount === 0
-                      ? "No audio"
-                      : audioCount === 1
-                        ? "1 audio track"
-                        : `${audioCount} audio tracks`}
-                  </span>
-                </div>
-              </div>
+        <section className="px-4 py-2.5 bg-panel space-y-2">
+          <SectionTitle>Size and quality</SectionTitle>
 
-              {/* Output */}
-              <div className="px-2.5 py-1.5 space-y-0.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] uppercase tracking-wider text-[#6C6C76] font-medium shrink-0">
-                    Output
-                  </span>
-                  <span className="font-mono tabular-nums text-[#ECECEF]">
-                    {summaryOutputSize}
-                  </span>
-                </div>
-                <div className="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[#9C9CA6] font-mono tabular-nums">
-                  <span>{summaryOutputDims}</span>
-                  <span className="text-[#3E3E47]">·</span>
-                  <span>{summaryOutputFps}</span>
-                  <span className="text-[#3E3E47]">·</span>
-                  <span>
-                    {codecDisplayName(settings.codec)}{" "}
-                    <span className="text-[#6C6C76]">
-                      ({settings.container.toUpperCase()})
-                    </span>
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 2. Video Section */}
-        <div className="p-3 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#ECECEF]">Video</span>
-            <button
-              type="button"
-              onClick={handleMatchAllSource}
-              className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-1 transition-colors cursor-pointer"
-              title="Reset resolution, frame rate, color, and audio specs to Match source"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Match source</span>
-            </button>
-          </div>
-
-          {/* Codec segmented tabs */}
-          <div className="space-y-1">
-            <span className="text-[11px] text-[#9C9CA6]">Codec</span>
-            <div className="grid grid-cols-4 gap-1 p-0.5 rounded bg-[#18181A] border border-[#34343B]">
-              {(
-                [
-                  { id: "h264", label: "H.264" },
-                  { id: "hevc", label: "HEVC" },
-                  { id: "av1", label: "AV1" },
-                  { id: "proRes", label: "ProRes" },
-                ] as Array<{ id: VideoCodec; label: string }>
-              ).map((c) => {
-                const active = settings.codec === c.id;
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() =>
-                      onSettingsChange(applyCodecChange(settings, c.id))
-                    }
-                    className={`h-6.5 rounded text-[11.5px] font-medium transition-colors cursor-pointer ${
-                      active
-                        ? "bg-[#2A2A2F] text-[#ECECEF] shadow-sm border border-[#3E3E47]"
-                        : "text-[#9C9CA6] hover:text-[#ECECEF]"
-                    }`}
-                  >
-                    {c.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Container pills */}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-[#9C9CA6]">Container</span>
-            {settings.codec === "proRes" ? (
-              <div className="flex items-center gap-2">
-                <span className="text-[11px] text-[#6C6C76]">
-                  Required for ProRes
-                </span>
-                <span className="px-2 py-0.5 rounded bg-[#2A2A2F] border border-[#34343B] text-[11px] font-mono text-[#ECECEF]">
-                  MOV
-                </span>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1">
-                {(["mp4", "mkv"] as ContainerFormat[]).map((fmt) => {
-                  const active = settings.container === fmt;
-                  return (
-                    <button
-                      key={fmt}
-                      type="button"
-                      onClick={() =>
-                        onSettingsChange({ ...settings, container: fmt })
-                      }
-                      className={`h-6 px-2.5 rounded text-[11px] font-mono uppercase transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#2D8CFF] text-white font-medium"
-                          : "bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] border border-[#34343B]"
-                      }`}
-                    >
-                      {fmt}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Resolution + Match Source */}
-          <div className="space-y-1.5 pt-0.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[11.5px] text-[#ECECEF]">Resolution</span>
-              <MatchSourceCheckbox
-                checked={settings.resolution === "matchSource"}
-                onChange={(checked) => {
-                  if (checked) {
-                    onSettingsChange({ ...settings, resolution: "matchSource" });
-                  } else {
-                    const w = Math.max(16, snapEvenFloor(activeSourceW));
-                    const h = Math.max(16, snapEvenFloor(activeSourceH));
-                    onCustomResolutionCommit(w, h, false);
-                  }
-                }}
-              />
-            </div>
-
-            {settings.resolution === "matchSource" ? (
-              <div className="px-2 py-1 rounded bg-[#18181A] border border-[#34343B]/70 text-[11.5px] font-mono tabular-nums text-[#9C9CA6]">
-                {matchedResolutionLabel}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <select
-                  value={activeResolutionPresetId}
-                  onChange={(e) => {
-                    const id = e.target.value;
-                    const preset = RESOLUTION_PRESETS.find((p) => p.id === id);
-                    if (!preset) return;
-                    const targetH = preset.height;
-                    const targetW = Math.max(
-                      16,
-                      snapEvenRound(targetH * activeAspectRatio)
-                    );
-                    onCustomResolutionCommit(targetW, targetH, false);
-                  }}
-                  aria-label="Resolution preset"
-                  className="w-full h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] text-[11.5px] cursor-pointer"
-                >
-                  <option value="custom">Custom</option>
-                  {RESOLUTION_PRESETS.map((p) => {
-                    const scaledW = Math.max(
-                      16,
-                      snapEvenRound(p.height * activeAspectRatio)
-                    );
-                    return (
-                      <option key={p.id} value={p.id}>
-                        {p.label} — {scaledW}×{p.height}
-                      </option>
-                    );
-                  })}
-                </select>
-
-                <div className="flex items-center gap-1.5">
-                  <NumberField
-                    min={16}
-                    value={settings.resolution.custom.width}
-                    onCommit={(raw) => {
-                      if (settings.resolution === "matchSource") return;
-                      const nextW = Math.max(16, snapEvenRound(raw));
-                      if (aspectRatioLocked) {
-                        const nextH = Math.max(
-                          16,
-                          snapEvenRound(nextW / activeAspectRatio)
-                        );
-                        onCustomResolutionCommit(nextW, nextH, false);
-                      } else {
-                        onCustomResolutionCommit(
-                          nextW,
-                          settings.resolution.custom.height,
-                          true
-                        );
-                      }
-                    }}
-                    className="flex-1 min-w-0 h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
-                    aria-label="Output width"
-                  />
-                  <button
-                    type="button"
-                    onClick={onToggleAspectRatioLock}
-                    title={
-                      aspectRatioLocked
-                        ? "Aspect ratio locked (constrains resolution & free crop) — click to unlock"
-                        : "Aspect ratio unlocked — click to lock"
-                    }
-                    aria-label={
-                      aspectRatioLocked
-                        ? "Unlock aspect ratio"
-                        : "Lock aspect ratio"
-                    }
-                    aria-pressed={aspectRatioLocked}
-                    className={`h-7 w-7 shrink-0 rounded border flex items-center justify-center transition-colors cursor-pointer ${
-                      aspectRatioLocked
-                        ? "bg-[#2D8CFF]/15 border-[#2D8CFF]/50 text-[#7AB8FF] hover:bg-[#2D8CFF]/25"
-                        : "bg-[#2A2A2F] border-[#34343B] text-[#6C6C76] hover:text-[#ECECEF]"
-                    }`}
-                  >
-                    {aspectRatioLocked ? (
-                      <Link2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <Unlink2 className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                  <NumberField
-                    min={16}
-                    value={settings.resolution.custom.height}
-                    onCommit={(raw) => {
-                      if (settings.resolution === "matchSource") return;
-                      const nextH = Math.max(16, snapEvenRound(raw));
-                      if (aspectRatioLocked) {
-                        const nextW = Math.max(
-                          16,
-                          snapEvenRound(nextH * activeAspectRatio)
-                        );
-                        onCustomResolutionCommit(nextW, nextH, false);
-                      } else {
-                        onCustomResolutionCommit(
-                          settings.resolution.custom.width,
-                          nextH,
-                          true
-                        );
-                      }
-                    }}
-                    className="flex-1 min-w-0 h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
-                    aria-label="Output height"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Frame Rate + Match Source */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[11.5px] text-[#ECECEF]">Frame rate</span>
-              <MatchSourceCheckbox
-                checked={settings.fps === "matchSource"}
-                onChange={(checked) => {
-                  if (checked) {
-                    setCustomFpsSelected(false);
-                    onSettingsChange({ ...settings, fps: "matchSource" });
-                  } else {
-                    const srcFps = media?.video.rFrameRate ?? { num: 60, den: 1 };
-                    setCustomFpsSelected(false);
+          {settings.codec === "proRes" ? (
+            <>
+              <Row label="Profile">
+                <Select
+                  aria-label="ProRes profile"
+                  className="flex-1"
+                  value={settings.proResProfile}
+                  onChange={(e) =>
                     onSettingsChange({
                       ...settings,
-                      fps: { custom: srcFps },
-                    });
+                      proResProfile: e.target.value as ProResProfile,
+                    })
                   }
-                }}
-              />
-            </div>
-
-            {settings.fps === "matchSource" ? (
-              <div className="px-2 py-1 rounded bg-[#18181A] border border-[#34343B]/70 text-[11.5px] font-mono tabular-nums text-[#9C9CA6] flex items-center justify-between">
-                <span>{matchedFpsLabel}</span>
-                {media?.video.isVfr && (
-                  <span className="font-sans text-[10.5px] text-[#E5A024]">
-                    Normalized to CFR
-                  </span>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                <select
-                  value={activeFpsSelectValue}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val === "custom") {
-                      setCustomFpsSelected(true);
-                      return;
-                    }
-                    const preset = FPS_PRESETS.find((f) => f.id === val);
-                    if (!preset) return;
-                    setCustomFpsSelected(false);
-                    onSettingsChange({
-                      ...settings,
-                      fps: { custom: preset.rational },
-                    });
-                  }}
-                  aria-label="Frame rate preset"
-                  className="w-full h-7 px-2 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] text-[11.5px] font-mono tabular-nums cursor-pointer"
                 >
-                  {FPS_PRESETS.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.label}
+                  {PRORES_PROFILES.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
                     </option>
                   ))}
-                  <option value="custom">Custom…</option>
-                </select>
-
-                {activeFpsSelectValue === "custom" && (
-                  <div className="relative">
-                    <NumberField
-                      min={1}
-                      max={240}
-                      allowDecimal
-                      value={rationalToNumber(settings.fps.custom) || 30}
-                      formatValue={(v) =>
-                        String(Number(v.toFixed(3)))
-                      }
-                      onCommit={(fpsVal) => {
-                        const clamped = Math.max(1, Math.min(240, fpsVal));
-                        const isInt = Math.abs(clamped - Math.round(clamped)) < 1e-4;
-                        const rational: Rational = isInt
-                          ? { num: Math.round(clamped), den: 1 }
-                          : { num: Math.round(clamped * 1000), den: 1000 };
-                        onSettingsChange({
-                          ...settings,
-                          fps: { custom: rational },
-                        });
-                      }}
-                      aria-label="Custom frame rate"
-                      className="w-full h-7 pl-2 pr-9 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
-                    />
-                    <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-[#6C6C76] pointer-events-none">
-                      fps
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Color / HDR */}
-          {media?.video.isHdr ? (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11.5px] text-[#ECECEF]">Color / HDR</span>
-                <span className="text-[10.5px] text-[#7AB8FF]">HDR source</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1 p-0.5 rounded bg-[#18181A] border border-[#34343B]">
-                {(
-                  [
-                    { id: "matchSource", label: "Match source" },
-                    { id: "toneMapSdr", label: "Tone-map SDR" },
-                    { id: "preserveHdr", label: "Preserve HDR" },
-                  ] as Array<{ id: HdrHandling; label: string }>
-                ).map((opt) => {
-                  const disabledOpt =
-                    opt.id === "preserveHdr" && settings.codec === "h264";
-                  const active = settings.hdrHandling === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={disabledOpt}
-                      onClick={() =>
-                        onSettingsChange({ ...settings, hdrHandling: opt.id })
-                      }
-                      className={`h-6.5 px-1 rounded text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
-                        active
-                          ? "bg-[#2A2A2F] text-[#ECECEF] border border-[#3E3E47]"
-                          : "text-[#9C9CA6] hover:text-[#ECECEF]"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-              {settings.codec === "h264" && (
-                <p className="text-[11px] text-[#E5A024]">
-                  8-bit H.264 cannot preserve HDR — tone-mapping to SDR BT.709 automatically.
-                </p>
-              )}
-            </div>
+                </Select>
+              </Row>
+              <p className="text-note text-ink-2">
+                ProRes files are large and made for editing. The profile sets their
+                size.
+              </p>
+            </>
           ) : (
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#9C9CA6]">Color</span>
-              <span className="text-[#6C6C76]">SDR (Rec. 709)</span>
-            </div>
+            <>
+              <Segments
+                label="How to set the file size"
+                value={rateMode}
+                options={RATE_MODES}
+                onChange={handleRateModeSwitch}
+              />
+
+              {"quality" in settings.rateControl && (
+                <Row label="Quality">
+                  <Select
+                    aria-label="Quality"
+                    className="flex-1"
+                    value={settings.rateControl.quality}
+                    onChange={(e) =>
+                      onSettingsChange({
+                        ...settings,
+                        rateControl: { quality: e.target.value as QualityStop },
+                      })
+                    }
+                  >
+                    {QUALITY_STOPS.map((stop) => (
+                      <option key={stop.id} value={stop.id}>
+                        {stop.label}
+                      </option>
+                    ))}
+                  </Select>
+                </Row>
+              )}
+
+              {"fitToSize" in settings.rateControl && (
+                <>
+                  <Row label="Maximum size">
+                    <NumberField
+                      min={0.1}
+                      allowDecimal
+                      unit="MB"
+                      value={settings.rateControl.fitToSize.targetMb}
+                      onCommit={(targetMb) => updateFit({ targetMb })}
+                      aria-label="Maximum size"
+                      className="w-22 shrink-0"
+                    />
+                    <Select
+                      aria-label="Common sizes"
+                      className="flex-1"
+                      value=""
+                      onChange={(e) =>
+                        updateFit({ targetMb: Number(e.target.value) })
+                      }
+                    >
+                      <option value="" hidden>
+                        Common sizes
+                      </option>
+                      {COMMON_SIZES_MB.map((mb) => (
+                        <option key={mb} value={mb}>
+                          {mb} MB
+                        </option>
+                      ))}
+                    </Select>
+                  </Row>
+
+                  {media && estimate && (
+                    <SizeAdvice
+                      estimate={estimate}
+                      targetMb={settings.rateControl.fitToSize.targetMb}
+                      onApplySuggestion={onApplySuggestion}
+                    />
+                  )}
+
+                  <CheckField
+                    label="Best quality, slower export"
+                    hint="Uses the CPU. Helps at tight limits."
+                    checked={settings.rateControl.fitToSize.maxQuality}
+                    onChange={(maxQuality) => updateFit({ maxQuality })}
+                  />
+                </>
+              )}
+
+              {"targetBitrate" in settings.rateControl && (
+                <>
+                  <Row label="Video bitrate">
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      aria-label="Video bitrate slider"
+                      aria-valuetext={`${settings.rateControl.targetBitrate.videoKbps / 1000} Mbps`}
+                      value={mbpsToSlider(
+                        settings.rateControl.targetBitrate.videoKbps / 1000
+                      )}
+                      onChange={(e) =>
+                        updateBitrate(sliderToMbps(Number(e.target.value)))
+                      }
+                      className="slider flex-1 min-w-0"
+                    />
+                    <NumberField
+                      min={0.2}
+                      max={200}
+                      step={0.5}
+                      allowDecimal
+                      unit="Mbps"
+                      value={settings.rateControl.targetBitrate.videoKbps / 1000}
+                      formatValue={(v) => String(Number(v.toFixed(2)))}
+                      onCommit={updateBitrate}
+                      className="w-24 shrink-0"
+                      aria-label="Video bitrate"
+                    />
+                  </Row>
+                  {media && estimate?.viability === "amber" && (
+                    <Notice tone="warn">This may look soft.</Notice>
+                  )}
+                </>
+              )}
+            </>
           )}
 
-          {/* Hardware Acceleration (quiet single-line row) */}
-          <div className="pt-1.5 border-t border-[#34343B]/60 flex items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-2 cursor-pointer select-none shrink-0">
-              <input
-                type="checkbox"
+          {estimate?.notes.map((note) => (
+            <p key={note} className="text-note text-ink-2">
+              {note}
+            </p>
+          ))}
+        </section>
+
+        <section className="px-4 py-2.5 bg-panel space-y-2">
+          <SectionTitle
+            action={
+              audioCount > 0 && (
+                <Button
+                  variant="quiet"
+                  className="-mr-2.5"
+                  aria-pressed={audioMuted}
+                  onClick={toggleMute}
+                >
+                  {audioMuted ? "Include audio" : "Remove audio"}
+                </Button>
+              )
+            }
+          >
+            Audio
+          </SectionTitle>
+
+          {!media || audioCount === 0 ? (
+            <p className="text-ink-2">
+              {media
+                ? "This clip has no audio."
+                : "Open a clip to choose its audio tracks."}
+            </p>
+          ) : audioMuted ? (
+            <p className="text-ink-2">The export will have no audio.</p>
+          ) : (
+            <>
+              <ul className="space-y-1">
+                {media.audioTracks.map((track) => {
+                  const isSolo = soloAudioTrackIndex === track.audioIndex;
+                  return (
+                    <li
+                      key={track.audioIndex}
+                      className="flex items-center justify-between gap-2"
+                    >
+                      <label className="min-w-0 flex-1 flex items-center gap-2 cursor-pointer">
+                        <Checkbox
+                          checked={selectedTrackIndices.includes(track.audioIndex)}
+                          onChange={() => toggleTrackSelection(track.audioIndex)}
+                        />
+                        <span className="truncate" title={track.displayLabel}>
+                          {track.displayLabel}
+                        </span>
+                      </label>
+                      {track.bitrate !== null && (
+                        <span className="text-ink-2">
+                          {formatBitrate(track.bitrate)}
+                        </span>
+                      )}
+                      <Button
+                        variant="quiet"
+                        aria-pressed={isSolo}
+                        aria-label={`Solo ${track.displayLabel}`}
+                        className={isSolo ? "bg-selected! text-ink!" : ""}
+                        onClick={() => onToggleSoloAudio(track.audioIndex)}
+                        title={
+                          isSolo
+                            ? "Play all audio again"
+                            : "Hear only this track. Does not change the export."
+                        }
+                      >
+                        <Headphones className="w-4 h-4" />
+                        Solo
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {audioTracksConfig && selectedTrackIndices.length > 1 && (
+                <Row label="Tracks">
+                  <Select
+                    aria-label="Audio track layout"
+                    className="flex-1"
+                    value={audioTracksConfig.mixDown ? "mix" : "separate"}
+                    onChange={(e) =>
+                      updateAudio({ mixDown: e.target.value === "mix" })
+                    }
+                  >
+                    <option value="mix">Mix into one stereo track</option>
+                    <option value="separate">Keep separate</option>
+                  </Select>
+                </Row>
+              )}
+
+              {audioTracksConfig && (
+                <details className="group">
+                  <summary className="w-fit rounded list-none flex items-center gap-2 text-ink-2 hover:text-ink cursor-pointer [&::-webkit-details-marker]:hidden">
+                    <ChevronRight className="w-4 h-4 group-open:rotate-90 transition-transform" />
+                    Audio format
+                  </summary>
+                  <div className="pt-2 space-y-2">
+                    <Row label="Sample rate">
+                      <Select
+                        aria-label="Sample rate"
+                        className="flex-1"
+                        value={
+                          audioTracksConfig.sampleRate === "matchSource"
+                            ? "matchSource"
+                            : audioTracksConfig.sampleRate.custom
+                        }
+                        onChange={(e) =>
+                          updateAudio({
+                            sampleRate:
+                              e.target.value === "matchSource"
+                                ? "matchSource"
+                                : { custom: Number(e.target.value) },
+                          })
+                        }
+                      >
+                        <option value="matchSource">Match source</option>
+                        <option value={48000}>48 kHz</option>
+                        <option value={44100}>44.1 kHz</option>
+                      </Select>
+                    </Row>
+                    <Row label="Channels">
+                      <Select
+                        aria-label="Channels"
+                        className="flex-1"
+                        disabled={channelsLockedStereo}
+                        title={
+                          channelsLockedStereo
+                            ? "Mixed tracks are always stereo"
+                            : undefined
+                        }
+                        value={
+                          channelsLockedStereo
+                            ? 2
+                            : audioTracksConfig.channels === "matchSource"
+                              ? "matchSource"
+                              : audioTracksConfig.channels.custom
+                        }
+                        onChange={(e) =>
+                          updateAudio({
+                            channels:
+                              e.target.value === "matchSource"
+                                ? "matchSource"
+                                : { custom: Number(e.target.value) },
+                          })
+                        }
+                      >
+                        <option value="matchSource">Match source</option>
+                        <option value={2}>Stereo</option>
+                        <option value={1}>Mono</option>
+                      </Select>
+                    </Row>
+                  </div>
+                </details>
+              )}
+            </>
+          )}
+        </section>
+
+        <section className="flex-1 px-4 py-2.5 bg-panel space-y-2">
+          <SectionTitle
+            action={
+              !isMatchingSource && (
+                <Button
+                  variant="quiet"
+                  className="-mr-2.5"
+                  onClick={handleMatchAllSource}
+                  title="Use the clip's own resolution, frame rate, color and audio format"
+                >
+                  Match source
+                </Button>
+              )
+            }
+          >
+            Video
+          </SectionTitle>
+
+          <Row label="Format">
+            <Select
+              aria-label="Codec"
+              className="flex-1"
+              value={settings.codec}
+              onChange={(e) =>
+                onSettingsChange(
+                  applyCodecChange(settings, e.target.value as VideoCodec)
+                )
+              }
+            >
+              {(["h264", "hevc", "av1", "proRes"] as VideoCodec[]).map((codec) => (
+                <option key={codec} value={codec}>
+                  {codecDisplayName(codec)}
+                </option>
+              ))}
+            </Select>
+            <Select
+              aria-label="File type"
+              className="w-20 shrink-0"
+              disabled={settings.codec === "proRes"}
+              title={
+                settings.codec === "proRes" ? "ProRes always uses MOV" : undefined
+              }
+              value={settings.container}
+              onChange={(e) =>
+                onSettingsChange({
+                  ...settings,
+                  container: e.target.value as ContainerFormat,
+                })
+              }
+            >
+              {(settings.codec === "proRes" ? ["mov"] : ["mp4", "mkv"]).map(
+                (format) => (
+                  <option key={format} value={format}>
+                    {format.toUpperCase()}
+                  </option>
+                )
+              )}
+            </Select>
+          </Row>
+
+          <Row label="Resolution">
+            <Select
+              aria-label="Resolution"
+              className="flex-1"
+              value={
+                settings.resolution === "matchSource"
+                  ? "matchSource"
+                  : customSizeSelected
+                    ? "custom"
+                    : activeResolutionPresetId
+              }
+              onChange={(e) => handleResolutionSelect(e.target.value)}
+            >
+              <option value="matchSource">
+                {!media
+                  ? "Match source"
+                  : `${settings.crop ? "Match crop" : "Match source"} (${activeSourceW}×${activeSourceH})`}
+              </option>
+              {RESOLUTION_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}, {widthForHeight(p.height)}×{p.height}
+                </option>
+              ))}
+              <option value="custom">Custom</option>
+            </Select>
+          </Row>
+
+          {settings.resolution !== "matchSource" && (
+            <Row label="">
+              <NumberField
+                min={16}
+                step={2}
+                value={settings.resolution.custom.width}
+                onCommit={(raw) => {
+                  if (settings.resolution === "matchSource") return;
+                  const width = Math.max(16, snapEvenRound(raw));
+                  if (aspectRatioLocked) {
+                    onCustomResolutionCommit(width, heightForWidth(width), false);
+                  } else {
+                    onCustomResolutionCommit(
+                      width,
+                      settings.resolution.custom.height,
+                      true
+                    );
+                  }
+                }}
+                className="flex-1 min-w-0"
+                aria-label="Output width"
+              />
+              <IconButton
+                label="Keep the shape when changing one side"
+                pressed={aspectRatioLocked}
+                onClick={onToggleAspectRatioLock}
+              >
+                {aspectRatioLocked ? (
+                  <Link2 className="w-4 h-4" />
+                ) : (
+                  <Unlink2 className="w-4 h-4" />
+                )}
+              </IconButton>
+              <NumberField
+                min={16}
+                step={2}
+                value={settings.resolution.custom.height}
+                onCommit={(raw) => {
+                  if (settings.resolution === "matchSource") return;
+                  const height = Math.max(16, snapEvenRound(raw));
+                  if (aspectRatioLocked) {
+                    onCustomResolutionCommit(widthForHeight(height), height, false);
+                  } else {
+                    onCustomResolutionCommit(
+                      settings.resolution.custom.width,
+                      height,
+                      true
+                    );
+                  }
+                }}
+                className="flex-1 min-w-0"
+                aria-label="Output height"
+              />
+            </Row>
+          )}
+
+          <Row label="Frame rate">
+            <Select
+              aria-label="Frame rate"
+              className="flex-1"
+              value={
+                settings.fps === "matchSource" ? "matchSource" : activeFpsSelectValue
+              }
+              onChange={(e) => handleFpsSelect(e.target.value)}
+            >
+              <option value="matchSource">
+                Match source
+                {media ? ` (${formatFps(media.video.rFrameRate)})` : ""}
+              </option>
+              {FPS_PRESETS.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.label}
+                </option>
+              ))}
+              <option value="custom">Custom</option>
+            </Select>
+            {settings.fps !== "matchSource" && activeFpsSelectValue === "custom" && (
+              <NumberField
+                min={1}
+                max={240}
+                allowDecimal
+                unit="fps"
+                value={rationalToNumber(settings.fps.custom) || 30}
+                formatValue={(v) => String(Number(v.toFixed(3)))}
+                onCommit={(fpsVal) => {
+                  const clamped = Math.max(1, Math.min(240, fpsVal));
+                  const isInt = Math.abs(clamped - Math.round(clamped)) < 1e-4;
+                  const rational: Rational = isInt
+                    ? { num: Math.round(clamped), den: 1 }
+                    : { num: Math.round(clamped * 1000), den: 1000 };
+                  onSettingsChange({ ...settings, fps: { custom: rational } });
+                }}
+                aria-label="Custom frame rate"
+                className="w-24 shrink-0"
+              />
+            )}
+          </Row>
+
+          {media?.video.isVfr && settings.fps === "matchSource" && (
+            <p className="text-note text-ink-2">
+              This clip&apos;s frame rate varies. The export uses a steady one.
+            </p>
+          )}
+
+          {media?.video.isHdr && (
+            <>
+              <Row label="Color">
+                <Select
+                  aria-label="Color"
+                  className="flex-1"
+                  value={settings.hdrHandling}
+                  onChange={(e) =>
+                    onSettingsChange({
+                      ...settings,
+                      hdrHandling: e.target.value as HdrHandling,
+                    })
+                  }
+                >
+                  {HDR_OPTIONS.map((opt) => (
+                    <option
+                      key={opt.id}
+                      value={opt.id}
+                      disabled={
+                        opt.id === "preserveHdr" && settings.codec === "h264"
+                      }
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
+              </Row>
+              {settings.codec === "h264" && (
+                <Notice tone="warn">
+                  H.264 can&apos;t keep HDR, so colors are converted to SDR.
+                </Notice>
+              )}
+            </>
+          )}
+
+          <div className="min-h-7 flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 whitespace-nowrap cursor-pointer">
+              <Checkbox
                 checked={settings.hardwareAcceleration}
                 onChange={(e) =>
                   onSettingsChange({
@@ -985,862 +1112,234 @@ export function ExportInspector({
                     hardwareAcceleration: e.target.checked,
                   })
                 }
-                className="w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
               />
-              <span className="text-[11.5px] text-[#ECECEF]">
-                Hardware acceleration
-              </span>
+              Hardware acceleration
             </label>
-
             <span
-              className="text-[11px] text-[#6C6C76] truncate"
+              className="min-w-0 truncate text-ink-2"
               title={estimate?.encoder ?? undefined}
             >
-              {capabilitiesProbing ? (
-                <span className="inline-flex items-center gap-1">
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                  Probing…
-                </span>
-              ) : estimate?.encoder ? (
-                shortEncoderLabel(estimate.encoder)
-              ) : settings.hardwareAcceleration ? (
-                "Auto"
-              ) : (
-                "CPU"
-              )}
+              {capabilitiesProbing
+                ? "Checking…"
+                : hardwareUnused
+                  ? "Using CPU for this size"
+                  : estimate
+                    ? shortEncoderLabel(estimate.encoder)
+                    : null}
             </span>
           </div>
-        </div>
-
-        {/* 3. Rate Control (or ProRes Profile) */}
-        <div className="p-3 space-y-3">
-          {settings.codec === "proRes" ? (
-            <>
-              <span className="text-[12px] font-medium text-[#ECECEF] block">
-                ProRes profile
-              </span>
-              <div className="grid grid-cols-4 gap-1 p-0.5 rounded bg-[#18181A] border border-[#34343B]">
-                {PRORES_PROFILES.map((p) => {
-                  const active = settings.proResProfile === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() =>
-                        onSettingsChange({ ...settings, proResProfile: p.id })
-                      }
-                      className={`h-7 rounded text-[11.5px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#2A2A2F] text-[#ECECEF] border border-[#3E3E47]"
-                          : "text-[#9C9CA6] hover:text-[#ECECEF]"
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  );
-                })}
-              </div>
-              <p className="text-[11px] text-[#6C6C76]">
-                ProRes uses intra-frame editing profiles instead of target bitrate or Fit to size.
-              </p>
-            </>
-          ) : (
-            <>
-              <span className="text-[12px] font-medium text-[#ECECEF] block">
-                Rate control
-              </span>
-
-              {/* 3-way mode tabs */}
-              <div className="grid grid-cols-3 gap-1 p-0.5 rounded bg-[#18181A] border border-[#34343B]">
-                {(
-                  [
-                    { id: "quality", label: "Quality" },
-                    { id: "fitToSize", label: "Fit to size" },
-                    { id: "targetBitrate", label: "Bitrate" },
-                  ] as const
-                ).map((tab) => {
-                  const active = rateMode === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => handleRateModeSwitch(tab.id)}
-                      className={`h-7 rounded text-[11.5px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#2A2A2F] text-[#ECECEF] border border-[#3E3E47]"
-                          : "text-[#9C9CA6] hover:text-[#ECECEF]"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Quality stops */}
-              {"quality" in settings.rateControl && (
-                <div className="grid grid-cols-4 gap-1">
-                  {QUALITY_STOPS.map((stop) => {
-                    const active =
-                      "quality" in settings.rateControl &&
-                      settings.rateControl.quality === stop.id;
-                    return (
-                      <button
-                        key={stop.id}
-                        type="button"
-                        onClick={() =>
-                          onSettingsChange({
-                            ...settings,
-                            rateControl: { quality: stop.id },
-                          })
-                        }
-                        className={`h-7 px-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                          active
-                            ? "bg-[#2D8CFF] text-white"
-                            : "bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] border border-[#34343B]"
-                        }`}
-                      >
-                        {stop.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Fit to size controls */}
-              {"fitToSize" in settings.rateControl && (
-                <div className="space-y-2.5">
-                  <div className="flex items-center gap-1.5">
-                    <div className="grid grid-cols-4 gap-1 flex-1">
-                      {FIT_MB_CHIPS.map((mb) => {
-                        const active =
-                          "fitToSize" in settings.rateControl &&
-                          settings.rateControl.fitToSize.targetMb === mb;
-                        return (
-                          <button
-                            key={mb}
-                            type="button"
-                            onClick={() =>
-                              onSettingsChange({
-                                ...settings,
-                                rateControl: {
-                                  fitToSize: {
-                                    ...("fitToSize" in settings.rateControl
-                                      ? settings.rateControl.fitToSize
-                                      : { maxQuality: false }),
-                                    targetMb: mb,
-                                  },
-                                },
-                              })
-                            }
-                            className={`h-7 rounded text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
-                              active
-                                ? "bg-[#2D8CFF] text-white font-medium"
-                                : "bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] border border-[#34343B]"
-                            }`}
-                          >
-                            {mb} MB
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="relative w-[78px] shrink-0">
-                      <NumberField
-                        min={0.1}
-                        allowDecimal
-                        value={settings.rateControl.fitToSize.targetMb}
-                        onCommit={(val) => {
-                          if (!("fitToSize" in settings.rateControl)) return;
-                          onSettingsChange({
-                            ...settings,
-                            rateControl: {
-                              fitToSize: {
-                                ...settings.rateControl.fitToSize,
-                                targetMb: Math.max(0.1, val),
-                              },
-                            },
-                          });
-                        }}
-                        className="w-full h-7 pl-2 pr-7 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
-                        aria-label="Target size in megabytes"
-                      />
-                      <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-[#6C6C76] pointer-events-none">
-                        MB
-                      </span>
-                    </div>
-                  </div>
-
-                  <label className="flex items-start gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={settings.rateControl.fitToSize.maxQuality}
-                      onChange={(e) => {
-                        if (!("fitToSize" in settings.rateControl)) return;
-                        onSettingsChange({
-                          ...settings,
-                          rateControl: {
-                            fitToSize: {
-                              ...settings.rateControl.fitToSize,
-                              maxQuality: e.target.checked,
-                            },
-                          },
-                        });
-                      }}
-                      className="mt-0.5 w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer"
-                    />
-                    <div className="leading-tight">
-                      <span className="text-[11.5px] text-[#ECECEF] block">
-                        Max quality (slower)
-                      </span>
-                      <span className="text-[10.5px] text-[#6C6C76]">
-                        2-pass CPU encode for sharper results at tight limits
-                      </span>
-                    </div>
-                  </label>
-
-                  {/* Live Green / Amber / Red Viability Banner */}
-                  {media && estimate && (
-                    <ViabilityBanner
-                      estimate={estimate}
-                      targetMb={settings.rateControl.fitToSize.targetMb}
-                      onApplySuggestion={onApplySuggestion}
-                    />
-                  )}
-                </div>
-              )}
-
-              {/* Target Bitrate control */}
-              {"targetBitrate" in settings.rateControl && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] text-[#9C9CA6]">
-                    Target video bitrate
-                  </span>
-                  <div className="relative w-28">
-                    <NumberField
-                      min={0.2}
-                      max={200}
-                      allowDecimal
-                      value={settings.rateControl.targetBitrate.videoKbps / 1000}
-                      formatValue={(v) => String(Number(v.toFixed(2)))}
-                      onCommit={(mbps) => {
-                        onSettingsChange({
-                          ...settings,
-                          rateControl: {
-                            targetBitrate: {
-                              videoKbps: Math.max(100, Math.round(mbps * 1000)),
-                            },
-                          },
-                        });
-                      }}
-                      className="w-full h-7 pl-2 pr-11 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[12px]"
-                      aria-label="Target video bitrate in Mbps"
-                    />
-                    <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] font-mono text-[#6C6C76] pointer-events-none">
-                      Mbps
-                    </span>
-                  </div>
-                </div>
-              )}
-
-            </>
-          )}
-
-          {/* Planner notes (shown in Quality, Fit to size, Bitrate, and ProRes modes) */}
-          {estimate && estimate.notes.length > 0 && (
-            <ul className="space-y-1 pt-0.5">
-              {estimate.notes.map((note, idx) => (
-                <li
-                  key={idx}
-                  className="text-[11px] text-[#9C9CA6] leading-snug flex items-start gap-1.5"
-                >
-                  <span className="text-[#6C6C76] mt-0.5">•</span>
-                  <span>{note}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        {/* 4. Audio Section */}
-        <div className="p-3 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium text-[#ECECEF]">Audio</span>
-            <button
-              type="button"
-              onClick={toggleMute}
-              className={`h-6 px-2 rounded text-[11px] font-medium flex items-center gap-1 border transition-colors cursor-pointer ${
-                audioMuted
-                  ? "bg-[#E5484D]/15 border-[#E5484D]/40 text-[#E5484D]"
-                  : "bg-[#2A2A2F] border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF]"
-              }`}
-            >
-              {audioMuted ? (
-                <>
-                  <VolumeX className="w-3 h-3" />
-                  <span>Muted</span>
-                </>
-              ) : (
-                <>
-                  <Volume2 className="w-3 h-3" />
-                  <span>Mute</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          {!media || media.audioTracks.length === 0 ? (
-            <p className="text-[11.5px] text-[#6C6C76]">
-              {media
-                ? "No audio tracks in this clip."
-                : "Open a clip to pick audio tracks."}
-            </p>
-          ) : (
-            <>
-              <div
-                className={`space-y-1 ${audioMuted ? "opacity-45 pointer-events-none" : ""}`}
-              >
-                {media.audioTracks.map((track) => {
-                  const checked = selectedTrackIndices.includes(track.audioIndex);
-                  const isSolo = soloAudioTrackIndex === track.audioIndex;
-                  return (
-                    <div
-                      key={track.audioIndex}
-                      className={`px-2 py-1.5 rounded border flex items-center justify-between gap-2 transition-colors ${
-                        checked
-                          ? "bg-[#18181A] border-[#34343B]"
-                          : "bg-[#18181A]/50 border-[#2B2B31]"
-                      }`}
-                    >
-                      <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleTrackSelection(track.audioIndex)}
-                          className="w-3.5 h-3.5 accent-[#2D8CFF] shrink-0 cursor-pointer"
-                        />
-                        <div className="min-w-0">
-                          <div
-                            className="text-[11.5px] text-[#ECECEF] truncate"
-                            title={track.displayLabel}
-                          >
-                            {track.displayLabel}
-                          </div>
-                          <div className="text-[10.5px] font-mono tabular-nums text-[#6C6C76]">
-                            {(track.sampleRate / 1000).toFixed(1).replace(/\.0$/, "")} kHz
-                            {track.bitrate ? ` · ${formatBitrate(track.bitrate)}` : ""}
-                          </div>
-                        </div>
-                      </label>
-
-                      <button
-                        type="button"
-                        onClick={() => onToggleSoloAudio(track.audioIndex)}
-                        className={`h-6 px-1.5 rounded text-[10.5px] font-medium flex items-center gap-1 border shrink-0 transition-colors cursor-pointer ${
-                          isSolo
-                            ? "bg-[#2D8CFF] border-[#2D8CFF] text-white"
-                            : "bg-[#2A2A2F] border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF]"
-                        }`}
-                        title={
-                          isSolo
-                            ? "Stop solo audition"
-                            : `Solo audition ${track.displayLabel}`
-                        }
-                      >
-                        <Headphones className="w-3 h-3" />
-                        <span>Solo</span>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Mix vs Keep separate tracks when >1 track selected */}
-              {!audioMuted &&
-                audioTracksConfig &&
-                selectedTrackIndices.length > 1 && (
-                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded bg-[#18181A] border border-[#34343B]">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onSettingsChange({
-                          ...settings,
-                          audio: {
-                            tracks: { ...audioTracksConfig, mixDown: true },
-                          },
-                        })
-                      }
-                      className={`h-6.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                        audioTracksConfig.mixDown
-                          ? "bg-[#2A2A2F] text-[#ECECEF] border border-[#3E3E47]"
-                          : "text-[#9C9CA6] hover:text-[#ECECEF]"
-                      }`}
-                    >
-                      Mix to stereo
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onSettingsChange({
-                          ...settings,
-                          audio: {
-                            tracks: { ...audioTracksConfig, mixDown: false },
-                          },
-                        })
-                      }
-                      className={`h-6.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                        !audioTracksConfig.mixDown
-                          ? "bg-[#2A2A2F] text-[#ECECEF] border border-[#3E3E47]"
-                          : "text-[#9C9CA6] hover:text-[#ECECEF]"
-                      }`}
-                    >
-                      Keep separate tracks
-                    </button>
-                  </div>
-                )}
-
-              {/* Collapsible advanced audio settings */}
-              {!audioMuted && audioTracksConfig && (
-                <div className="pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowAdvancedAudio((v) => !v)}
-                    className="flex items-center gap-1 text-[11px] text-[#9C9CA6] hover:text-[#ECECEF] cursor-pointer"
-                  >
-                    {showAdvancedAudio ? (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    )}
-                    <span>Sample rate &amp; channels</span>
-                  </button>
-
-                  {showAdvancedAudio && (
-                    <div className="mt-2 space-y-2 pl-2 border-l border-[#34343B]">
-                      {/* Sample Rate */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] text-[#9C9CA6]">
-                            Sample rate
-                          </span>
-                          <MatchSourceCheckbox
-                            checked={audioTracksConfig.sampleRate === "matchSource"}
-                            onChange={(checked) =>
-                              onSettingsChange({
-                                ...settings,
-                                audio: {
-                                  tracks: {
-                                    ...audioTracksConfig,
-                                    sampleRate: checked
-                                      ? "matchSource"
-                                      : { custom: 48000 },
-                                  },
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                        {audioTracksConfig.sampleRate !== "matchSource" && (
-                          <div className="grid grid-cols-2 gap-1">
-                            {[48000, 44100].map((sr) => {
-                              const active =
-                                audioTracksConfig.sampleRate !== "matchSource" &&
-                                audioTracksConfig.sampleRate.custom === sr;
-                              return (
-                                <button
-                                  key={sr}
-                                  type="button"
-                                  onClick={() =>
-                                    onSettingsChange({
-                                      ...settings,
-                                      audio: {
-                                        tracks: {
-                                          ...audioTracksConfig,
-                                          sampleRate: { custom: sr },
-                                        },
-                                      },
-                                    })
-                                  }
-                                  className={`h-6 rounded text-[11px] font-mono cursor-pointer ${
-                                    active
-                                      ? "bg-[#2D8CFF] text-white"
-                                      : "bg-[#2A2A2F] text-[#9C9CA6] border border-[#34343B]"
-                                  }`}
-                                >
-                                  {(sr / 1000).toFixed(1).replace(/\.0$/, "")} kHz
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Channels */}
-                      <div
-                        className="space-y-1"
-                        title={
-                          channelsLockedStereo
-                            ? "Mixed tracks output stereo"
-                            : undefined
-                        }
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] text-[#9C9CA6]">
-                            Channels
-                          </span>
-                          <MatchSourceCheckbox
-                            checked={
-                              !channelsLockedStereo &&
-                              audioTracksConfig.channels === "matchSource"
-                            }
-                            disabled={channelsLockedStereo}
-                            title={
-                              channelsLockedStereo
-                                ? "Mixed tracks output stereo"
-                                : undefined
-                            }
-                            onChange={(checked) =>
-                              onSettingsChange({
-                                ...settings,
-                                audio: {
-                                  tracks: {
-                                    ...audioTracksConfig,
-                                    channels: checked
-                                      ? "matchSource"
-                                      : { custom: 2 },
-                                  },
-                                },
-                              })
-                            }
-                          />
-                        </div>
-                        {channelsLockedStereo ? (
-                          <div className="px-2 py-1 rounded bg-[#18181A] border border-[#34343B]/60 text-[11px] text-[#6C6C76]">
-                            Stereo (mixed tracks output stereo)
-                          </div>
-                        ) : (
-                          audioTracksConfig.channels !== "matchSource" && (
-                            <div className="grid grid-cols-2 gap-1">
-                              {[
-                                { ch: 2, label: "Stereo" },
-                                { ch: 1, label: "Mono" },
-                              ].map((opt) => {
-                                const active =
-                                  audioTracksConfig.channels !== "matchSource" &&
-                                  audioTracksConfig.channels.custom === opt.ch;
-                                return (
-                                  <button
-                                    key={opt.ch}
-                                    type="button"
-                                    disabled={channelsLockedStereo}
-                                    onClick={() =>
-                                      onSettingsChange({
-                                        ...settings,
-                                        audio: {
-                                          tracks: {
-                                            ...audioTracksConfig,
-                                            channels: { custom: opt.ch },
-                                          },
-                                        },
-                                      })
-                                    }
-                                    className={`h-6 rounded text-[11px] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                                      active
-                                        ? "bg-[#2D8CFF] text-white"
-                                        : "bg-[#2A2A2F] text-[#9C9CA6] border border-[#34343B]"
-                                    }`}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </div>
+        </section>
       </div>
 
-      {/* Sticky Output Footer */}
-      <div className="shrink-0 border-t border-[#34343B] bg-[#1B1B1E] p-3 space-y-2.5">
-        {/* Live Estimated Size */}
-        <div className="flex items-baseline justify-between gap-2">
-          <span className="text-[11.5px] text-[#9C9CA6]">Estimated size</span>
-          <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
-            {estimating && !estimate ? (
-              <span className="text-[12px] text-[#6C6C76]">Calculating…</span>
-            ) : hasEstimateRange && estimate ? (
-              <>
-                <span className="text-[14px] font-semibold text-[#ECECEF]">
-                  {formatBytesRange(
-                    estimate.estimatedBytesMin!,
-                    estimate.estimatedBytesMax!
-                  )}
-                </span>
-                <span className="text-[11px] font-sans text-[#6C6C76]">
-                  Variable
-                </span>
-              </>
+      <section
+        aria-label="Export"
+        className="shrink-0 px-4 py-3 bg-panel space-y-2.5"
+      >
+        <div>
+          <div className="flex items-baseline gap-2 min-h-6">
+            {isRedBlocked ? (
+              <Notice tone="error" className="font-medium">
+                Can&apos;t fit in {fitTargetMb} MB
+              </Notice>
             ) : estimate ? (
               <>
-                <span className="text-[14px] font-semibold text-[#ECECEF]">
-                  ~{formatBytes(estimate.estimatedBytes)}
+                <span className="text-readout font-medium">
+                  {hasEstimateRange
+                    ? formatBytesRange(
+                        estimate.estimatedBytesMin!,
+                        estimate.estimatedBytesMax!
+                      )
+                    : fitTargetMb !== null && settings.codec !== "proRes"
+                      ? `~${formatSizeUnderLimit(estimate.estimatedBytes)}`
+                      : `~${formatBytes(estimate.estimatedBytes)}`}
                 </span>
-                {fitTargetMb !== null && settings.codec !== "proRes" && (
-                  <span
-                    className={`text-[11px] ${
-                      estimate.viability === "green"
-                        ? "text-[#2CC56E]"
-                        : estimate.viability === "amber"
-                          ? "text-[#E5A024]"
-                          : "text-[#E5484D]"
-                    }`}
-                  >
-                    &lt; {fitTargetMb} MB limit
-                  </span>
-                )}
+                <span className="text-ink-2">
+                  {hasEstimateRange
+                    ? "depending on the footage"
+                    : fitTargetMb !== null && settings.codec !== "proRes"
+                      ? `of ${fitTargetMb} MB`
+                      : "estimated"}
+                </span>
               </>
             ) : (
-              <span className="text-[12px] text-[#6C6C76]">—</span>
+              <span className="text-ink-2">
+                {estimating
+                  ? "Estimating the size…"
+                  : media
+                    ? "No size estimate"
+                    : "Open a clip to export"}
+              </span>
             )}
           </div>
+          {outputDetails.length > 0 && (
+            <div className="flex flex-wrap gap-x-3 text-ink-2">
+              {outputDetails.map((detail) => (
+                <span key={detail}>{detail}</span>
+              ))}
+            </div>
+          )}
         </div>
 
-        {/* Live Estimate Error Banner */}
-        {estimateError && (
-          <div className="p-2 rounded bg-[#E5484D]/10 border border-[#E5484D]/40 flex items-start gap-2 text-[11px] text-[#ECECEF]">
-            <AlertCircle className="w-3.5 h-3.5 text-[#E5484D] shrink-0 mt-0.5" />
-            <span className="leading-snug">{estimateError}</span>
-          </div>
-        )}
+        {estimateError && <Notice tone="error">{estimateError}</Notice>}
 
-        {/* Output Filename (stem-only input + locked container suffix pill) & Folder */}
         <div className="space-y-1.5">
-          <div
-            className={`flex items-center h-7 rounded bg-[#18181A] border border-[#34343B] focus-within:border-[#2D8CFF] overflow-hidden ${
-              !media || exporting ? "opacity-45" : ""
-            }`}
-          >
-            <input
-              type="text"
-              disabled={!media || exporting}
-              value={outputFileStem}
-              onChange={(e) => onOutputFileStemChange(e.target.value)}
-              placeholder="output_cutdown"
-              className="flex-1 min-w-0 h-full px-2 bg-transparent text-[#ECECEF] font-mono text-[11.5px] focus:outline-none disabled:cursor-not-allowed"
-              aria-label="Output filename"
-            />
-            <span
-              className="shrink-0 h-full px-2 flex items-center bg-[#25252B] border-l border-[#34343B] text-[#9C9CA6] font-mono text-[11px] select-none"
-              title={`Locked container extension (.${settings.container})`}
-            >
-              .{settings.container}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <div
-              className="flex-1 min-w-0 h-6.5 px-2 rounded bg-[#18181A]/80 border border-[#34343B]/70 flex items-center text-[11px] text-[#9C9CA6] truncate"
-              title={outputFolder || "Same folder as source clip"}
-            >
-              <span className="truncate">
-                {outputFolder || "Source clip folder"}
+          <Row label="File name">
+            <div className="relative flex-1 min-w-0">
+              <input
+                type="text"
+                disabled={!media || exporting}
+                value={outputFileStem}
+                onChange={(e) => onOutputFileStemChange(e.target.value)}
+                className="well w-full pl-2 pr-12"
+                aria-label="File name"
+                title={outputFileStem}
+              />
+              <span className="absolute right-2 top-1.5 leading-4 text-ink-3 pointer-events-none">
+                .{settings.container}
               </span>
             </div>
-            <button
-              type="button"
+          </Row>
+          <Row label="Folder">
+            <span
+              className="flex-1 min-w-0 truncate"
+              title={outputFolder || undefined}
+            >
+              {outputFolder
+                ? fileNameFromPath(outputFolder.replace(/[/\\]+$/, "")) ||
+                  outputFolder
+                : "Same as the clip"}
+            </span>
+            <Button
               disabled={!media || exporting}
               onClick={onBrowseOutputFolder}
-              className="h-6.5 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[11px] text-[#ECECEF] shrink-0 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title="Choose another folder"
             >
-              Browse
-            </button>
-          </div>
+              Change
+            </Button>
+          </Row>
         </div>
 
-        {/* Export Live Progress */}
-        {exporting && (
-          <div className="p-2.5 rounded bg-[#202023] border border-[#34343B] space-y-2">
-            <div className="flex items-center justify-between text-[11.5px]">
-              <div className="flex items-center gap-1.5">
-                <span className="font-mono tabular-nums font-medium text-[#ECECEF]">
-                  {Math.round(exportProgress?.percent ?? 0)}%
-                </span>
-                {exportProgress && exportProgress.passes > 1 && (
-                  <span className="px-1.5 py-0.2 rounded bg-[#2D8CFF]/15 text-[#7AB8FF] text-[10px] font-mono">
-                    Pass {exportProgress.pass}/{exportProgress.passes}
-                  </span>
-                )}
-                {exportProgress && exportProgress.attempt > 1 && (
-                  <span className="px-1.5 py-0.2 rounded bg-[#E5A024]/15 text-[#E5A024] text-[10px] font-mono">
-                    Retry {exportProgress.attempt}/3
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-2 font-mono tabular-nums text-[11px] text-[#9C9CA6]">
-                {exportProgress?.speed != null && (
-                  <span>{exportProgress.speed.toFixed(1)}×</span>
-                )}
-                {exportProgress?.etaSeconds != null && (
-                  <span>ETA {formatDurationShort(exportProgress.etaSeconds)}</span>
-                )}
-              </div>
-            </div>
-            <div className="h-1.5 rounded-full bg-[#18181A] overflow-hidden">
-              <div
-                className="h-full bg-[#2D8CFF] transition-[width] duration-150"
-                style={{
-                  width: `${Math.max(2, Math.min(100, exportProgress?.percent ?? 0))}%`,
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={onCancelExport}
-              className="w-full h-7 rounded bg-[#2A2A2F] hover:bg-[#E5484D]/20 border border-[#34343B] hover:border-[#E5484D]/40 text-[#ECECEF] hover:text-[#E5484D] text-[11.5px] font-medium transition-colors cursor-pointer"
-            >
-              Cancel export
-            </button>
-          </div>
-        )}
-
-        {/* Export Success Card */}
         {!exporting && lastExportResult && (
-          <div className="p-2.5 rounded bg-[#2CC56E]/10 border border-[#2CC56E]/35 space-y-2">
-            <div className="flex items-center gap-2 text-[12px] text-[#ECECEF]">
-              <CheckCircle2 className="w-4 h-4 text-[#2CC56E] shrink-0" />
-              <span className="font-medium">
-                Saved{" "}
-                <span className="font-mono tabular-nums">
-                  {formatBytes(lastExportResult.sizeBytes)}
-                </span>{" "}
-                in{" "}
-                <span className="font-mono tabular-nums">
-                  {formatDurationShort(lastExportResult.elapsedSeconds)}
-                </span>
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onRevealOutput(lastExportResult.outputPath)}
-                className="flex-1 h-6.5 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <FolderOpen className="w-3 h-3 text-[#2CC56E]" />
-                <span>Open folder</span>
-              </button>
-              <button
-                type="button"
-                onClick={onOpenLog}
-                className="h-6.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] flex items-center gap-1 cursor-pointer"
-              >
-                <Terminal className="w-3 h-3" />
-                <span>View log</span>
-              </button>
-            </div>
+          <div className="flex items-center gap-2">
+            <Check aria-hidden="true" className="w-4 h-4 text-ok shrink-0" />
+            <span className="flex-1 min-w-0" role="status">
+              Saved {formatSizeUnderLimit(lastExportResult.sizeBytes)} in{" "}
+              {formatDurationShort(lastExportResult.elapsedSeconds)}
+            </span>
+            <Button variant="quiet" onClick={onOpenLog}>
+              Log
+            </Button>
+            <Button onClick={() => onRevealOutput(lastExportResult.outputPath)}>
+              Open folder
+            </Button>
           </div>
         )}
 
-        {/* Export Error Card */}
         {!exporting && lastExportError && (
-          <div className="p-2.5 rounded bg-[#E5484D]/10 border border-[#E5484D]/40 space-y-2">
-            <div className="flex items-start gap-2 text-[11.5px] text-[#ECECEF]">
-              <AlertCircle className="w-4 h-4 text-[#E5484D] shrink-0 mt-0.5" />
-              <span className="leading-snug">{lastExportError.summary}</span>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenLog}
-              className="w-full h-6.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <Terminal className="w-3 h-3 text-[#E5484D]" />
-              <span>View FFmpeg log</span>
-            </button>
+          <div className="flex items-start gap-2">
+            <Notice tone="error" className="flex-1 min-w-0 pt-1">
+              {lastExportError.summary}
+            </Notice>
+            <Button onClick={onOpenLog}>View log</Button>
           </div>
         )}
 
-        {/* Primary Action Row */}
-        {!exporting && (
+        {exporting ? (
+          <ExportingBar progress={exportProgress} onCancel={onCancelExport} />
+        ) : (
           <div className="flex items-center gap-2">
             {editingQueueItemId !== null ? (
-              <button
-                type="button"
-                disabled={!media}
+              <Button
+                className="h-9!"
+                disabled={!media || isRedBlocked}
                 onClick={onUpdateQueueItem}
-                className="h-8.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#2D8CFF]/60 text-[#ECECEF] text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40"
-                title="Save changes back to the selected queue item"
+                title="Save these settings to the selected queue item"
               >
-                <Check className="w-3.5 h-3.5 text-[#2D8CFF]" />
-                <span>Update item</span>
-              </button>
+                Update in queue
+              </Button>
             ) : (
-              <button
-                type="button"
+              <Button
+                className="h-9!"
                 disabled={!media || isRedBlocked}
                 onClick={onAddToQueue}
-                className="h-8.5 px-2.5 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                title="Add current clip and settings to the batch queue"
+                title="Export this later, together with other clips"
               >
-                <ListPlus className="w-3.5 h-3.5 text-[#9C9CA6]" />
-                <span>Add to queue</span>
-              </button>
+                Add to queue
+              </Button>
             )}
-
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              className="flex-1 h-9!"
               disabled={!canExport}
               onClick={onStartExport}
-              className="flex-1 h-8.5 rounded bg-[#2D8CFF] hover:bg-[#3B95FF] active:bg-[#247BE3] text-white text-[12.5px] font-semibold transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
             >
               Export
-            </button>
+            </Button>
           </div>
         )}
-      </div>
+      </section>
     </aside>
   );
 }
 
-function MatchSourceCheckbox({
-  checked,
-  disabled = false,
-  title,
-  onChange,
+/** Built-in presets already match the source, so the prefix adds nothing. */
+function presetLabel(name: string): string {
+  return name.replace(/^Match Source — /, "");
+}
+
+/** The Export button turns into its own progress bar and fills up. */
+function ExportingBar({
+  progress,
+  onCancel,
 }: {
-  checked: boolean;
-  disabled?: boolean;
-  title?: string;
-  onChange: (checked: boolean) => void;
+  progress: ExportProgress | null;
+  onCancel: () => void;
 }) {
+  const percent = Math.max(0, Math.min(100, progress?.percent ?? 0));
+  const label = `Exporting ${Math.round(percent)}%`;
+  const details = [
+    progress?.etaSeconds != null && formatTimeLeft(progress.etaSeconds),
+    progress?.speed != null && `${progress.speed.toFixed(1)}× speed`,
+    progress && progress.passes > 1 && `Pass ${progress.pass} of ${progress.passes}`,
+    progress && progress.attempt > 1 && `Attempt ${progress.attempt} of 3`,
+  ].filter((detail): detail is string => Boolean(detail));
+
   return (
-    <label
-      title={title}
-      className={`inline-flex items-center gap-1.5 select-none ${
-        disabled ? "opacity-45 cursor-not-allowed" : "cursor-pointer"
-      }`}
-    >
-      <input
-        type="checkbox"
-        checked={checked}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.checked)}
-        className="w-3.5 h-3.5 accent-[#2D8CFF] cursor-pointer disabled:cursor-not-allowed"
-      />
-      <span
-        className={`text-[11px] ${checked ? "text-[#7AB8FF]" : "text-[#6C6C76]"}`}
-      >
-        Match source
-      </span>
-    </label>
+    <div className="space-y-1.5">
+      <div className="flex items-center gap-2">
+        <div
+          role="progressbar"
+          aria-label="Export"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(percent)}
+          className="relative flex-1 h-9 rounded bg-control overflow-hidden font-semibold"
+        >
+          <span className="absolute inset-0 flex items-center justify-center text-ink">
+            {label}
+          </span>
+          <span
+            aria-hidden="true"
+            className="absolute inset-0 flex items-center justify-center bg-marker text-marker-ink transition-[clip-path] duration-150"
+            style={{ clipPath: `inset(0 ${100 - percent}% 0 0)` }}
+          >
+            {label}
+          </span>
+        </div>
+        <Button className="h-9!" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
+      <div className="min-h-4.5 flex gap-3 text-ink-2">
+        {details.map((detail) => (
+          <span key={detail}>{detail}</span>
+        ))}
+      </div>
+    </div>
   );
 }
 
-function ViabilityBanner({
+function SizeAdvice({
   estimate,
   targetMb,
   onApplySuggestion,
@@ -1851,103 +1350,36 @@ function ViabilityBanner({
 }) {
   if (estimate.viability === "green") {
     return (
-      <div className="p-2 rounded bg-[#2CC56E]/10 border border-[#2CC56E]/35 flex items-center gap-2 text-[11.5px] text-[#ECECEF]">
-        <CheckCircle2 className="w-3.5 h-3.5 text-[#2CC56E] shrink-0" />
-        <span>
-          Looks sharp
-          {estimate.videoBps ? (
-            <>
-              {" "}
-              at{" "}
-              <span className="font-mono tabular-nums text-[#2CC56E]">
-                ~{formatBitrate(estimate.videoBps)}
-              </span>
-            </>
-          ) : null}
-        </span>
-      </div>
+      <p className="text-ink-2">
+        Looks sharp
+        {estimate.videoBps ? ` at about ${formatBitrate(estimate.videoBps)}` : ""}.
+      </p>
     );
   }
 
   const isRed = estimate.viability === "red";
-  const maxDur = estimate.maxRecommendedSeconds
+  const sharpLength = estimate.maxRecommendedSeconds
     ? formatDurationCompactClock(estimate.maxRecommendedSeconds)
     : null;
 
   return (
-    <div
-      className={`p-2.5 rounded border space-y-2 ${
-        isRed
-          ? "bg-[#E5484D]/10 border-[#E5484D]/45"
-          : "bg-[#E5A024]/10 border-[#E5A024]/40"
-      }`}
-    >
-      <div className="flex items-start gap-2 text-[11.5px] leading-snug">
-        {isRed ? (
-          <AlertCircle className="w-3.5 h-3.5 text-[#E5484D] shrink-0 mt-0.5" />
-        ) : (
-          <AlertTriangle className="w-3.5 h-3.5 text-[#E5A024] shrink-0 mt-0.5" />
-        )}
-        <div className="text-[#ECECEF]">
-          {isRed ? (
-            <>
-              Clip is too long for a{" "}
-              <span className="font-mono tabular-nums">{targetMb} MB</span> limit.
-              {maxDur ? (
-                <>
-                  {" "}
-                  Trim under{" "}
-                  <span className="font-mono tabular-nums text-[#E5484D]">
-                    ~{maxDur}
-                  </span>
-                  , raise the limit, or lower resolution/FPS.
-                </>
-              ) : (
-                " Trim the clip, raise the limit, or lower resolution/FPS."
-              )}
-            </>
-          ) : (
-            <>
-              Quality may look soft
-              {estimate.videoBps ? (
-                <>
-                  {" "}
-                  at{" "}
-                  <span className="font-mono tabular-nums text-[#E5A024]">
-                    ~{formatBitrate(estimate.videoBps)}
-                  </span>
-                </>
-              ) : null}
-              .
-              {maxDur && (
-                <>
-                  {" "}
-                  Keep under{" "}
-                  <span className="font-mono tabular-nums">~{maxDur}</span> for
-                  crisp detail.
-                </>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-
+    <div className="space-y-2">
+      <Notice tone={isRed ? "error" : "warn"}>
+        {isRed
+          ? `This part is too long for ${targetMb} MB.`
+          : "This may look soft."}
+        {sharpLength && ` Up to ${sharpLength} looks sharp with these settings.`}
+      </Notice>
       {estimate.suggestions.length > 0 && (
-        <div className="flex flex-wrap gap-1">
-          {estimate.suggestions.map((s, idx) => (
-            <button
-              key={idx}
-              type="button"
-              onClick={() => onApplySuggestion(s)}
-              className={`h-6 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                isRed
-                  ? "bg-[#E5484D]/20 hover:bg-[#E5484D]/30 border border-[#E5484D]/40 text-[#ECECEF]"
-                  : "bg-[#E5A024]/20 hover:bg-[#E5A024]/30 border border-[#E5A024]/40 text-[#ECECEF]"
-              }`}
-            >
-              {suggestionLabel(s)}
-            </button>
-          ))}
+        <div className="flex flex-wrap gap-1.5">
+          {estimate.suggestions.map((s) => {
+            const label = suggestionLabel(s);
+            return (
+              <Button key={label} onClick={() => onApplySuggestion(s)}>
+                {label}
+              </Button>
+            );
+          })}
         </div>
       )}
     </div>

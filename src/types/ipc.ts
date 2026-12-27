@@ -226,6 +226,8 @@ export interface AppSettings {
 }
 
 export type MenuAction =
+  | "undo"
+  | "redo"
   | "open-clip"
   | "close-clip"
   | "add-to-queue"
@@ -314,4 +316,9 @@ export interface ExportProgressEvent {
 export interface QueueStateEvent {
   items: QueueItemView[];
   running: boolean;
+}
+
+export interface QueueDuplicateResult {
+  state: QueueStateEvent;
+  duplicatedItemId: number;
 }

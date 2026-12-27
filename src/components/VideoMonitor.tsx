@@ -1,23 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertCircle,
-  ChevronLeft,
-  ChevronRight,
-  Crop,
-  Film,
-  Headphones,
-  Loader2,
-  Pause,
-  Play,
-  RefreshCw,
-  Repeat,
-  RotateCcw,
-  Scissors,
-  SkipBack,
-  SkipForward,
-  Upload,
-  X,
-} from "lucide-react";
+import { AlertTriangle, Crop, Headphones, Loader2, X } from "lucide-react";
 import type {
   CropAspectPreset,
   CropRect,
@@ -26,14 +8,15 @@ import type {
 } from "../types/ipc";
 import {
   applyCropAspect,
-  formatTimecode,
   getClipDuration,
   getCropBounds,
   getDisplayToCropScale,
   snapEvenFloor,
+  snapToFrameStart,
 } from "../lib/format";
 import { CropOverlay } from "./CropOverlay";
 import { NumberField } from "./NumberField";
+import { Button, IconButton, Notice, Select } from "./controls";
 
 interface VideoMonitorProps {
   media: MediaInfo | null;
@@ -54,19 +37,12 @@ interface VideoMonitorProps {
   lockedAspectRatio?: number | null;
   matchedOutputLabel?: string | null;
   soloAudioTrackIndex: number | null;
-  canSplit: boolean;
   isDragOver: boolean;
   onOpenClip: () => void;
   onTimeUpdate: (t: number) => void;
   onPlayingChange: (playing: boolean) => void;
-  onTogglePlay: () => void;
-  onStepFrame: (deltaFrames: number) => void;
-  onJumpSeconds: (deltaSec: number) => void;
-  onSetIn: () => void;
-  onSetOut: () => void;
-  onSplitAtPlayhead: () => void;
-  onToggleLoop: () => void;
   onToggleCropMode: () => void;
+  onEditDrag: (active: boolean) => void;
   onCropChange: (
     crop: CropRect | null,
     options?: {
@@ -81,8 +57,8 @@ interface VideoMonitorProps {
 }
 
 const ASPECT_OPTIONS: Array<{ id: CropAspectPreset; label: string }> = [
-  { id: "free", label: "Free" },
-  { id: "original", label: "Original" },
+  { id: "free", label: "Any shape" },
+  { id: "original", label: "Same as source" },
   { id: "ratio16x9", label: "16:9" },
   { id: "ratio9x16", label: "9:16" },
   { id: "ratio1x1", label: "1:1" },
@@ -109,19 +85,12 @@ export function VideoMonitor({
   lockedAspectRatio = null,
   matchedOutputLabel = null,
   soloAudioTrackIndex,
-  canSplit,
   isDragOver,
   onOpenClip,
   onTimeUpdate,
   onPlayingChange,
-  onTogglePlay,
-  onStepFrame,
-  onJumpSeconds,
-  onSetIn,
-  onSetOut,
-  onSplitAtPlayhead,
-  onToggleLoop,
   onToggleCropMode,
+  onEditDrag,
   onCropChange,
   onCropAspectChange,
   onClearSoloAudio,
@@ -356,10 +325,12 @@ export function VideoMonitor({
           onPlayingChange(false);
         });
       } else {
+        const wasPlaying = !vid.paused;
         vid.pause();
+        if (wasPlaying) onTimeUpdate(snapToFrameStart(vid.currentTime, fps));
       }
     }
-  }, [playing, shuttleRate, preview?.ready, onPlayingChange]);
+  }, [playing, shuttleRate, preview?.ready, fps, onPlayingChange, onTimeUpdate]);
 
   // Tight rAF loop during forward playback for smooth playhead updates & frame-tight trim-Out looping
   useEffect(() => {
@@ -417,7 +388,9 @@ export function VideoMonitor({
       onTimeUpdate(trimOut);
       return;
     }
-    onTimeUpdate(t);
+    // Seeks aim at the middle of a frame. Report where that frame starts, so the
+    // paused time equals the time Set in, Set out and Split will use.
+    onTimeUpdate(playing ? t : snapToFrameStart(t, fps));
   };
 
   // Phase 0 finding: FFmpeg snapshots need (n - 0.5) / fps (opposite of <video>),
@@ -511,39 +484,135 @@ export function VideoMonitor({
   };
 
   return (
-    <section className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#18181A]">
-      {/* Recessed Monitor Well */}
+    <section className="flex-1 min-w-0 min-h-0 flex flex-col">
+      {/* This bar is always present, so turning crop on never moves the video. */}
+      <div className="shrink-0 h-10 px-3 bg-panel flex items-center gap-2 overflow-hidden">
+        <Button
+          disabled={!media}
+          onClick={onToggleCropMode}
+          aria-pressed={cropMode}
+          className={cropMode ? "bg-selected!" : ""}
+          title={cropMode ? "Finish cropping" : "Crop the video"}
+        >
+          <Crop className={`w-4 h-4 ${crop ? "text-marker" : "text-ink-2"}`} />
+          {crop && !cropMode ? `Crop ${crop.width}×${crop.height}` : "Crop"}
+        </Button>
+
+        {media && cropMode && (
+          <>
+            <Select
+              aria-label="Crop shape"
+              className="w-28 shrink-0"
+              value={matchedOutputLabel ? "output" : cropAspect}
+              onChange={(e) =>
+                handleAspectSelect(e.target.value as CropAspectPreset)
+              }
+            >
+              {matchedOutputLabel && (
+                <option value="output" disabled>
+                  Output shape ({matchedOutputLabel})
+                </option>
+              )}
+              {ASPECT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+
+            {(["x", "y", "width", "height"] as const).map((field) => {
+              const label = { x: "X", y: "Y", width: "W", height: "H" }[field];
+              return (
+                <label key={field} className="flex items-center gap-1.5">
+                  <span className="text-ui text-ink-2">{label}</span>
+                  <NumberField
+                    min={field === "width" || field === "height" ? 2 : 0}
+                    max={field === "x" || field === "width" ? cropWidth : cropHeight}
+                    step={2}
+                    value={effectiveCrop[field]}
+                    onCommit={(val) => handleCropNumericChange(field, val)}
+                    aria-label={
+                      {
+                        x: "Crop left edge",
+                        y: "Crop top edge",
+                        width: "Crop width",
+                        height: "Crop height",
+                      }[field]
+                    }
+                    className="w-15"
+                  />
+                </label>
+              );
+            })}
+
+            <Button
+              variant="quiet"
+              disabled={!crop}
+              onClick={() =>
+                onCropChange(null, {
+                  clearMatchedAspect: true,
+                  nextAspectPreset: "free",
+                })
+              }
+              title="Use the full frame again"
+            >
+              Reset crop
+            </Button>
+          </>
+        )}
+
+        <div className="flex-1" />
+
+        {media && soloTrackLabel && !cropMode && (
+          <span className="min-w-0 flex items-center gap-1 text-ui text-ink">
+            <Headphones className="w-4 h-4 text-ink-2 shrink-0" />
+            <span className="truncate">Only playing {soloTrackLabel}</span>
+            <IconButton label="Play all audio again" onClick={onClearSoloAudio}>
+              <X className="w-4 h-4" />
+            </IconButton>
+          </span>
+        )}
+
+        {media && preview && !preview.ready && !previewError && (
+          <span className="min-w-0 flex items-center gap-1.5 text-ui text-ink-2">
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+            <span className="truncate">
+              {preview.statusMessage || "Preparing smooth playback…"}
+            </span>
+          </span>
+        )}
+
+        {media && preview && previewError && (
+          <span
+            className="min-w-0 flex items-center gap-1.5 text-ui text-ink"
+            title={previewError}
+          >
+            <AlertTriangle className="w-4 h-4 text-warn shrink-0" />
+            <span className="truncate">Showing still frames only</span>
+          </span>
+        )}
+      </div>
+
       <div
         ref={wellRef}
-        className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden transition-colors ${
-          isDragOver ? "bg-[#2D8CFF]/8" : "bg-[#18181A]"
-        }`}
+        className="flex-1 min-h-0 relative flex items-center justify-center overflow-hidden bg-stage"
       >
         {!media ? (
-          <button
-            type="button"
-            onClick={onOpenClip}
-            className={`group flex flex-col items-center justify-center gap-3 px-10 py-10 rounded-lg border border-dashed transition-colors cursor-pointer ${
-              isDragOver
-                ? "border-[#2D8CFF] bg-[#2D8CFF]/10"
-                : "border-[#34343B] hover:border-[#4D4D58] bg-[#202023]/55"
-            }`}
-          >
-            <div className="w-11 h-11 rounded-lg bg-[#2A2A2F] border border-[#34343B] flex items-center justify-center group-hover:border-[#2D8CFF]/60 transition-colors">
-              <Upload className="w-5 h-5 text-[#9C9CA6] group-hover:text-[#ECECEF] transition-colors" />
-            </div>
-            <div className="text-center">
-              <p className="text-[13.5px] font-medium text-[#ECECEF]">
-                Drop a video clip here or click Open
+          <div className="flex flex-col items-center gap-4 px-6 text-center">
+            <div>
+              <p className="text-readout font-medium text-ink">
+                {isDragOver ? "Drop to open the clip" : "Drop a video here"}
               </p>
-              <p className="mt-1 text-[12px] text-[#6C6C76]">
-                MKV, MP4, MOV, MXF, WebM — hardware-accelerated trim, crop &amp; fit-to-size
+              <p className="mt-1 text-ui text-ink-2">
+                Trim it, crop it and export it at the size you need.
               </p>
             </div>
-          </button>
+            <Button onClick={onOpenClip}>Open clip</Button>
+            <p className="text-ui text-ink-3">MP4, MOV, MKV, WebM and MXF</p>
+          </div>
         ) : (
           <div
-            className="relative bg-black shadow-2xl border border-[#2B2B31] overflow-hidden"
+            className="relative bg-black overflow-hidden"
             style={{
               width: fittedRect.width > 0 ? `${fittedRect.width}px` : "100%",
               height: fittedRect.height > 0 ? `${fittedRect.height}px` : "100%",
@@ -625,27 +694,18 @@ export function VideoMonitor({
 
             {/* Loading placeholder only when no preview and no error */}
             {!preview && !previewError && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-[#6C6C76]">
-                <Film className="w-6 h-6 animate-pulse" />
-                <span className="text-[12px]">Loading preview…</span>
+              <div className="absolute inset-0 flex items-center justify-center gap-2 text-ui text-ink-2">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Loading preview…
               </div>
             )}
 
-            {/* Preview error state with Retry button when preview failed to start */}
             {!preview && previewError && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
-                <AlertCircle className="w-6 h-6 text-[#E5484D]" />
-                <p className="text-[12.5px] text-[#ECECEF] max-w-md leading-snug">
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6">
+                <Notice tone="error" className="max-w-md">
                   {previewError}
-                </p>
-                <button
-                  type="button"
-                  onClick={onRetryPreview}
-                  className="h-7 px-3 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[12px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Retry preview</span>
-                </button>
+                </Notice>
+                <Button onClick={onRetryPreview}>Try again</Button>
               </div>
             )}
 
@@ -662,266 +722,18 @@ export function VideoMonitor({
                 aspectPreset={cropAspect}
                 customAspectRatio={effectiveOverlayAspectRatio}
                 interactive={cropMode}
+                onEditDrag={onEditDrag}
                 onChange={(next) => onCropChange(next)}
               />
             )}
           </div>
         )}
 
-        {/* Drag-over frame ring when a clip is already loaded */}
         {media && isDragOver && (
-          <div className="absolute inset-3 rounded-lg border-2 border-dashed border-[#2D8CFF] bg-[#2D8CFF]/10 pointer-events-none flex items-center justify-center">
-            <span className="px-3 py-1.5 rounded bg-[#18181A]/90 border border-[#2D8CFF] text-[12.5px] font-medium text-[#ECECEF]">
-              Drop to open clip
-            </span>
+          <div className="absolute inset-0 bg-stage/80 pointer-events-none flex items-center justify-center text-readout font-medium text-ink">
+            Drop to open the clip
           </div>
         )}
-
-        {/* Floating status pills */}
-        {media && preview && !preview.ready && !previewError && (
-          <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#202023]/92 border border-[#34343B] flex items-center gap-2 text-[11.5px] text-[#9C9CA6] shadow-lg">
-            <Loader2 className="w-3.5 h-3.5 text-[#2D8CFF] animate-spin" />
-            <span>{preview.statusMessage || "Preparing smooth preview…"}</span>
-          </div>
-        )}
-
-        {media && preview && previewError && (
-          <div className="absolute top-3 right-3 px-2.5 py-1 rounded bg-[#E5484D]/15 border border-[#E5484D]/40 text-[11.5px] text-[#ECECEF] shadow-lg">
-            Preview fallback active: {previewError}
-          </div>
-        )}
-
-        {media && soloTrackLabel && (
-          <div className="absolute top-3 left-3 px-2 py-1 rounded bg-[#202023]/92 border border-[#2D8CFF]/50 flex items-center gap-1.5 text-[11.5px] text-[#ECECEF] shadow-lg">
-            <Headphones className="w-3.5 h-3.5 text-[#2D8CFF]" />
-            <span>Solo: {soloTrackLabel}</span>
-            <button
-              type="button"
-              onClick={onClearSoloAudio}
-              className="ml-1 text-[#9C9CA6] hover:text-[#ECECEF] cursor-pointer"
-              title="Stop solo audition"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Compact Crop Toolbar (shown when Crop Mode is toggled on) */}
-      {media && cropMode && (
-        <div className="shrink-0 px-3 py-1.5 bg-[#202023] border-t border-[#34343B] flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-          <div className="flex items-center gap-1 flex-wrap">
-            <span className="text-[#9C9CA6] mr-1">Aspect</span>
-            {ASPECT_OPTIONS.map((opt) => {
-              const active = !matchedOutputLabel && cropAspect === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleAspectSelect(opt.id)}
-                  className={`h-6 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                    active
-                      ? "bg-[#2D8CFF] text-white"
-                      : "bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] border border-[#34343B]"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-            {matchedOutputLabel && (
-              <span
-                className="ml-1 h-6 px-2 rounded bg-[#2D8CFF]/15 border border-[#2D8CFF]/40 text-[#7AB8FF] text-[11px] font-medium inline-flex items-center font-mono tabular-nums"
-                title="Crop box aspect ratio is locked to your custom output resolution"
-              >
-                Matched to output ({matchedOutputLabel})
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            {(["x", "y", "width", "height"] as const).map((field) => {
-              const label =
-                field === "width" ? "W" : field === "height" ? "H" : field.toUpperCase();
-              return (
-                <label key={field} className="flex items-center gap-1">
-                  <span className="text-[#6C6C76] font-mono text-[10.5px]">
-                    {label}
-                  </span>
-                  <NumberField
-                    min={field === "width" || field === "height" ? 2 : 0}
-                    max={field === "x" || field === "width" ? cropWidth : cropHeight}
-                    value={effectiveCrop[field]}
-                    onCommit={(val) => handleCropNumericChange(field, val)}
-                    aria-label={`Crop ${label}`}
-                    className="w-14 h-6 px-1.5 rounded bg-[#18181A] border border-[#34343B] text-[#ECECEF] font-mono tabular-nums text-[11px]"
-                  />
-                </label>
-              );
-            })}
-
-            <button
-              type="button"
-              onClick={() => {
-                onCropChange(null, {
-                  clearMatchedAspect: true,
-                  nextAspectPreset: "free",
-                });
-              }}
-              className="h-6 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-1 transition-colors cursor-pointer"
-              title="Reset crop to full frame"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Reset</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Transport Bar (wraps cleanly at narrow monitor widths when Batch Queue is open) */}
-      <div className="shrink-0 min-h-10 px-2.5 py-1.5 bg-[#202023] border-t border-[#34343B] flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-        {/* Left: Crop toggle & Trim quick set */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            disabled={!media}
-            onClick={onToggleCropMode}
-            className={`h-7 px-2 rounded text-[11.5px] font-medium flex items-center gap-1.5 border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-              cropMode
-                ? "bg-[#2D8CFF]/20 border-[#2D8CFF] text-[#ECECEF]"
-                : crop
-                  ? "bg-[#2A2A2F] border-[#2D8CFF]/50 text-[#ECECEF]"
-                  : "bg-[#2A2A2F] border-[#34343B] text-[#9C9CA6] hover:text-[#ECECEF]"
-            }`}
-            title="Toggle visual crop tool"
-          >
-            <Crop className="w-3.5 h-3.5" />
-            <span>{crop ? `Crop (${crop.width}×${crop.height})` : "Crop"}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!media}
-            onClick={onSetIn}
-            className="h-7 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title="Set trim In point (I)"
-          >
-            Set in <span className="ml-1 font-mono text-[10px] text-[#6C6C76]">I</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!media}
-            onClick={onSetOut}
-            className="h-7 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title="Set trim Out point (O)"
-          >
-            Set out <span className="ml-1 font-mono text-[10px] text-[#6C6C76]">O</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!media || !canSplit}
-            onClick={onSplitAtPlayhead}
-            className="h-7 px-2 rounded bg-[#2A2A2F] hover:bg-[#33333A] border border-[#34343B] text-[#ECECEF] text-[11.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title="Split clip at playhead into batch queue (S)"
-          >
-            <Scissors className="w-3 h-3 text-[#9C9CA6]" />
-            <span>Split</span>
-            <span className="ml-0.5 font-mono text-[10px] text-[#6C6C76]">S</span>
-          </button>
-        </div>
-
-        {/* Center: Playback & frame-step transport */}
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            disabled={!media}
-            onClick={() => onJumpSeconds(-1)}
-            className="h-7 px-1.5 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-0.5 text-[11px] font-mono tabular-nums cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            title="Jump back 1 second (Shift+Left)"
-          >
-            <SkipBack className="w-3.5 h-3.5" />
-            <span>1s</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!media}
-            onClick={() => onStepFrame(-1)}
-            className="h-7 px-1.5 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center text-[11px] font-mono tabular-nums cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            title="Previous frame (, or Left Arrow)"
-          >
-            <ChevronLeft className="w-4 h-4" />
-            <span>1f</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={!media || !preview?.ready}
-            onClick={onTogglePlay}
-            className="h-7 w-9 rounded bg-[#2A2A2F] hover:bg-[#34343B] border border-[#34343B] text-[#ECECEF] flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            title="Play / Pause (Space)"
-            aria-label={playing ? "Pause" : "Play"}
-          >
-            {playing ? (
-              <Pause className="w-3.5 h-3.5 fill-current" />
-            ) : (
-              <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            disabled={!media}
-            onClick={() => onStepFrame(1)}
-            className="h-7 px-1.5 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center text-[11px] font-mono tabular-nums cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            title="Next frame (. or Right Arrow)"
-          >
-            <span>1f</span>
-            <ChevronRight className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            disabled={!media}
-            onClick={() => onJumpSeconds(1)}
-            className="h-7 px-1.5 rounded hover:bg-[#2A2A2F] text-[#9C9CA6] hover:text-[#ECECEF] flex items-center gap-0.5 text-[11px] font-mono tabular-nums cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-            title="Jump forward 1 second (Shift+Right)"
-          >
-            <span>1s</span>
-            <SkipForward className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            disabled={!media}
-            onClick={onToggleLoop}
-            className={`ml-1 h-7 w-7 rounded flex items-center justify-center border transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
-              loopTrimRange
-                ? "bg-[#2D8CFF]/20 border-[#2D8CFF] text-[#2D8CFF]"
-                : "bg-transparent border-transparent text-[#9C9CA6] hover:bg-[#2A2A2F] hover:text-[#ECECEF]"
-            }`}
-            title="Loop trimmed range"
-            aria-label="Loop trimmed range"
-          >
-            <Repeat className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Right: Shuttle speed & tabular playhead timecode */}
-        <div className="flex items-center gap-2 shrink-0">
-          {shuttleRate !== 0 && (
-            <span className="px-1.5 py-0.5 rounded bg-[#2D8CFF]/15 border border-[#2D8CFF]/40 text-[#7AB8FF] font-mono tabular-nums text-[10.5px]">
-              {shuttleRate > 0 ? `${shuttleRate}×` : `${shuttleRate}×`}
-            </span>
-          )}
-          <div className="font-mono tabular-nums text-[12px]">
-            <span className="text-[#ECECEF]">{formatTimecode(currentTime)}</span>
-            <span className="text-[#6C6C76] mx-1">/</span>
-            <span className="text-[#9C9CA6]">{formatTimecode(duration)}</span>
-          </div>
-        </div>
       </div>
     </section>
   );

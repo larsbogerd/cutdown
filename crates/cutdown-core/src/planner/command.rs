@@ -146,7 +146,21 @@ impl ExportPlan {
                 }
             }
         } else if let RateControl::Quality(stop) = self.rate_control {
-            a.extend(quality_args(e, stop).into_iter().map(OsString::from));
+            match self.quality_cap {
+                // Fixed-quality hardware modes ignore a rate limit, and SVT-AV1 drops
+                // whole scenes to very low quality to obey one. Use a bitrate instead.
+                Some(cap) if self.is_hardware() || e == "libsvtav1" => {
+                    let share = if self.is_hardware() { 95 } else { 87 };
+                    add(a, &["-b:v", &(cap * share / 100).to_string()]);
+                }
+                cap => {
+                    a.extend(quality_args(e, stop).into_iter().map(OsString::from));
+                    if let Some(cap) = cap {
+                        let rate = cap.to_string();
+                        add(a, &["-maxrate:v", &rate, "-bufsize:v", &rate]);
+                    }
+                }
+            }
         }
         let mut filters = Vec::new();
         if let Some(r) = self.crop {

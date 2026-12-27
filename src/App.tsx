@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  syncClipHistory,
+  redo,
+  undo,
+  type ClipHistory,
+} from "./lib/history";
 import type {
   AppSettings,
   CropAspectPreset,
@@ -35,6 +40,7 @@ import {
   getCropBounds,
   getDisplayToCropScale,
   isAspectRatioMismatch,
+  isOverSizeLimit,
   joinPath,
   rationalToNumber,
   snapEvenFloor,
@@ -63,6 +69,7 @@ import {
   queueAdd,
   queueBulkAdd,
   queueClearFinished,
+  queueDuplicate,
   queueList,
   queueRemove,
   queueReorder,
@@ -83,6 +90,7 @@ import {
   restartToUpdate,
   useUpdaterState,
 } from "./lib/updater";
+import { Banner } from "./components/controls";
 import { TopBar } from "./components/TopBar";
 import { VideoMonitor } from "./components/VideoMonitor";
 import { TrimTimeline } from "./components/TrimTimeline";
@@ -166,6 +174,47 @@ export default function App() {
   // Tracks the user's chosen uncropped base resolution so clip-specific crops
   // never overwrite presets, subsequent clips, or batch templates.
   const baseResolutionRef = useRef<Resolution>("matchSource");
+  const historyRef = useRef<ClipHistory | null>(null);
+  const [editDragging, setEditDragging] = useState(false);
+
+  // Capture a single snapshot after React batches all parts of an edit.
+  useLayoutEffect(() => {
+    const snapshot = {
+      settings,
+      cropAspect,
+      customCropAspectRatio,
+      aspectRatioLocked,
+      baseResolution: baseResolutionRef.current,
+      activePresetName,
+    };
+    historyRef.current = syncClipHistory(
+      historyRef.current, media, snapshot, editDragging
+    );
+  }, [
+    media,
+    settings,
+    cropAspect,
+    customCropAspectRatio,
+    aspectRatioLocked,
+    activePresetName,
+    editDragging,
+  ]);
+
+  const restoreEdit = useCallback((action: "undo" | "redo") => {
+    const history = historyRef.current;
+    if (!history) return;
+    const next = action === "undo" ? undo(history.edits) : redo(history.edits);
+    if (next === history.edits) return;
+    historyRef.current = { ...history, edits: next };
+    const snapshot = next.present;
+    baseResolutionRef.current = snapshot.baseResolution;
+    setSettings(snapshot.settings);
+    setCropAspect(snapshot.cropAspect);
+    setCustomCropAspectRatio(snapshot.customCropAspectRatio);
+    setAspectRatioLocked(snapshot.aspectRatioLocked);
+    setActivePresetName(snapshot.activePresetName);
+  }, []);
+
   const splitInFlightRef = useRef(false);
   const lastShortcutDispatchRef = useRef<{ action: MenuAction; at: number } | null>(
     null
@@ -412,8 +461,6 @@ export default function App() {
       setTimelineZoom(1);
       setSoloAudioTrackIndex(null);
       setCropMode(false);
-      setCropAspect("free");
-      setCustomCropAspectRatio(null);
       setSplitModalOpen(false);
       setLastExportResult(null);
       setLastExportError(null);
@@ -426,6 +473,9 @@ export default function App() {
         const probed = await probeClip(path);
         if (seq !== loadSeqRef.current) return;
 
+        setEditDragging(false);
+        setCropAspect("free");
+        setCustomCropAspectRatio(null);
         setMedia(probed);
         setEditingQueueItemId(queueItemId);
 
@@ -557,6 +607,7 @@ export default function App() {
     previewSessionRef.current = null;
     proxyFallbackAttemptedRef.current = false;
 
+    setEditDragging(false);
     setMedia(null);
     setPreview(null);
     setPreviewError(null);
@@ -955,13 +1006,7 @@ export default function App() {
       setAppError(UPDATE_BLOCKS_EXPORT);
       return;
     }
-    if (
-      settings.codec !== "proRes" &&
-      "fitToSize" in settings.rateControl &&
-      estimate?.viability === "red"
-    ) {
-      return;
-    }
+    if (isOverSizeLimit(settings, estimate)) return;
 
     const destination = joinPath(
       outputFolder || folderFromPath(media.path),
@@ -1024,7 +1069,7 @@ export default function App() {
     outputFileStem,
     outputFolder,
     settings,
-    estimate?.viability,
+    estimate,
     appSettings,
   ]);
 
@@ -1121,6 +1166,16 @@ export default function App() {
       const isMac =
         typeof navigator !== "undefined" &&
         /mac/i.test(navigator.platform || navigator.userAgent);
+      const key = e.key.toLowerCase();
+      const ctrlY = !isMac && e.ctrlKey && !e.shiftKey && key === "y";
+      if (mod && !e.altKey && (key === "z" || ctrlY)) {
+        if (isEditableElement(e.target) || settingsOpen || splitModalOpen) return;
+        // Cocoa dispatches these through the Edit menu, including key repeats.
+        if (isMac && isTauriEnvironment()) return;
+        e.preventDefault();
+        restoreEdit(key === "y" || e.shiftKey ? "redo" : "undo");
+        return;
+      }
       const claimShortcut = (action: MenuAction): boolean => {
         const now = Date.now();
         const prev = lastShortcutDispatchRef.current;
@@ -1280,6 +1335,7 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    restoreEdit,
     media,
     preview?.ready,
     settingsOpen,
@@ -1430,7 +1486,7 @@ export default function App() {
   };
 
   const handleAddCurrentToQueue = async () => {
-    if (!media) return;
+    if (!media || isOverSizeLimit(settings, estimate)) return;
     const fullName = buildOutputFileName(outputFileStem, settings.container);
     const dest = fullName
       ? joinPath(outputFolder || folderFromPath(media.path), fullName)
@@ -1449,6 +1505,7 @@ export default function App() {
 
   const handleUpdateQueueItem = async () => {
     if (!media || editingQueueItemId === null) return;
+    if (isOverSizeLimit(settings, estimate)) return;
     const fullName = buildOutputFileName(outputFileStem, settings.container);
     const dest = fullName
       ? joinPath(outputFolder || folderFromPath(media.path), fullName)
@@ -1460,6 +1517,29 @@ export default function App() {
         setQueueRunning(res.running);
       }
       setEditingQueueItemId(null);
+    } catch (err) {
+      setAppError(normalizeCutdownError(err).summary);
+    }
+  };
+
+  // The copy opens in the editor, so that its settings can be changed at once.
+  const handleDuplicateQueueItem = async (id: number) => {
+    try {
+      const res = await queueDuplicate(id);
+      if (!res) return;
+      setQueueItems(res.state.items);
+      setQueueRunning(res.state.running);
+      const copy = res.state.items.find(
+        (v) => v.item.id === res.duplicatedItemId
+      );
+      if (copy) {
+        await loadClipRef.current(
+          copy.item.source,
+          copy.item.settings,
+          copy.item.id,
+          copy.item.destination
+        );
+      }
     } catch (err) {
       setAppError(normalizeCutdownError(err).summary);
     }
@@ -1550,6 +1630,15 @@ export default function App() {
 
   // Wire native desktop menu bar actions to latest React handlers
   menuActionHandlerRef.current = (action: MenuAction) => {
+    if (action === "undo" || action === "redo") {
+      if (isEditableElement(document.activeElement)) {
+        // Use the webview's own text undo stack, including inside modals.
+        document.execCommand(action);
+      } else if (!settingsOpen && !splitModalOpen) {
+        restoreEdit(action);
+      }
+      return;
+    }
     const now = Date.now();
     const prev = lastShortcutDispatchRef.current;
     if (prev && prev.action === action && now - prev.at < 250) {
@@ -1731,7 +1820,7 @@ export default function App() {
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden flex flex-col bg-[#18181A] text-[#ECECEF]"
+      className="h-screen w-screen overflow-hidden flex flex-col bg-stage text-ink"
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => e.preventDefault()}
     >
@@ -1755,52 +1844,28 @@ export default function App() {
       />
 
       {configWarning && (
-        <div className="shrink-0 px-3 py-1.5 bg-[#E5A024]/12 border-b border-[#E5A024]/35 flex items-center justify-between gap-2 text-[12px] text-[#ECECEF]">
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 text-[#E5A024] shrink-0" />
-            <span className="truncate">{configWarning}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setConfigWarning(null)}
-            className="shrink-0 text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
+        <Banner tone="warn" onDismiss={() => setConfigWarning(null)}>
+          {configWarning}
+        </Banner>
       )}
 
       {clipLoadError && (
-        <div className="shrink-0 px-3 py-1.5 bg-[#E5484D]/12 border-b border-[#E5484D]/35 flex items-center justify-between text-[12px] text-[#ECECEF]">
-          <span>Could not open clip: {clipLoadError}</span>
-          <button
-            type="button"
-            onClick={() => setClipLoadError(null)}
-            className="text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
+        <Banner tone="error" onDismiss={() => setClipLoadError(null)}>
+          Could not open the clip. {clipLoadError}
+        </Banner>
       )}
 
       {appError && (
-        <div className="shrink-0 px-3 py-1.5 bg-[#E5484D]/12 border-b border-[#E5484D]/35 flex items-center justify-between text-[12px] text-[#ECECEF]">
-          <span>{appError}</span>
-          <button
-            type="button"
-            onClick={() => setAppError(null)}
-            className="text-[#9C9CA6] hover:text-[#ECECEF] text-[11px] cursor-pointer"
-          >
-            Dismiss
-          </button>
-        </div>
+        <Banner tone="error" onDismiss={() => setAppError(null)}>
+          {appError}
+        </Banner>
       )}
 
       {/* Main Split-Pane Workbench */}
       <main className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left + Center Workspace: upper (Batch Queue + Monitor) & lower full-width Timeline */}
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          <div className="flex-1 min-h-0 flex overflow-hidden">
+          <div className="relative flex-1 min-h-0 flex overflow-hidden">
             {queueExpanded && (
               <BatchQueuePanel
                 items={queueItems}
@@ -1856,6 +1921,7 @@ export default function App() {
                       setAppError(normalizeCutdownError(err).summary)
                     )
                 }
+                onDuplicateItem={(id) => void handleDuplicateQueueItem(id)}
                 onRemoveItem={(id) => {
                   if (editingQueueItemId === id) setEditingQueueItemId(null);
                   void queueRemove(id)
@@ -1896,19 +1962,12 @@ export default function App() {
               lockedAspectRatio={lockedCropAspectRatio}
               matchedOutputLabel={matchedOutputLabel}
               soloAudioTrackIndex={soloAudioTrackIndex}
-              canSplit={splitInfo.valid}
               isDragOver={dragOverTarget === "monitor"}
               onOpenClip={() => void handleOpenClip()}
               onTimeUpdate={setCurrentTime}
               onPlayingChange={setPlaying}
-              onTogglePlay={handleTogglePlay}
-              onStepFrame={handleStepFrame}
-              onJumpSeconds={handleJumpSeconds}
-              onSetIn={handleSetIn}
-              onSetOut={handleSetOut}
-              onSplitAtPlayhead={handleRequestSplit}
-              onToggleLoop={() => setLoopTrimRange((v) => !v)}
               onToggleCropMode={handleToggleCropMode}
+              onEditDrag={setEditDragging}
               onCropChange={handleCropChange}
               onCropAspectChange={handleCropAspectChange}
               onClearSoloAudio={() => setSoloAudioTrackIndex(null)}
@@ -1926,12 +1985,25 @@ export default function App() {
             filmstripUrl={preview?.filmstripUrl ?? null}
             zoom={timelineZoom}
             disabled={!media}
+            playing={playing}
+            canPlay={Boolean(preview?.ready)}
+            canSplit={splitInfo.valid}
+            shuttleRate={shuttleRate}
+            loopTrimRange={loopTrimRange}
+            onTogglePlay={handleTogglePlay}
+            onStepFrame={handleStepFrame}
+            onJumpSeconds={handleJumpSeconds}
+            onToggleLoop={() => setLoopTrimRange((v) => !v)}
+            onSetIn={handleSetIn}
+            onSetOut={handleSetOut}
+            onSplitAtPlayhead={handleRequestSplit}
             onZoomChange={setTimelineZoom}
             onSeek={(t) => {
               setPlaying(false);
               setShuttleRate(0);
               seekTo(t);
             }}
+            onEditDrag={setEditDragging}
             onTrimChange={handleTrimChange}
             onResetTrim={() => {
               if (!media) return;

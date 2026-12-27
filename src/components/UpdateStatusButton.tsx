@@ -1,5 +1,6 @@
-import { AlertCircle, Check, Download, Loader2, RotateCw } from "lucide-react";
+import { AlertTriangle, Download, Loader2, RotateCw } from "lucide-react";
 import type { UpdaterState } from "../lib/updater";
+import { Button } from "./controls";
 
 const PROGRESS_RADIUS = 10;
 const PROGRESS_CIRCUMFERENCE = 2 * Math.PI * PROGRESS_RADIUS;
@@ -21,7 +22,7 @@ function DownloadingRing({ percent }: { percent: number | null }) {
   const dashOffset = PROGRESS_CIRCUMFERENCE * (1 - normalized / 100);
 
   return (
-    <span className="relative grid w-5 h-5 place-items-center shrink-0">
+    <span className="relative grid w-4 h-4 place-items-center shrink-0">
       <svg
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 w-full h-full -rotate-90"
@@ -48,15 +49,13 @@ function DownloadingRing({ percent }: { percent: number | null }) {
           className="transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
         />
       </svg>
-      <Download className="w-2.5 h-2.5" />
     </span>
   );
 }
 
 /**
- * Compact T3-Code-inspired TopBar update button.
- * Only renders when an update is available, downloading, ready to restart, or restarting.
- * One click downloads, installs, and relaunches onto the new version.
+ * Update button in the top bar. Hidden unless there is something to do or to
+ * wait for. One click downloads, installs and restarts.
  */
 export function UpdateStatusButton({
   updater,
@@ -65,111 +64,71 @@ export function UpdateStatusButton({
   onRestart,
   onOpenUpdates,
 }: UpdateStatusButtonProps) {
-  if (updater.status === "available") {
-    const title = busy
-      ? `Cutdown v${updater.version} is available — finish or cancel the active export before updating`
-      : `Update to Cutdown v${updater.version} — click to download and restart`;
+  const waitForExport = "Finish or cancel the running export first";
 
+  if (updater.status === "available") {
     return (
-      <button
-        type="button"
+      <Button
         disabled={busy}
         onClick={onInstallAndRestart}
-        title={title}
-        aria-label={title}
-        className="h-7 px-2 rounded bg-[#2D8CFF]/15 hover:bg-[#2D8CFF]/25 border border-[#2D8CFF]/45 text-[#7AB8FF] hover:text-[#ECECEF] text-[11.5px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+        title={
+          busy
+            ? waitForExport
+            : `Download Cutdown ${updater.version} and restart`
+        }
       >
-        <span className="relative grid w-3.5 h-3.5 place-items-center shrink-0">
-          <Download className="w-3.5 h-3.5" />
-          <span
-            aria-hidden="true"
-            className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-[#2D8CFF] ring-2 ring-[#202023]"
-          />
-        </span>
-        <span className="hidden sm:inline font-mono tabular-nums text-[11px]">
-          v{updater.version}
-        </span>
-      </button>
+        <Download className="w-4 h-4" />
+        Update to {updater.version}
+      </Button>
     );
   }
 
   if (updater.status === "downloading") {
-    const pct = updater.percent;
-    const label =
-      pct === 100 ? "Installing…" : pct !== null ? `${pct}%` : "Updating…";
-    const title =
-      pct === 100
-        ? `Installing Cutdown v${updater.version}…`
-        : pct !== null
-          ? `Downloading Cutdown v${updater.version} (${pct}%)…`
-          : `Downloading Cutdown v${updater.version}…`;
-
     return (
-      <button
-        type="button"
-        disabled
-        title={title}
-        aria-label={title}
-        className="h-7 px-2 rounded bg-[#2D8CFF]/12 border border-[#2D8CFF]/35 text-[#7AB8FF] text-[11px] font-mono tabular-nums flex items-center gap-1.5 cursor-default"
+      <span
+        className="px-2 flex items-center gap-1.5 text-ink-2 whitespace-nowrap"
+        title={`Cutdown ${updater.version}`}
       >
-        <DownloadingRing percent={pct} />
-        <span>{label}</span>
-      </button>
+        <DownloadingRing percent={updater.percent} />
+        {updater.percent === 100
+          ? "Installing update"
+          : updater.percent !== null
+            ? `Updating ${updater.percent}%`
+            : "Updating"}
+      </span>
     );
   }
 
   if (updater.status === "restarting") {
     return (
-      <button
-        type="button"
-        disabled
-        title={`Restarting to Cutdown v${updater.version}…`}
-        aria-label={`Restarting to Cutdown v${updater.version}…`}
-        className="h-7 px-2 rounded bg-[#2CC56E]/12 border border-[#2CC56E]/35 text-[#2CC56E] text-[11px] font-medium flex items-center gap-1.5 cursor-default"
-      >
-        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-        <span className="hidden sm:inline">Restarting…</span>
-      </button>
+      <span className="px-2 flex items-center gap-1.5 text-ink-2 whitespace-nowrap">
+        <Loader2 className="w-4 h-4 animate-spin" />
+        Restarting
+      </span>
     );
   }
 
   if (updater.status === "ready") {
-    const title = busy
-      ? `Cutdown v${updater.version} is installed — finish or cancel the active export to restart`
-      : `Cutdown v${updater.version} is installed — click to restart`;
-
     return (
-      <button
-        type="button"
+      <Button
         disabled={busy}
         onClick={onRestart}
-        title={title}
-        aria-label={title}
-        className="h-7 px-2 rounded bg-[#2CC56E]/15 hover:bg-[#2CC56E]/25 border border-[#2CC56E]/45 text-[#2CC56E] hover:text-[#ECECEF] text-[11.5px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+        title={
+          busy ? waitForExport : `Cutdown ${updater.version} is ready to use`
+        }
       >
-        <span className="relative grid w-3.5 h-3.5 place-items-center shrink-0">
-          <RotateCw className="w-3.5 h-3.5" />
-          <span className="absolute -right-1 -bottom-1 grid w-2.5 h-2.5 place-items-center rounded-full bg-[#2CC56E] text-[#18181A]">
-            <Check className="w-2 h-2" strokeWidth={3} />
-          </span>
-        </span>
-        <span className="hidden sm:inline">Restart</span>
-      </button>
+        <RotateCw className="w-4 h-4" />
+        Restart to update
+      </Button>
     );
   }
 
   if (updater.status === "error" && updater.phase !== "check") {
     return (
-      <button
-        type="button"
-        onClick={onOpenUpdates}
-        title={`${updater.message} Click to open Updates in Settings.`}
-        aria-label={updater.message}
-        className="h-7 px-2 rounded bg-[#E5A024]/15 hover:bg-[#E5A024]/25 border border-[#E5A024]/45 text-[#E5A024] hover:text-[#ECECEF] text-[11.5px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-      >
-        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-        <span className="hidden sm:inline">Update failed</span>
-      </button>
+      <Button onClick={onOpenUpdates} title={updater.message}>
+        <AlertTriangle className="w-4 h-4 text-warn" />
+        Update failed
+      </Button>
     );
   }
 

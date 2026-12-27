@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CropAspectPreset, CropRect } from "../types/ipc";
 import {
   aspectRatioValue,
@@ -19,6 +19,7 @@ interface CropOverlayProps {
   aspectPreset: CropAspectPreset;
   customAspectRatio?: number | null;
   interactive: boolean;
+  onEditDrag: (active: boolean) => void;
   onChange: (next: CropRect) => void;
 }
 
@@ -44,9 +45,13 @@ export function CropOverlay({
   aspectPreset,
   customAspectRatio = null,
   interactive,
+  onEditDrag,
   onChange,
 }: CropOverlayProps) {
   const dragRef = useRef<DragState | null>(null);
+  useEffect(() => () => {
+    if (dragRef.current) onEditDrag(false);
+  }, [onEditDrag]);
   const [dragging, setDragging] = useState(false);
 
   if (displayWidth <= 0 || displayHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
@@ -89,6 +94,7 @@ export function CropOverlay({
       startCrop: { ...crop },
       startRatio: ratio,
     };
+    onEditDrag(true);
     setDragging(true);
   };
 
@@ -204,6 +210,7 @@ export function CropOverlay({
         // ignore
       }
       dragRef.current = null;
+      onEditDrag(false);
       setDragging(false);
     }
   };
@@ -232,15 +239,17 @@ export function CropOverlay({
           top: `${boxTop}px`,
           width: `${boxW}px`,
           height: `${boxH}px`,
-          boxShadow: "0 0 0 9999px rgba(10, 10, 12, 0.64)",
-          border: interactive
-            ? "1.5px solid #2D8CFF"
-            : "1px dashed rgba(45, 140, 255, 0.7)",
+          boxShadow:
+            "inset 0 0 0 1px rgb(0 0 0 / 0.6), 0 0 0 9999px rgb(20 20 20 / 0.7)",
+          // Dark lines on both sides keep the frame visible on yellow footage.
+          outline: "1px solid rgb(0 0 0 / 0.6)",
+          border: `${interactive ? 2 : 1}px solid var(--color-marker)`,
         }}
         onPointerDown={(e) => handlePointerDown(e, "move")}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={handlePointerUp}
       >
         {/* Rule-of-thirds guides while dragging */}
         {dragging && (
@@ -253,7 +262,7 @@ export function CropOverlay({
         )}
 
         {/* Dimensions tag */}
-        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-[#18181A]/85 border border-[#34343B] text-[10.5px] font-mono tabular-nums text-[#ECECEF] pointer-events-none">
+        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-stage/85 text-note text-ink pointer-events-none">
           {crop.width}×{crop.height}
         </div>
 
@@ -262,12 +271,13 @@ export function CropOverlay({
           handles.map((hdl) => (
             <div
               key={hdl.id}
-              className={`absolute bg-[#ECECEF] border border-[#2D8CFF] rounded-[2px] shadow-sm ${hdl.className}`}
+              className={`absolute bg-marker outline outline-black/60 rounded-[2px] ${hdl.className}`}
               style={{ cursor: hdl.cursor }}
               onPointerDown={(e) => handlePointerDown(e, hdl.id)}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
+              onLostPointerCapture={handlePointerUp}
             />
           ))}
       </div>
