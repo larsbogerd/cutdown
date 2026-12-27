@@ -281,6 +281,8 @@ impl ExportPlan {
         } else if self.preserve_hdr {
             if self.codec == VideoCodec::Hevc {
                 add(a, &["-profile:v", "main10"]);
+            } else if self.codec == VideoCodec::Vp9 {
+                add(a, &["-profile:v", "2"]);
             }
             if self.is_hardware() {
                 "p010le"

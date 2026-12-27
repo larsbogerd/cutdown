@@ -559,7 +559,7 @@ async fn hdr_preserve_and_tonemap() {
     assert!(!side.contains("mastering display") && !side.contains("content light"));
     for (codec, container) in [
         (VideoCodec::Hevc, ContainerFormat::Mp4),
-        (VideoCodec::Vp9, ContainerFormat::Webm),
+        (VideoCodec::Av1, ContainerFormat::Webm),
     ] {
         let hdr = export(
             &path,
@@ -575,6 +575,25 @@ async fn hdr_preserve_and_tonemap() {
         assert_eq!(v.color_transfer.as_deref(), Some("smpte2084"));
         assert_eq!(v.color_space.as_deref(), Some("bt2020nc"));
         assert_eq!(v.bit_depth, Some(10));
+    }
+    let vp9 = export(
+        &path,
+        ExportSettings {
+            codec: VideoCodec::Vp9,
+            container: ContainerFormat::Webm,
+            hdr_handling: HdrHandling::PreserveHdr,
+            ..Default::default()
+        },
+    )
+    .await;
+    let v = probe_media(paths(), &vp9.output_path).unwrap().video;
+    if caps().encoders.get("libvpx-vp9").is_some_and(|e| e.main10) {
+        assert_eq!(v.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(v.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(v.bit_depth, Some(10));
+    } else {
+        assert_eq!(v.color_space.as_deref(), Some("bt709"));
+        assert_eq!(v.bit_depth, Some(8));
     }
 }
 #[tokio::test]

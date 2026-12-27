@@ -164,7 +164,15 @@ impl Probes<'_> {
             if name.starts_with("prores") {
                 args.extend(["-profile:v".into(), "standard".into()]);
             } else {
-                let pix = if ten_bit { "p010le" } else { "nv12" };
+                let pix = if ten_bit {
+                    if name == "libvpx-vp9" {
+                        "yuv420p10le"
+                    } else {
+                        "p010le"
+                    }
+                } else {
+                    "nv12"
+                };
                 if device.is_some() {
                     args.extend(["-vf".into(), format!("format={pix},hwupload")]);
                 } else if name.contains('_') || ten_bit {
@@ -172,6 +180,8 @@ impl Probes<'_> {
                 }
                 if ten_bit && name.starts_with("hevc") {
                     args.extend(["-profile:v".into(), "main10".into()]);
+                } else if ten_bit && name == "libvpx-vp9" {
+                    args.extend(["-profile:v".into(), "2".into()]);
                 }
             }
             args.extend_from_slice(extra);
@@ -197,7 +207,9 @@ impl Probes<'_> {
         let quality = software
             || name.starts_with("prores")
             || test(false, &quality_args(name, QualityStop::High));
-        let main10 = (name.starts_with("hevc_") || name.starts_with("av1_")) && test(true, &[]);
+        let main10 =
+            (name.starts_with("hevc_") || name.starts_with("av1_") || name == "libvpx-vp9")
+                && test(true, &[]);
         let cbr = name == "hevc_videotoolbox"
             && test(
                 false,
