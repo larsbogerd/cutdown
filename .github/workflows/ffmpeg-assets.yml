@@ -165,7 +165,7 @@ jobs:
           {
             echo "This is the FFmpeg that Cutdown downloads. **To get Cutdown, see the [latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest).**"
             echo
-            echo "FFmpeg is licensed under the GNU General Public License version 3. \`ffmpeg-$BUILD-sources.tar.xz\` has the complete source code. Each archive has the license and the origin of the programs."
+            echo "FFmpeg is licensed under the GNU General Public License version 3. The \`ffmpeg-$BUILD-sources-*.tar.xz\` archives contain the complete source code. Each archive has the license and the origin of the programs."
           } > notes.md
           gh release create "ffmpeg-$BUILD" assets/*.tar.xz \
             --prerelease \

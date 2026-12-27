@@ -107,7 +107,7 @@ describe("buildInfo", () => {
     expect(info).toContain("https://example.com/linux-x86_64.zip\n  SHA-256 ab\n");
     expect(info).toContain("--enable-gpl");
     expect(info).toContain(
-      "https://github.com/me/fork/releases/download/ffmpeg-9.1-1/ffmpeg-9.1-1-sources.tar.xz"
+      "https://github.com/me/fork/releases/tag/ffmpeg-9.1-1"
     );
   });
 });
@@ -174,7 +174,8 @@ describe("verify", () => {
     ...Object.fromEntries(
       PLATFORMS.map((platform) => [`${platform}.xz`, Buffer.from("abc")])
     ),
-    "ffmpeg-9.1-1-sources.tar.xz": Buffer.from("code"),
+    "ffmpeg-9.1-1-sources-macos.tar.xz": Buffer.from("code"),
+    "ffmpeg-9.1-1-sources-windows-linux.tar.xz": Buffer.from("code"),
   };
 
   it("checks that every file is published with the right size", async () => {
