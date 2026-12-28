@@ -15,6 +15,19 @@ import { createDefaultSettings, createMatchSourceSettings } from "./lib/format";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const updaterMocks = vi.hoisted(() => ({
+  check: vi.fn(),
+  relaunch: vi.fn(),
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", async (load) => {
+  const actual = await load<typeof import("@tauri-apps/api/core")>();
+  return { ...actual, invoke: updaterMocks.invoke };
+});
+vi.mock("@tauri-apps/plugin-updater", () => ({ check: updaterMocks.check }));
+vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: updaterMocks.relaunch }));
+
 const backend = vi.hoisted(() => ({
   queueList: vi.fn(),
   queueAdd: vi.fn(),
@@ -32,10 +45,13 @@ const backend = vi.hoisted(() => ({
   setUnsavedEdits: vi.fn(),
   probeClip: vi.fn(),
   preparePreview: vi.fn(),
+  releasePreview: vi.fn(),
   estimateExport: vi.fn(),
   saveCustomPreset: vi.fn(),
   clipThumbnail: vi.fn(),
-  ffmpegStatus: { available: true },
+  confirmAction: vi.fn(),
+  openDownloadPage: vi.fn(),
+  ffmpegStatus: { available: true, manualUpdate: null as "portable" | "linux_package" | null },
   appSettings: {} as Partial<AppSettings>,
 }));
 
@@ -133,6 +149,11 @@ async function open(...views: QueueItemView[]) {
 beforeEach(() => {
   vi.clearAllMocks();
   backend.appSettings = {};
+  backend.ffmpegStatus.available = true;
+  backend.ffmpegStatus.manualUpdate = null;
+  updaterMocks.invoke.mockResolvedValue(true);
+  updaterMocks.check.mockResolvedValue(null);
+  updaterMocks.relaunch.mockResolvedValue(undefined);
   backend.queueBulkAdd.mockImplementation(async () => state());
   backend.pickMultipleVideoFiles.mockResolvedValue(["/other/a.mp4", "/other/b.mp4"]);
   backend.suggestOutputPath.mockImplementation(
@@ -148,8 +169,11 @@ beforeEach(() => {
   backend.setUnsavedEdits.mockResolvedValue(undefined);
   backend.probeClip.mockImplementation(async () => ({ ...media }));
   backend.preparePreview.mockRejectedValue("No preview");
+  backend.releasePreview.mockResolvedValue(undefined);
   backend.estimateExport.mockRejectedValue("No estimate");
   backend.clipThumbnail.mockRejectedValue("No thumbnail");
+  backend.confirmAction.mockResolvedValue(true);
+  backend.openDownloadPage.mockResolvedValue(undefined);
   backend.queueUpdate.mockImplementation(
     async (id: number, settings: ExportSettings, destination: string | null) => {
       items = items.map((v) =>
@@ -883,5 +907,194 @@ describe("audio of presets and added files", () => {
     expect(tracks().map((t) => t.checked)).toEqual([true, true, true]);
     await click("Add this clip");
     expect(items.at(-1)!.item.settings.audio).toEqual(saved());
+  });
+});
+
+describe("preview lifecycle on close and rapid reopen", () => {
+  const session = (id: string) =>
+    ({
+      sessionId: id,
+      strategy: "proxy",
+      ready: false,
+      videoUrl: `http://preview/${id}`,
+      frameBaseUrl: "",
+      filmstripUrl: "",
+      audioTracks: [],
+      durationSeconds: 60,
+    }) as unknown as PreviewSession;
+
+  it("releases the active preview on close and orders rapid reopen sequences", async () => {
+    let finishFirst!: (value: PreviewSession) => void;
+    backend.preparePreview
+      .mockImplementationOnce(
+        () =>
+          new Promise<PreviewSession>((resolve) => {
+            finishFirst = resolve;
+          })
+      )
+      .mockResolvedValueOnce(session("second"));
+
+    await open(queued(1), {
+      ...queued(2),
+      item: { ...queued(2).item, source: "/clips/other.mp4" },
+    });
+    expect(backend.preparePreview).toHaveBeenCalledTimes(1);
+    const firstSeq = backend.preparePreview.mock.calls[0][2] as number;
+
+    // Closing while preparation is still in flight notifies Rust with a higher seq.
+    await click("Close clip");
+    expect(backend.releasePreview).toHaveBeenCalledTimes(1);
+    const [releasedId, releaseSeq] = backend.releasePreview.mock.calls[0];
+    expect(releasedId).toBeNull();
+    expect(releaseSeq).toBeGreaterThan(firstSeq);
+
+    // Late resolution of the closed clip's preview is ignored.
+    await act(async () => finishFirst(session("first")));
+    expect(host.querySelector("video")).toBeNull();
+
+    // Rapid reopen starts the next clip with a sequence strictly greater than releaseSeq.
+    await click("Edit part2.mp4");
+    expect(backend.preparePreview).toHaveBeenCalledTimes(2);
+    const secondSeq = backend.preparePreview.mock.calls[1][2] as number;
+    expect(secondSeq).toBeGreaterThan(releaseSeq);
+
+    // Closing an already-resolved preview passes its sessionId to Rust.
+    await click("Close clip");
+    expect(backend.releasePreview).toHaveBeenLastCalledWith(
+      "second",
+      expect.any(Number)
+    );
+  });
+});
+
+describe("updater safety on Windows and Debian", () => {
+  const originalUserAgent = navigator.userAgent;
+
+  beforeEach(async () => {
+    const { resetUpdaterForTests } = await import("./lib/updater");
+    resetUpdaterForTests();
+  });
+
+  afterEach(async () => {
+    Object.defineProperty(navigator, "userAgent", {
+      value: originalUserAgent,
+      configurable: true,
+    });
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    const { resetUpdaterForTests } = await import("./lib/updater");
+    resetUpdaterForTests();
+  });
+
+  async function triggerAvailableUpdate() {
+    const { checkForUpdates } = await import("./lib/updater");
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    try {
+      await act(async () => {
+        await checkForUpdates();
+      });
+    } finally {
+      delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    }
+    await settle();
+  }
+
+  it("prompts before Windows install when work is created mid-download and blocks edits during install handoff", async () => {
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      configurable: true,
+    });
+
+    let finishDownload!: () => void;
+    let finishInstall!: () => void;
+    const fakeUpdate = {
+      version: "0.3.3",
+      date: "2026-12-28T12:00:00Z",
+      body: "Bug fixes",
+      close: vi.fn().mockResolvedValue(undefined),
+      download: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishDownload = resolve;
+          })
+      ),
+      install: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishInstall = resolve;
+          })
+      ),
+    };
+    updaterMocks.check.mockResolvedValue(fakeUpdate);
+
+    // Start with NO clip open and empty queue.
+    items = [];
+    await act(async () => root.render(<App />));
+    await settle();
+    await triggerAvailableUpdate();
+
+    // Click Update to 0.3.3 while idle: starts downloading without prompting.
+    await click("Update to 0.3.3");
+    expect(fakeUpdate.download).toHaveBeenCalledOnce();
+    expect(backend.confirmAction).not.toHaveBeenCalled();
+
+    // Mid-download, the user queues an item!
+    items = [queued(1)];
+    act(() => publish({ items, running: false }));
+    await settle();
+
+    // User cancels the post-download confirmation prompt.
+    backend.confirmAction.mockResolvedValueOnce(false);
+    await act(async () => finishDownload());
+    await settle();
+
+    expect(backend.confirmAction).toHaveBeenCalledOnce();
+    expect(fakeUpdate.install).not.toHaveBeenCalled();
+    expect(fakeUpdate.close).not.toHaveBeenCalled();
+    // The downloaded update stays ready to install without re-downloading.
+    expect(button("Install 0.3.3")).toBeDefined();
+
+    // Now the user confirms installing: enters installing handoff without re-downloading.
+    backend.confirmAction.mockResolvedValueOnce(true);
+    await click("Install 0.3.3");
+    expect(fakeUpdate.download).toHaveBeenCalledOnce();
+    expect(fakeUpdate.install).toHaveBeenCalledOnce();
+
+    // During installer handoff, opening a queue item or starting queue exports is blocked.
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true })));
+    await settle();
+    backend.probeClip.mockClear();
+    await click("Edit part1.mp4");
+    expect(backend.probeClip).not.toHaveBeenCalled();
+    expect(host.querySelector("[aria-label='Close clip']")).toBeNull();
+    await click("Export 1 item");
+    expect(backend.queueStart).not.toHaveBeenCalled();
+
+    await act(async () => finishInstall());
+    await settle();
+    expect(fakeUpdate.close).toHaveBeenCalledOnce();
+  });
+
+  it("opens the download page instead of auto-installing on Linux .deb installs", async () => {
+    backend.ffmpegStatus.manualUpdate = "linux_package";
+
+    const fakeUpdate = {
+      version: "0.3.3",
+      date: "2026-12-28T12:00:00Z",
+      body: "Bug fixes",
+      close: vi.fn().mockResolvedValue(undefined),
+      download: vi.fn().mockResolvedValue(undefined),
+      install: vi.fn().mockResolvedValue(undefined),
+    };
+    updaterMocks.check.mockResolvedValue(fakeUpdate);
+
+    items = [];
+    await act(async () => root.render(<App />));
+    await settle();
+    await triggerAvailableUpdate();
+
+    await click("Update to 0.3.3");
+    expect(backend.openDownloadPage).toHaveBeenCalledOnce();
+    expect(fakeUpdate.download).not.toHaveBeenCalled();
+    expect(fakeUpdate.install).not.toHaveBeenCalled();
   });
 });

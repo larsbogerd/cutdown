@@ -103,6 +103,7 @@ pub fn run() {
             commands::probe_clip,
             commands::clip_thumbnail,
             commands::prepare_preview,
+            commands::release_preview,
             commands::preview_quality_sample,
             commands::cancel_quality_sample,
             commands::estimate_export_cmd,

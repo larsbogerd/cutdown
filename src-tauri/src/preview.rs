@@ -193,6 +193,11 @@ struct Session {
 struct Sessions {
     recent: VecDeque<Arc<Session>>,
     current: CancellationToken,
+    /// The session currently open in the editor, if any. Protected from cache clearing
+    /// and budget eviction until released or replaced.
+    active_session_id: Option<String>,
+    /// Latest client preview sequence number observed from the frontend.
+    client_seq: u64,
 }
 
 struct Server {
@@ -271,13 +276,16 @@ impl PreviewManager {
 
     pub fn clear_cache(&self) -> u64 {
         self.cancel_sample(None);
-        self.server.sessions.lock().unwrap().trim(0, 1)
+        let mut sessions = self.server.sessions.lock().unwrap();
+        let keep = usize::from(sessions.active_session_id.is_some());
+        sessions.trim(0, keep)
     }
 
     pub fn shutdown(&self) {
         self.shutdown.cancel();
         let mut sessions = self.server.sessions.lock().unwrap();
         sessions.current.cancel();
+        sessions.active_session_id = None;
         for session in sessions.recent.drain(..) {
             session.evicted.cancel();
         }
@@ -289,11 +297,50 @@ impl PreviewManager {
     }
 
     // Claim the slot before ffprobe so an older, slower probe can't replace the new clip.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn begin(&self) -> CancellationToken {
+        self.begin_with_seq(None)
+    }
+
+    pub fn begin_with_seq(&self, seq: Option<u64>) -> CancellationToken {
         let mut sessions = self.server.sessions.lock().unwrap();
+        if let Some(s) = seq {
+            if s < sessions.client_seq {
+                let stale = CancellationToken::new();
+                stale.cancel();
+                return stale;
+            }
+            sessions.client_seq = s;
+        }
         sessions.current.cancel();
+        sessions.active_session_id = None;
         sessions.current = self.shutdown.child_token();
         sessions.current.clone()
+    }
+
+    /// Cancels any in-flight preview preparation for the closed clip and clears
+    /// active-session cache protection so `clear_cache` can free its files.
+    pub fn release_preview(&self, session_id: Option<&str>, seq: Option<u64>) {
+        let mut sessions = self.server.sessions.lock().unwrap();
+        if let Some(s) = seq {
+            if s < sessions.client_seq {
+                return;
+            }
+            sessions.client_seq = s;
+        }
+        let matches_active = match session_id {
+            Some(id) => {
+                sessions.active_session_id.is_none()
+                    || sessions.active_session_id.as_deref() == Some(id)
+            }
+            None => true,
+        };
+        if matches_active {
+            sessions.current.cancel();
+            sessions.active_session_id = None;
+            drop(sessions);
+            self.cancel_sample(None);
+        }
     }
 
     pub async fn prepare_preview(
@@ -418,12 +465,23 @@ impl PreviewManager {
             if token.is_cancelled() {
                 return Err(CutdownError::cancelled());
             }
+            sessions.active_session_id = Some(session.id.clone());
             sessions.recent.push_back(session.clone());
             sessions.trim(BUDGET, 3);
         }
         match strategy {
             PreviewStrategy::Direct => {}
-            PreviewStrategy::Remux => session.encode_video(&token, None, "copy", None).await?,
+            PreviewStrategy::Remux => {
+                if let Err(err) = session.encode_video(&token, None, "copy", None).await {
+                    let mut sessions = self.server.sessions.lock().unwrap();
+                    if sessions.active_session_id.as_deref() == Some(session.id.as_str()) {
+                        sessions.active_session_id = None;
+                    }
+                    sessions.recent.retain(|s| s.id != session.id);
+                    session.evicted.cancel();
+                    return Err(err);
+                }
+            }
             PreviewStrategy::Proxy => {
                 let mut event = PreviewReadyEvent {
                     session_id: view.session_id.clone(),
@@ -2366,5 +2424,159 @@ mod tests {
         let (_, video) = get_url(&view.video_url, Some("0-31"), 206).await;
         assert_eq!(&video[4..8], b"ftyp");
         assert_eq!(fit(4096, 2160, 1280, 720), (1280, 676));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn releasing_a_preview_cancels_in_flight_proxy_and_frees_cache_when_empty() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, media) = fixture(&dir, "closing.mkv", "mpeg4").await;
+        let exe = dir.path().join("slow-ffmpeg");
+        let log = dir.path().join("proxy-pids");
+        let script = format!("#!/bin/sh\necho $$ >> '{}'\nexec sleep 60\n", log.display());
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+            .arg(script)
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let token = server.begin_with_seq(Some(1));
+        let view = server
+            .prepare_preview(
+                token.clone(),
+                exe,
+                media,
+                Default::default(),
+                false,
+                move |ev| {
+                    tx.send(ev).ok();
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.strategy, PreviewStrategy::Proxy);
+
+        // Wait until the background proxy FFmpeg process has actually spawned.
+        let mut pid = String::new();
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&log)
+                && let Some(line) = text.lines().next()
+                && !line.is_empty()
+            {
+                pid = line.to_owned();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!pid.is_empty(), "proxy ffmpeg never started");
+
+        // Write a cached artifact into the session dir to verify cache protection & clearing.
+        let session_dir = server.server.sessions.lock().unwrap().recent[0]
+            .dir
+            .path()
+            .to_owned();
+        std::fs::write(session_dir.join("cached.bin"), [7u8; 256]).unwrap();
+        // While open, clear_cache protects the active session.
+        assert_eq!(server.clear_cache(), 0);
+        assert!(session_dir.exists());
+
+        // Closing the clip releases the preview: cancels proxy FFmpeg and drops protection.
+        server.release_preview(Some(&view.session_id), Some(2));
+        assert!(token.is_cancelled());
+        assert!(rx.await.is_err());
+
+        // Wait for the killed proxy process to exit and drop its Arc<Session>.
+        let alive = |p: &str| {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", p])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        for _ in 0..200 {
+            if !alive(&pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!alive(&pid), "proxy ffmpeg should have been killed");
+
+        // Clearing preview cache with the editor empty now frees the closed session's files.
+        let mut freed = 0;
+        for _ in 0..40 {
+            freed = server.clear_cache();
+            if !session_dir.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!session_dir.exists());
+        assert!(freed >= 256);
+    }
+
+    #[tokio::test]
+    async fn stale_release_from_closed_clip_does_not_cancel_rapid_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, media) = fixture(&dir, "reopen.mkv", "mpeg4").await;
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
+
+        // Clip 1 starts at seq 1.
+        let first_token = server.begin_with_seq(Some(1));
+        let first = server
+            .prepare_preview(
+                first_token.clone(),
+                exe.clone(),
+                media.clone(),
+                Default::default(),
+                false,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+        // Rapid reopen: Clip 2 starts at seq 3 BEFORE Clip 1's close release (seq 2) arrives.
+        let (tx, rx) = oneshot::channel();
+        let second_token = server.begin_with_seq(Some(3));
+        let second = server
+            .prepare_preview(
+                second_token.clone(),
+                exe,
+                media,
+                Default::default(),
+                false,
+                move |ev| {
+                    tx.send(ev).ok();
+                },
+            )
+            .await
+            .unwrap();
+        assert!(first_token.is_cancelled());
+
+        // Late release for Clip 1 must be ignored and must not cancel or unprotect Clip 2.
+        server.release_preview(Some(&first.session_id), Some(2));
+        assert!(!second_token.is_cancelled());
+        let ready = rx.await.unwrap();
+        assert!(ready.ready);
+        assert_eq!(ready.session_id, second.session_id);
+
+        // Clip 2 remains protected from clear_cache, while Clip 1 is cleared.
+        server.clear_cache();
+        let remaining: Vec<_> = server
+            .server
+            .sessions
+            .lock()
+            .unwrap()
+            .recent
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(remaining, vec![second.session_id]);
     }
 }

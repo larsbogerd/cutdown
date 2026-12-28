@@ -31,6 +31,7 @@ import type {
   ExportSettings,
   FfmpegStatus,
   HardwareCapabilities,
+  ManualUpdateKind,
   MediaInfo,
   MenuAction,
   Preset,
@@ -106,6 +107,7 @@ import {
   queueStart,
   queueStop,
   queueUpdate,
+  releasePreview,
   reprobeCapabilities,
   revealInFolder,
   saveCustomPreset,
@@ -186,7 +188,12 @@ const APP_UPDATING = "Wait for the Cutdown update to finish first.";
 
 function isAppUpdating(): boolean {
   const { status } = getUpdaterState();
-  return status === "downloading" || status === "restarting";
+  return status === "downloading" || status === "installing" || status === "restarting";
+}
+
+function isUpdateHandoff(): boolean {
+  const { status } = getUpdaterState();
+  return status === "installing" || status === "restarting";
 }
 
 /** Why an export cannot start right now. Reads the live state, so it is safe in old closures. */
@@ -447,7 +454,9 @@ export default function App() {
         : STARTING;
   const ffmpegBlocked = exportRunning
     ? EXPORT_RUNNING
-    : updater.status === "downloading" || updater.status === "restarting"
+    : updater.status === "downloading" ||
+        updater.status === "installing" ||
+        updater.status === "restarting"
       ? APP_UPDATING
       : null;
   const exportRunningRef = useRef(false);
@@ -727,7 +736,7 @@ export default function App() {
   const keepChangesCountRef = useRef(0);
 
   const requestChange = useCallback((proceed: () => void) => {
-    if (modalOpen) return;
+    if (modalOpen || isUpdateHandoff()) return;
     const { unsaved: _, itemId: __, ...edits } = editorRef.current;
     replaceableEditsRef.current = edits;
     if (hasUnsavedEdits) {
@@ -741,19 +750,24 @@ export default function App() {
   }, [modalOpen, hasUnsavedEdits]);
 
   const dropPreview = useCallback(() => {
-    previewSeqRef.current += 1;
+    const prevSessionId = previewSessionRef.current;
+    const prevPath = previewPathRef.current;
+    const seq = ++previewSeqRef.current;
     previewSessionRef.current = null;
     previewPathRef.current = null;
     proxyFallbackAttemptedRef.current = false;
     setPreview(null);
     setPreviewError(null);
+    if (prevSessionId !== null || prevPath !== null) {
+      void releasePreview(prevSessionId, seq).catch(() => {});
+    }
   }, []);
 
   const loadPreview = useCallback(async (path: string, forceProxy = false) => {
     const seq = ++previewSeqRef.current;
     previewPathRef.current = path;
     try {
-      const session = await preparePreview(path, forceProxy);
+      const session = await preparePreview(path, forceProxy, seq);
       if (seq !== previewSeqRef.current) return;
       previewSessionRef.current = session.sessionId;
       setPreview(session);
@@ -767,6 +781,7 @@ export default function App() {
   // Load a clip into the workbench, or a queue item to edit
   const loadClip = useCallback(
     async (path: string, item: QueueItem | null = null) => {
+      if (isUpdateHandoff()) return;
       const seq = ++loadSeqRef.current;
       const keepChangesCount = keepChangesCountRef.current;
       const replaced = () =>
@@ -1051,6 +1066,7 @@ export default function App() {
   };
   const dropRef = useRef<(paths: string[], overQueue: boolean) => void>(() => {});
   dropRef.current = (paths, overQueue) => {
+    if (isUpdateHandoff()) return;
     const addFiles = () => {
       const template = createBatchTemplate(settings, media, baseResolutionRef.current);
       void queueBulkAdd(paths, template, batchFolder())
@@ -1135,6 +1151,7 @@ export default function App() {
   }, [requestChange, loadClip]);
 
   const handleSettingsChange = useCallback((edited: ExportSettings) => {
+    if (isUpdateHandoff()) return;
     const previous = settingsRef.current;
     // Turning off hardware acceleration, for example, can rule out the clip's codec.
     const next = matchSourceFormat(
@@ -1934,7 +1951,7 @@ export default function App() {
   };
 
   const handleAddCurrentToQueue = async () => {
-    if (!media) return false;
+    if (isUpdateHandoff() || !media) return false;
     const blocker = getQueueBlocker();
     if (blocker) return failSave(`${blocker} before adding this clip to the queue.`);
     applyCropSession();
@@ -1960,6 +1977,7 @@ export default function App() {
   };
 
   const handleUpdateQueueItem = async (): Promise<boolean> => {
+    if (isUpdateHandoff()) return false;
     if (!media || editingQueueItemId === null) return false;
     const blocker = getQueueBlocker();
     if (blocker) return failSave(`${blocker} before updating the queue item.`);
@@ -2014,6 +2032,7 @@ export default function App() {
   };
 
   const handleAddMultipleFilesToQueue = async () => {
+    if (isUpdateHandoff()) return;
     const files = await pickMultipleVideoFiles();
     if (files.length === 0) return;
     const template = createBatchTemplate(
@@ -2076,11 +2095,12 @@ export default function App() {
     setSettingsOpen(true);
   };
 
-  const isPortable = ffmpegStatus?.isPortable ?? false;
+  const manualUpdate: ManualUpdateKind | null =
+    ffmpegStatus?.manualUpdate ?? (ffmpegStatus?.isPortable ? "portable" : null);
 
   const handleInstallAndRestartUpdate = useCallback(() => {
-    if (isPortable) {
-      // The installer would add a second, normal copy of Cutdown.
+    if (manualUpdate !== null) {
+      // Portable copies and Linux packages (such as .deb) cannot replace themselves in place.
       void openDownloadPage().catch((err) =>
         setAppError(normalizeCutdownError(err).summary)
       );
@@ -2091,26 +2111,33 @@ export default function App() {
       const isWindows =
         typeof navigator !== "undefined" &&
         navigator.userAgent.includes("Windows");
-      // On Windows, the NSIS installer closes the app during install (before relaunch),
-      // so confirm up front if an open clip or pending queue items would be discarded.
-      if (isWindows && hasUnsavedWorkRef.current) {
-        const current = getUpdaterState();
-        const ver = current.status === "available" ? ` v${current.version}` : "";
-        const ok = await confirmAction(
-          `Install Cutdown${ver} now? The installer will close Cutdown and clear your open clip and pending batch queue.`,
-          { title: "Install update?", okLabel: "Install", cancelLabel: "Cancel" }
-        );
-        if (!ok || updateBlockedRef.current) return;
-      }
       await downloadAndInstallUpdate({
         autoRelaunch: true,
+        beforeInstall: async () => {
+          if (updateBlockedRef.current) return false;
+          // On Windows, `update.install()` launches the NSIS installer and exits immediately,
+          // so recheck unsaved work right after download finishes and confirm before handoff.
+          if (isWindows && hasUnsavedWorkRef.current) {
+            const current = getUpdaterState();
+            const ver =
+              current.status === "downloaded" || current.status === "available"
+                ? ` v${current.version}`
+                : "";
+            const ok = await confirmAction(
+              `Install Cutdown${ver} now? The installer will close Cutdown and clear your open clip and pending batch queue.`,
+              { title: "Install update?", okLabel: "Install", cancelLabel: "Cancel" }
+            );
+            if (!ok || updateBlockedRef.current) return false;
+          }
+          return !updateBlockedRef.current;
+        },
         // On macOS/Linux, if a clip is open or items are queued, park safely in "ready"
         // so the user can click Restart when they are ready instead of losing work.
         canRelaunch: () =>
           !updateBlockedRef.current && !hasUnsavedWorkRef.current,
       });
     })();
-  }, [isPortable]);
+  }, [manualUpdate]);
 
   const handleRestartToUpdate = useCallback(() => {
     if (updateBlockedRef.current) return;

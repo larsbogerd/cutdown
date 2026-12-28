@@ -23,6 +23,8 @@ export type UpdaterState =
       totalBytes: number | null;
       percent: number | null;
     }
+  | { status: "downloaded"; version: string; update: Update }
+  | { status: "installing"; version: string }
   | { status: "ready"; version: string }
   | { status: "restarting"; version: string }
   | { status: "error"; phase: "check" | "install" | "restart"; message: string };
@@ -93,6 +95,14 @@ export function getUpdaterState(): UpdaterState {
   return state;
 }
 
+/** Resets updater state to idle. For unit tests only. */
+export function resetUpdaterForTests(): void {
+  activeCheck = null;
+  activeCheckSilent = false;
+  installPromptInFlight = false;
+  setState({ status: "idle" });
+}
+
 export function useUpdaterState(): UpdaterState {
   return useSyncExternalStore(subscribe, getUpdaterState);
 }
@@ -116,6 +126,8 @@ export function checkForUpdates({ silent = false } = {}): Promise<UpdaterState> 
   }
   if (
     state.status === "downloading" ||
+    state.status === "downloaded" ||
+    state.status === "installing" ||
     state.status === "ready" ||
     state.status === "restarting"
   ) {
@@ -165,49 +177,49 @@ async function runCheck(): Promise<UpdaterState> {
   return state;
 }
 
-export interface DownloadUpdateOptions {
+export interface InstallUpdateOptions {
   /** Automatically relaunch Cutdown immediately after install finishes. */
   autoRelaunch?: boolean;
+  /**
+   * Checked immediately before `update.install()` runs (after any download finishes).
+   * Return `false` to defer installing and stay in `downloaded` state without losing the download.
+   */
+  beforeInstall?: () => boolean | Promise<boolean>;
   /** Live guard checked right before relaunching (e.g. skip if an export started). */
   canRelaunch?: () => boolean;
 }
 
-/** Downloads and installs the available update. On Windows, the installer closes the app. */
-export async function downloadAndInstallUpdate(
-  options?: DownloadUpdateOptions
+export type DownloadUpdateOptions = InstallUpdateOptions;
+
+let installPromptInFlight = false;
+
+/**
+ * Installs an update whose package is already downloaded.
+ * On Windows, `update.install()` launches the NSIS installer and exits immediately.
+ */
+export async function installDownloadedUpdate(
+  options?: InstallUpdateOptions
 ): Promise<void> {
-  if (state.status !== "available") return;
+  if (state.status !== "downloaded" || installPromptInFlight) return;
   const { update, version } = state;
-  let downloadedBytes = 0;
-  let totalBytes: number | null = null;
-  let lastStep = 0;
 
-  const report = () => {
-    const percent = totalBytes
-      ? Math.min(100, Math.floor((downloadedBytes / totalBytes) * 100))
-      : null;
-    setState({ status: "downloading", version, downloadedBytes, totalBytes, percent });
-  };
-  report();
+  if (options?.beforeInstall) {
+    installPromptInFlight = true;
+    let proceed = false;
+    try {
+      proceed = await options.beforeInstall();
+    } finally {
+      installPromptInFlight = false;
+    }
+    if (!proceed || state.status !== "downloaded" || state.update !== update) {
+      return;
+    }
+  }
 
+  setState({ status: "installing", version });
   let installed = false;
   try {
-    await update.downloadAndInstall((event) => {
-      if (event.event === "Started") {
-        totalBytes = event.data.contentLength ?? null;
-        report();
-      } else if (event.event === "Progress") {
-        downloadedBytes += event.data.chunkLength;
-        // Chunks are small, so only publish visible steps.
-        const step = Math.floor(
-          downloadedBytes / (totalBytes ? totalBytes / 100 : UNSIZED_STEP_BYTES)
-        );
-        if (step !== lastStep) {
-          lastStep = step;
-          report();
-        }
-      }
-    });
+    await update.install();
     installed = true;
     setState({ status: "ready", version });
   } catch (err) {
@@ -229,6 +241,63 @@ export async function downloadAndInstallUpdate(
     setState({ status: "restarting", version });
     await restartToUpdate();
   }
+}
+
+/**
+ * Downloads the available update and then runs `installDownloadedUpdate`.
+ * If the update is already downloaded, installs it without re-downloading.
+ */
+export async function downloadAndInstallUpdate(
+  options?: DownloadUpdateOptions
+): Promise<void> {
+  if (state.status === "downloaded") {
+    await installDownloadedUpdate(options);
+    return;
+  }
+  if (state.status !== "available") return;
+  const { update, version } = state;
+  let downloadedBytes = 0;
+  let totalBytes: number | null = null;
+  let lastStep = 0;
+
+  const report = () => {
+    const percent = totalBytes
+      ? Math.min(100, Math.floor((downloadedBytes / totalBytes) * 100))
+      : null;
+    setState({ status: "downloading", version, downloadedBytes, totalBytes, percent });
+  };
+  report();
+
+  try {
+    await update.download((event) => {
+      if (event.event === "Started") {
+        totalBytes = event.data.contentLength ?? null;
+        report();
+      } else if (event.event === "Progress") {
+        downloadedBytes += event.data.chunkLength;
+        // Chunks are small, so only publish visible steps.
+        const step = Math.floor(
+          downloadedBytes / (totalBytes ? totalBytes / 100 : UNSIZED_STEP_BYTES)
+        );
+        if (step !== lastStep) {
+          lastStep = step;
+          report();
+        }
+      }
+    });
+  } catch (err) {
+    console.warn("Update download failed.", err);
+    setState({
+      status: "error",
+      phase: "install",
+      message: friendlyUpdaterError(err, "install"),
+    });
+    void update.close().catch(() => {});
+    return;
+  }
+
+  setState({ status: "downloaded", version, update });
+  await installDownloadedUpdate(options);
 }
 
 export async function restartToUpdate(): Promise<void> {

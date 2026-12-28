@@ -64,6 +64,20 @@ function installedMessage(before: FfmpegStatus | null): string {
   }
 }
 
+interface ActiveInstallAttempt {
+  id: string;
+  invoked: boolean;
+  cancelled: boolean;
+}
+
+let nextAttemptSeq = 0;
+let activeAttempt: ActiveInstallAttempt | null = null;
+
+function createAttemptId(): string {
+  nextAttemptSeq += 1;
+  return `${Date.now()}-${nextAttemptSeq}`;
+}
+
 /**
  * Downloads and installs FFmpeg. Returns the new app state, or null when the user cancelled it or
  * when it failed. A failure stays in the state until the next attempt.
@@ -72,6 +86,12 @@ export async function installFfmpeg(
   before: FfmpegStatus | null
 ): Promise<AppBootstrap | null> {
   if (state.status === "installing") return null;
+  const attempt: ActiveInstallAttempt = {
+    id: createAttemptId(),
+    invoked: false,
+    cancelled: false,
+  };
+  activeAttempt = attempt;
   setState({
     status: "installing",
     stage: "downloading",
@@ -82,24 +102,36 @@ export async function installFfmpeg(
   let unlisten = () => {};
   try {
     unlisten = await onFfmpegInstallProgress(handleProgress);
-    const bootstrap = await ffmpegInstall();
+    if (attempt.cancelled) {
+      setState(IDLE);
+      return null;
+    }
+    attempt.invoked = true;
+    const bootstrap = await ffmpegInstall(attempt.id);
     setState({ status: "done", message: installedMessage(before) });
     return bootstrap;
   } catch (err) {
     const error = normalizeCutdownError(err);
     setState(
-      error.kind === "cancelled" ? IDLE : { status: "error", message: error.summary }
+      error.kind === "cancelled" || attempt.cancelled
+        ? IDLE
+        : { status: "error", message: error.summary }
     );
     return null;
   } finally {
+    if (activeAttempt === attempt) activeAttempt = null;
     unlisten();
   }
 }
 
 export async function cancelFfmpegInstall(): Promise<void> {
-  if (state.status !== "installing") return;
+  if (state.status !== "installing" || !activeAttempt) return;
+  const attempt = activeAttempt;
+  attempt.cancelled = true;
   setState({ ...state, cancelling: true });
-  await ffmpegInstallCancel();
+  if (attempt.invoked) {
+    await ffmpegInstallCancel(attempt.id);
+  }
 }
 
 /** Forgets how the last install ended, whether it worked or not. */

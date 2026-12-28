@@ -52,15 +52,13 @@ struct Progress {
 }
 
 #[tauri::command]
-pub async fn ffmpeg_install(app: AppHandle, state: State<'_, AppState>) -> Result<AppBootstrap> {
+pub async fn ffmpeg_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    attempt_id: Option<String>,
+) -> Result<AppBootstrap> {
     let manifest = state.manifest().clone();
     let total_bytes = manifest.archive().map_or(0, |archive| archive.size);
-    let token = CancellationToken::new();
-    {
-        let mut jobs = state.jobs.lock().unwrap();
-        jobs.ensure_idle()?;
-        jobs.installing = Some(token.clone());
-    }
     let emit = |stage, downloaded_bytes, message| {
         let _ = app.emit(
             "ffmpeg-install-progress",
@@ -71,6 +69,10 @@ pub async fn ffmpeg_install(app: AppHandle, state: State<'_, AppState>) -> Resul
                 message,
             },
         );
+    };
+    let Some(token) = state.jobs.lock().unwrap().begin_install(attempt_id)? else {
+        emit(Stage::Cancelled, 0, None);
+        return Err(cancelled());
     };
     let result = async {
         install(state.managed_root(), &manifest, &token, &|stage, bytes| {
@@ -95,10 +97,8 @@ pub async fn ffmpeg_install(app: AppHandle, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
-pub fn ffmpeg_install_cancel(state: State<'_, AppState>) {
-    if let Some(token) = &state.jobs.lock().unwrap().installing {
-        token.cancel();
-    }
+pub fn ffmpeg_install_cancel(state: State<'_, AppState>, attempt_id: Option<String>) {
+    state.jobs.lock().unwrap().cancel_install(attempt_id);
 }
 
 /// Reads the installed files again and looks for FFmpeg again. Makes no network request.

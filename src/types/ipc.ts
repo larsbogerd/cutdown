@@ -252,6 +252,8 @@ export type FfmpegState =
   | "custom_invalid"
   | "portable";
 
+export type ManualUpdateKind = "portable" | "linux_package";
+
 export interface FfmpegStatus {
   available: boolean;
   /** Where the active FFmpeg comes from. */
@@ -269,6 +271,8 @@ export interface FfmpegStatus {
   error: string | null;
   /** A portable copy cannot install app updates over itself. */
   isPortable: boolean;
+  /** Set when this copy requires downloading updates manually instead of auto-installing. */
+  manualUpdate?: ManualUpdateKind | null;
 }
 
 export interface FfmpegInstallProgress {

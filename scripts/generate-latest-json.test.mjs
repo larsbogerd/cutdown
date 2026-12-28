@@ -57,6 +57,10 @@ describe("generate-latest-json", () => {
           signature: "linux-sig",
           url: `${base}/Cutdown_0.2.0_amd64.AppImage`,
         },
+        "linux-x86_64-appimage": {
+          signature: "linux-sig",
+          url: `${base}/Cutdown_0.2.0_amd64.AppImage`,
+        },
       },
     });
   });

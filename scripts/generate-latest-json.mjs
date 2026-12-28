@@ -21,11 +21,18 @@ import { parseArgs } from "node:util";
 
 const DEFAULT_REPO = "larsbogerd/cutdown";
 
-const PLATFORMS = {
-  "darwin-aarch64": ".app.tar.gz",
-  "windows-x86_64": "-setup.exe",
-  "linux-x86_64": ".AppImage",
-};
+const PLATFORMS = [
+  { keys: ["darwin-aarch64"], suffix: ".app.tar.gz", label: "darwin-aarch64" },
+  { keys: ["windows-x86_64"], suffix: "-setup.exe", label: "windows-x86_64" },
+  // Publish both the explicit AppImage target and the generic linux-x86_64 key
+  // so existing v0.3.x AppImage auto-updaters keep working and .deb installs
+  // still detect available releases (and route to manual download in the app).
+  {
+    keys: ["linux-x86_64", "linux-x86_64-appimage"],
+    suffix: ".AppImage",
+    label: "linux-x86_64",
+  },
+];
 
 function listFiles(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -68,17 +75,20 @@ export function buildManifest({
   const files = listFiles(dir);
   const releaseTag = encodeURIComponent(tag || `v${semver}`);
   const platforms = {};
-  for (const [platform, suffix] of Object.entries(PLATFORMS)) {
+  for (const { keys, suffix, label } of PLATFORMS) {
     const matches = files.filter((file) => file.endsWith(suffix));
     if (matches.length === 0) continue;
     if (matches.length > 1) {
-      throw new Error(`Found more than one ${platform} artifact:\n  ${matches.join("\n  ")}`);
+      throw new Error(`Found more than one ${label} artifact:\n  ${matches.join("\n  ")}`);
     }
     const name = encodeURIComponent(basename(matches[0]));
-    platforms[platform] = {
+    const entry = {
       signature: readSignature(matches[0]),
       url: `https://github.com/${repo}/releases/download/${releaseTag}/${name}`,
     };
+    for (const key of keys) {
+      platforms[key] = { ...entry };
+    }
   }
   if (Object.keys(platforms).length === 0) {
     throw new Error(`No updater artifacts found in ${dir}.`);
@@ -106,9 +116,9 @@ export function main(argv) {
     options.notes = readFileSync(notesFile, "utf8").trim();
   }
   const manifest = buildManifest(options);
-  for (const platform of Object.keys(PLATFORMS)) {
-    if (!manifest.platforms[platform]) {
-      console.warn(`Warning: no ${platform} artifact found. Those users will not get this update.`);
+  for (const { keys, label } of PLATFORMS) {
+    if (!manifest.platforms[keys[0]]) {
+      console.warn(`Warning: no ${label} artifact found. Those users will not get this update.`);
     }
   }
   writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`);

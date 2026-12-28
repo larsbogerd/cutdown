@@ -64,25 +64,28 @@ pub async fn probe_clip(state: State<'_, AppState>, path: String) -> Result<Medi
     inspect(&state.installation().await?, path.into()).await
 }
 
-/// One small JPEG frame for a queue row, cropped like the export.
-#[tauri::command]
-pub async fn clip_thumbnail(
-    state: State<'_, AppState>,
-    source: PathBuf,
+async fn extract_thumbnail(
+    permits: &tokio::sync::Semaphore,
+    ffmpeg: &Path,
+    source: &Path,
     at: f64,
     crop: Option<CropRect>,
-) -> Result<tauri::ipc::Response> {
+) -> Result<Vec<u8>> {
+    let _permit = permits
+        .acquire()
+        .await
+        .map_err(|_| CutdownError::new("No thumbnail is available."))?;
     let mut filter = String::new();
     if let Some(c) = crop {
         filter = format!("crop={}:{}:{}:{},", c.width, c.height, c.x, c.y);
     }
     // Twice the size it is shown at, for high-density displays.
     filter += "scale=144:96:force_original_aspect_ratio=decrease,setsar=1";
-    let mut cmd = new_tokio_command(&state.installation().await?.paths.ffmpeg);
+    let mut cmd = new_tokio_command(ffmpeg);
     cmd.kill_on_drop(true)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .args(["-ss", &format!("{:.3}", at.max(0.0)), "-i"])
-        .arg(&source)
+        .arg(source)
         .args(["-map", "0:V:0", "-frames:v", "1", "-vf", &filter])
         .args(["-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]);
     let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
@@ -91,7 +94,31 @@ pub async fn clip_thumbnail(
     if !output.status.success() || output.stdout.is_empty() {
         return Err(CutdownError::new("No thumbnail is available."));
     }
-    Ok(tauri::ipc::Response::new(output.stdout))
+    Ok(output.stdout)
+}
+
+/// One small JPEG frame for a queue row, cropped like the export.
+#[tauri::command]
+pub async fn clip_thumbnail(
+    state: State<'_, AppState>,
+    source: PathBuf,
+    at: f64,
+    crop: Option<CropRect>,
+) -> Result<tauri::ipc::Response> {
+    let ffmpeg = state.installation().await?.paths.ffmpeg;
+    let bytes = extract_thumbnail(&state.thumbnail_permits, &ffmpeg, &source, at, crop).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn release_preview(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    request_seq: Option<u64>,
+) {
+    state
+        .preview
+        .release_preview(session_id.as_deref(), request_seq);
 }
 
 #[tauri::command]
@@ -100,8 +127,9 @@ pub async fn prepare_preview(
     state: State<'_, AppState>,
     path: String,
     force_proxy: Option<bool>,
+    request_seq: Option<u64>,
 ) -> Result<PreviewSession> {
-    let token = state.preview.begin();
+    let token = state.preview.begin_with_seq(request_seq);
     let installation = state.installation().await?;
     let media = inspect(&installation, path.into()).await?;
     let force_proxy = force_proxy.unwrap_or(false);
@@ -1184,5 +1212,68 @@ mod tests {
         assert!(has_updater_pubkey(Some(
             &serde_json::json!({ "pubkey": "key" })
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn thumbnail_extraction_bounds_concurrent_ffmpeg_processes() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let active_dir = dir.path().join("active");
+        let log = dir.path().join("events.log");
+        std::fs::create_dir(&active_dir).unwrap();
+        let fake_ffmpeg = dir.path().join("fake-ffmpeg");
+        let script = format!(
+            "#!/bin/sh\n\
+             marker=\"{}/$$\"\n\
+             : > \"$marker\"\n\
+             count=$(ls -1 \"{}\" | wc -l | tr -d ' ')\n\
+             echo \"$count\" >> \"{}\"\n\
+             sleep 0.06\n\
+             rm -f \"$marker\"\n\
+             printf 'JPEG'\n",
+            active_dir.display(),
+            active_dir.display(),
+            log.display()
+        );
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+            .arg(script)
+            .arg(&fake_ffmpeg)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(
+            crate::state::THUMBNAIL_CONCURRENCY,
+        ));
+        let source = dir.path().join("clip.mp4");
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let permits = permits.clone();
+            let ffmpeg = fake_ffmpeg.clone();
+            let source = source.clone();
+            handles.push(tokio::spawn(async move {
+                extract_thumbnail(&permits, &ffmpeg, &source, i as f64, None)
+                    .await
+                    .unwrap()
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), b"JPEG");
+        }
+        let observed: Vec<usize> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(observed.len(), 12);
+        let peak = observed.into_iter().max().unwrap_or(0);
+        assert!(
+            peak <= crate::state::THUMBNAIL_CONCURRENCY,
+            "peak concurrency {peak} exceeded {}",
+            crate::state::THUMBNAIL_CONCURRENCY
+        );
     }
 }

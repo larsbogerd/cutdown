@@ -184,12 +184,56 @@ pub struct CheckedFfmpeg {
     pub version: Option<FfmpegVersion>,
 }
 
+/// Which FFmpeg CLI program a binary identifies itself as via `-version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfmpegProgram {
+    Ffmpeg,
+    Ffprobe,
+}
+
+fn program_from_banner(banner: &str) -> Option<FfmpegProgram> {
+    let (name, _) = banner.split_once(" version ")?;
+    match name {
+        "ffmpeg" => Some(FfmpegProgram::Ffmpeg),
+        "ffprobe" => Some(FfmpegProgram::Ffprobe),
+        _ => None,
+    }
+}
+
+/// Returns whether two paths point to the same underlying file.
+pub fn same_binary(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn matches_expected_program(state: &BinaryCheck, expected: FfmpegProgram) -> bool {
+    match state {
+        BinaryCheck::Working { banner, .. } => program_from_banner(banner) == Some(expected),
+        BinaryCheck::TimedOut => true,
+        BinaryCheck::Broken => false,
+    }
+}
+
 impl FfmpegPaths {
-    /// Runs both programs. Returns `None` when one of them is missing or broken. A program that
-    /// is slow to answer passes, because an antivirus scan can delay the first start.
+    /// Runs both programs. Returns `None` when one of them is missing, broken, points to the
+    /// wrong FFmpeg tool, or both paths refer to the same file. A program that is slow to answer
+    /// passes, because an antivirus scan can delay the first start.
     pub fn check(&self) -> Option<CheckedFfmpeg> {
         let (ffmpeg, ffmpeg_state) = check_binary(&self.ffmpeg)?;
-        let (ffprobe, _) = check_binary(&self.ffprobe)?;
+        let (ffprobe, ffprobe_state) = check_binary(&self.ffprobe)?;
+        if same_binary(&ffmpeg, &ffprobe) {
+            return None;
+        }
+        if !matches_expected_program(&ffmpeg_state, FfmpegProgram::Ffmpeg)
+            || !matches_expected_program(&ffprobe_state, FfmpegProgram::Ffprobe)
+        {
+            return None;
+        }
         Some(CheckedFfmpeg {
             paths: Self { ffmpeg, ffprobe },
             version: match ffmpeg_state {
@@ -264,6 +308,14 @@ fn check_binary(path: &Path) -> Option<(PathBuf, BinaryCheck)> {
         state
     });
     (!matches!(state, BinaryCheck::Broken)).then_some((path, state))
+}
+
+/// Identifies whether a binary reports itself as `ffmpeg` or `ffprobe` via `-version`.
+pub fn identify_program(path: &Path) -> Option<FfmpegProgram> {
+    match check_binary(path)?.1 {
+        BinaryCheck::Working { banner, .. } => program_from_banner(&banner),
+        _ => None,
+    }
 }
 
 /// The first line of `-version`. Only starts the program when no earlier check did.
@@ -404,18 +456,23 @@ mod tests {
     fn skips_system_versions_that_are_too_old_or_unknown() {
         let d = tempfile::tempdir().unwrap();
         let dirs: Vec<_> = [
-            ("old", "ffmpeg version 6.0 Copyright"),
-            ("unknown", "something else"),
-            ("new", "ffmpeg version 6.1.1 Copyright"),
+            ("old", "6.0 Copyright"),
+            ("unknown", "custom-build Copyright"),
+            ("new", "6.1.1 Copyright"),
         ]
         .into_iter()
         .map(|(name, version)| {
             let dir = d.path().join(name);
             std::fs::create_dir(&dir).unwrap();
             let pair = FfmpegPaths::in_dir(&dir);
-            for path in [&pair.ffmpeg, &pair.ffprobe] {
-                write_program(path, &format!("#!/bin/sh\necho '{version}'\n"));
-            }
+            write_program(
+                &pair.ffmpeg,
+                &format!("#!/bin/sh\necho 'ffmpeg version {version}'\n"),
+            );
+            write_program(
+                &pair.ffprobe,
+                &format!("#!/bin/sh\necho 'ffprobe version {version}'\n"),
+            );
             assert!(pair.check().is_some());
             dir
         })
@@ -427,6 +484,83 @@ mod tests {
         );
         assert!(FfmpegPaths::find_in(dirs[..2].to_vec(), (6, 1)).is_none());
         assert!(FfmpegPaths::find_in(["relative".into()], (0, 0)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validates_program_roles_and_rejects_duplicate_or_swapped_pairs() {
+        let d = tempfile::tempdir().unwrap();
+        let ffmpeg = d.path().join("ffmpeg");
+        let ffmpeg_copy = d.path().join("ffmpeg-copy");
+        let ffprobe = d.path().join("ffprobe");
+        let other = d.path().join("other");
+        write_program(&ffmpeg, "#!/bin/sh\necho 'ffmpeg version 9.1 Copyright'\n");
+        write_program(
+            &ffmpeg_copy,
+            "#!/bin/sh\necho 'ffmpeg version 9.1 Copyright'\n",
+        );
+        write_program(
+            &ffprobe,
+            "#!/bin/sh\necho 'ffprobe version 9.1 Copyright'\n",
+        );
+        write_program(&other, "#!/bin/sh\necho 'something else'\n");
+
+        assert_eq!(identify_program(&ffmpeg), Some(FfmpegProgram::Ffmpeg));
+        assert_eq!(identify_program(&ffprobe), Some(FfmpegProgram::Ffprobe));
+        assert_eq!(identify_program(&other), None);
+
+        // Valid pair passes.
+        let valid = FfmpegPaths {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: ffprobe.clone(),
+        };
+        assert_eq!(valid.check().unwrap().version.unwrap().label, "9.1");
+
+        // Duplicate path (same file) is rejected.
+        let duplicate = FfmpegPaths {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: ffmpeg.clone(),
+        };
+        assert!(duplicate.check().is_none());
+
+        // Symlink to the same file is also rejected.
+        let alias = d.path().join("ffprobe-link");
+        std::os::unix::fs::symlink(&ffmpeg, &alias).unwrap();
+        assert!(
+            FfmpegPaths {
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: alias,
+            }
+            .check()
+            .is_none()
+        );
+
+        // Two distinct ffmpeg binaries cannot fill the ffprobe slot.
+        assert!(
+            FfmpegPaths {
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: ffmpeg_copy,
+            }
+            .check()
+            .is_none()
+        );
+
+        // Swapped pair is rejected.
+        let swapped = FfmpegPaths {
+            ffmpeg: ffprobe.clone(),
+            ffprobe: ffmpeg.clone(),
+        };
+        assert!(swapped.check().is_none());
+
+        // Arbitrary working executable that is neither ffmpeg nor ffprobe is rejected.
+        assert!(
+            FfmpegPaths {
+                ffmpeg,
+                ffprobe: other,
+            }
+            .check()
+            .is_none()
+        );
     }
 
     #[cfg(unix)]

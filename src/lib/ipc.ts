@@ -98,6 +98,7 @@ export function unavailableFfmpeg(error: string): FfmpegStatus {
     ffprobePath: null,
     error,
     isPortable: false,
+    manualUpdate: null,
   };
 }
 
@@ -188,7 +189,8 @@ export async function clipThumbnail(
 
 export async function preparePreview(
   path: string,
-  forceProxy?: boolean
+  forceProxy?: boolean,
+  requestSeq?: number
 ): Promise<PreviewSession> {
   if (!isTauriEnvironment()) {
     throw normalizeCutdownError("Preview generation requires the Cutdown desktop app.");
@@ -196,6 +198,18 @@ export async function preparePreview(
   return invoke<PreviewSession>("prepare_preview", {
     path,
     forceProxy: Boolean(forceProxy),
+    ...(requestSeq !== undefined ? { requestSeq } : {}),
+  });
+}
+
+export async function releasePreview(
+  sessionId?: string | null,
+  requestSeq?: number
+): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  await invoke("release_preview", {
+    sessionId: sessionId ?? null,
+    ...(requestSeq !== undefined ? { requestSeq } : {}),
   });
 }
 
@@ -271,16 +285,22 @@ export async function reprobeCapabilities(): Promise<
 }
 
 /** Downloads and installs the pinned FFmpeg. Only call this after a click. */
-export async function ffmpegInstall(): Promise<AppBootstrap> {
+export async function ffmpegInstall(attemptId?: string): Promise<AppBootstrap> {
   if (!isTauriEnvironment()) {
     throw normalizeCutdownError("Installing FFmpeg requires the Cutdown desktop app.");
   }
-  return invoke<AppBootstrap>("ffmpeg_install");
+  return invoke<AppBootstrap>(
+    "ffmpeg_install",
+    attemptId ? { attemptId } : undefined
+  );
 }
 
-export async function ffmpegInstallCancel(): Promise<void> {
+export async function ffmpegInstallCancel(attemptId?: string): Promise<void> {
   if (!isTauriEnvironment()) return;
-  await invoke("ffmpeg_install_cancel");
+  await invoke(
+    "ffmpeg_install_cancel",
+    attemptId ? { attemptId } : undefined
+  );
 }
 
 /** Reads the installed files again. Makes no network request. */

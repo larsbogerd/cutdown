@@ -216,7 +216,10 @@ export function SettingsModal({
             void attempt(() => onSave({ checkUpdatesOnLaunch: checked }))
           }
           blocked={updateBlocked}
-          isPortable={ffmpegStatus?.isPortable ?? false}
+          manualUpdate={
+            ffmpegStatus?.manualUpdate ??
+            (ffmpegStatus?.isPortable ? "portable" : null)
+          }
           focusRequest={updatesFocusRequest}
           onInstallAndRestart={onInstallUpdate}
           onRestart={onRestartToUpdate}

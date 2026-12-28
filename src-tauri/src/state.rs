@@ -11,9 +11,15 @@ use cutdown_core::{
     queue::{BatchQueue, QueueItem},
 };
 use serde::Serialize;
-use std::{collections::HashMap, path::Path, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
+
+pub const THUMBNAIL_CONCURRENCY: usize = 3;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,8 +157,10 @@ struct QueueItemView {
 pub struct Jobs {
     pub single: Option<(String, CancellationToken)>,
     pub runner: Option<CancellationToken>,
-    /// An FFmpeg download or install.
-    pub installing: Option<CancellationToken>,
+    /// An FFmpeg download or install, optionally tagged with a client attempt ID.
+    pub installing: Option<(Option<String>, CancellationToken)>,
+    /// Client attempt IDs cancelled before `ffmpeg_install` registered its token.
+    pub cancelled_install_attempts: HashSet<String>,
     pub queue: BatchQueue,
     /// The item the runner exports now. Taken when the user cancels only that item.
     pub running_item: Option<(u64, CancellationToken)>,
@@ -162,6 +170,39 @@ pub struct Jobs {
 }
 
 impl Jobs {
+    /// Registers an FFmpeg install attempt, returning `None` if this attempt ID was already
+    /// cancelled before `ffmpeg_install` reached the backend.
+    pub fn begin_install(
+        &mut self,
+        attempt_id: Option<String>,
+    ) -> Result<Option<CancellationToken>> {
+        self.ensure_idle()?;
+        if let Some(id) = &attempt_id
+            && self.cancelled_install_attempts.remove(id)
+        {
+            return Ok(None);
+        }
+        let token = CancellationToken::new();
+        self.installing = Some((attempt_id, token.clone()));
+        Ok(Some(token))
+    }
+
+    /// Cancels an active FFmpeg install, or remembers an early cancellation for `attempt_id` so a
+    /// racing `ffmpeg_install` aborts before starting.
+    pub fn cancel_install(&mut self, attempt_id: Option<String>) {
+        if let Some((active_id, token)) = &self.installing
+            && (attempt_id.is_none() || *active_id == attempt_id)
+        {
+            token.cancel();
+            return;
+        }
+        if let Some(id) = attempt_id {
+            if self.cancelled_install_attempts.len() >= 64 {
+                self.cancelled_install_attempts.clear();
+            }
+            self.cancelled_install_attempts.insert(id);
+        }
+    }
     pub fn ensure_idle(&self) -> Result<()> {
         if self.single.is_some() || self.runner.is_some() {
             return Err(CutdownError::new(
@@ -222,6 +263,7 @@ pub struct AppState {
     config: Mutex<Configuration>,
     probe_lock: Mutex<()>,
     pub estimate_lock: tokio::sync::Mutex<()>,
+    pub thumbnail_permits: Arc<Semaphore>,
     pub preview: PreviewManager,
     pub jobs: Mutex<Jobs>,
     pub idle: tokio::sync::Notify,
@@ -240,6 +282,7 @@ impl AppState {
             config: Mutex::new(Configuration::new(settings)),
             probe_lock: Mutex::default(),
             estimate_lock: Default::default(),
+            thumbnail_permits: Arc::new(Semaphore::new(THUMBNAIL_CONCURRENCY)),
             preview: tauri::async_runtime::block_on(PreviewManager::new(
                 app.path().app_cache_dir()?.join("previews"),
             ))?,
@@ -255,8 +298,11 @@ impl AppState {
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let state = app.state::<Self>();
-            let settings = state.config.lock().unwrap().settings.clone();
-            let ffmpeg = state.store.discover(&settings);
+            let (settings, damaged) = {
+                let config = state.config.lock().unwrap();
+                (config.settings.clone(), config.damaged.clone())
+            };
+            let ffmpeg = state.store.discover(&settings, damaged.as_deref());
             let mut config = state.config.lock().unwrap();
             // The user can choose or install another FFmpeg during the search.
             if config.ffmpeg.is_some() {
@@ -271,7 +317,12 @@ impl AppState {
 
     pub fn reprobe(&self, app: &AppHandle) -> Result<AppBootstrap> {
         let mut config = self.config.lock().unwrap();
-        let ffmpeg = self.store.discover(&config.settings);
+        let ffmpeg = self
+            .store
+            .discover(&config.settings, config.damaged.as_deref());
+        if ffmpeg.managed.as_ref().map(|m| m.folder.as_str()) != config.damaged.as_deref() {
+            config.damaged = None;
+        }
         config.use_ffmpeg(ffmpeg);
         config.probe(app, &self.store, true);
         config.bootstrap(&self.store)
@@ -287,16 +338,22 @@ impl AppState {
 
     /// Compares the managed files with their hashes and looks for FFmpeg again.
     pub fn check_ffmpeg(&self, app: &AppHandle) -> Result<AppBootstrap> {
+        self.check_ffmpeg_with(|config| config.probe(app, &self.store, false))
+    }
+
+    fn check_ffmpeg_with(&self, probe: impl FnOnce(&Configuration)) -> Result<AppBootstrap> {
         // This reads hundreds of megabytes, so do it before locking the configuration.
         let damaged = self.store.find_damage();
         let mut config = self.config.lock().unwrap();
         config.damaged = damaged;
-        let ffmpeg = self.store.discover(&config.settings);
+        let ffmpeg = self
+            .store
+            .discover(&config.settings, config.damaged.as_deref());
         if config.ffmpeg.is_some() && ffmpeg.paths.as_ref().ok() == config.paths() {
             config.ffmpeg = Some(ffmpeg);
         } else {
             config.use_ffmpeg(ffmpeg);
-            config.probe(app, &self.store, false);
+            probe(&config);
         }
         config.bootstrap(&self.store)
     }
@@ -353,7 +410,8 @@ impl AppState {
             jobs.ensure_idle()?;
         }
         let broken = config.ffmpeg.as_ref().is_some_and(|f| f.paths.is_err());
-        let found = (changed || broken).then(|| self.store.discover(&settings));
+        let found =
+            (changed || broken).then(|| self.store.discover(&settings, config.damaged.as_deref()));
         // Only new paths can block a save, so that other settings still save when the old ones
         // stopped working.
         if changed && let Some(found) = &found {
@@ -428,7 +486,8 @@ impl AppState {
         {
             let jobs = self.jobs.lock().unwrap();
             let export = jobs.single.as_ref().map(|(_, token)| token);
-            for token in [export, jobs.runner.as_ref(), jobs.installing.as_ref()]
+            let installing = jobs.installing.as_ref().map(|(_, token)| token);
+            for token in [export, jobs.runner.as_ref(), installing]
                 .into_iter()
                 .flatten()
             {
@@ -501,6 +560,7 @@ mod tests {
             config: Mutex::new(Configuration::new(settings)),
             probe_lock: Mutex::default(),
             estimate_lock: Default::default(),
+            thumbnail_permits: Arc::new(Semaphore::new(THUMBNAIL_CONCURRENCY)),
             preview: PreviewManager::new(root.join("previews")).await.unwrap(),
             jobs: Mutex::default(),
             idle: Default::default(),
@@ -552,7 +612,7 @@ mod tests {
         let busy: [fn(&mut Jobs); 3] = [
             |jobs| jobs.single = Some(("job".into(), CancellationToken::new())),
             |jobs| jobs.runner = Some(CancellationToken::new()),
-            |jobs| jobs.installing = Some(CancellationToken::new()),
+            |jobs| jobs.installing = Some((None, CancellationToken::new())),
         ];
         for start in busy {
             *state.jobs.lock().unwrap() = Jobs::default();
@@ -681,7 +741,7 @@ mod tests {
         let mut clip = std::pin::pin!(state.installation());
         let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut clip).await;
         assert!(early.is_err());
-        let found = state.store.discover(&settings);
+        let found = state.store.discover(&settings, None);
         state.config.lock().unwrap().use_ffmpeg(found);
         let error = clip.await.err().unwrap();
         assert!(error.summary.contains("you chose"));
@@ -692,12 +752,108 @@ mod tests {
     #[test]
     fn an_ffmpeg_install_blocks_exports_with_its_own_message() {
         let mut jobs = Jobs {
-            installing: Some(CancellationToken::new()),
+            installing: Some((None, CancellationToken::new())),
             ..Default::default()
         };
         let error = jobs.ensure_idle().unwrap_err();
         assert!(error.summary.starts_with("FFmpeg is being installed."));
         jobs.installing = None;
         assert!(jobs.ensure_idle().is_ok());
+    }
+
+    #[test]
+    fn early_install_cancellation_aborts_startup_for_matching_attempt() {
+        let mut jobs = Jobs::default();
+        jobs.cancel_install(Some("attempt-1".into()));
+        // A racing install with the cancelled attempt ID aborts immediately before starting.
+        assert!(
+            jobs.begin_install(Some("attempt-1".into()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(jobs.installing.is_none());
+
+        // A later attempt starts normally and can be cancelled once running.
+        let token = jobs
+            .begin_install(Some("attempt-2".into()))
+            .unwrap()
+            .expect("second attempt should start");
+        assert!(!token.is_cancelled());
+        jobs.cancel_install(Some("attempt-1".into()));
+        assert!(!token.is_cancelled());
+        jobs.cancel_install(Some("attempt-2".into()));
+        assert!(token.is_cancelled());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_ffmpeg_excludes_damaged_managed_binaries_from_active_installation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = crate::settings::tests::store(temp.path());
+        store.manifest = Manifest::parse(
+            &json!({
+                "schema": 1, "build": "9.1-1", "version": "9.1", "minimumSystemVersion": "999.0",
+                "baseUrl": "https://example.com/ffmpeg/",
+                "platforms": {
+                    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH): {
+                        "file": "ffmpeg.tar.xz", "size": 1, "sha256": "ab".repeat(32),
+                        "files": {
+                            "ffmpeg": { "size": 1, "sha256": "ab".repeat(32) },
+                            "ffprobe": { "size": 1, "sha256": "ab".repeat(32) }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ffmpeg_script = "#!/bin/sh\necho 'ffmpeg version 9.1 Copyright'\n";
+        let ffprobe_script = "#!/bin/sh\necho 'ffprobe version 9.1 Copyright'\n";
+        let install = crate::managed::tests::install(
+            store.managed.root(),
+            &store.manifest,
+            [ffmpeg_script.as_bytes(), ffprobe_script.as_bytes()],
+        );
+        let dir = store.managed.dir(&install);
+        for (name, body) in [("ffmpeg", ffmpeg_script), ("ffprobe", ffprobe_script)] {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let state = AppState {
+            store,
+            config: Mutex::new(Configuration::new(AppSettings::default())),
+            probe_lock: Mutex::default(),
+            estimate_lock: Default::default(),
+            thumbnail_permits: Arc::new(Semaphore::new(THUMBNAIL_CONCURRENCY)),
+            preview: PreviewManager::new(temp.path().join("previews"))
+                .await
+                .unwrap(),
+            jobs: Mutex::default(),
+            idle: Default::default(),
+            window_size: Mutex::default(),
+        };
+
+        // Initially intact -> managed installation becomes active.
+        let initial = state.store.discover(&AppSettings::default(), None);
+        state.config.lock().unwrap().use_ffmpeg(initial);
+        let active = state.installation().await.unwrap();
+        assert_eq!(active.paths.ffmpeg, dir.join("ffmpeg"));
+
+        // Tamper with managed ffmpeg so its hash fails even though `-version` still succeeds.
+        std::fs::write(dir.join("ffmpeg"), format!("{ffmpeg_script}# tampered\n")).unwrap();
+        std::fs::set_permissions(dir.join("ffmpeg"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let boot = serde_json::to_value(state.check_ffmpeg_with(|_| {}).unwrap()).unwrap();
+        assert_eq!(boot["ffmpegStatus"]["status"], "damaged");
+        assert_eq!(boot["ffmpegStatus"]["available"], false);
+        assert_eq!(boot["ffmpegStatus"]["ffmpegPath"], json!(null));
+        // Active installation must refuse to return the damaged managed paths.
+        assert!(state.installation().await.is_err());
     }
 }
