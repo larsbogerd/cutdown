@@ -1,3 +1,4 @@
+import { formatVideoBitrate } from "./bitrateScale";
 import type {
   AudioSelection,
   ContainerFormat,
@@ -29,8 +30,8 @@ function validFps(fps?: number): fps is number {
   return fps !== undefined && Number.isFinite(fps) && fps > 0;
 }
 
-/** Format non-drop-frame timecode with fps, or a millisecond clock without it. */
-export function formatTimecode(sec: number, fps?: number): string {
+/** Non-drop-frame timecode. Reserve hours from the first frame of long clips. */
+export function formatTimecode(sec: number, fps?: number, clipDuration = 0): string {
   const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
   const rate = validFps(fps) ? fps : 1000;
   const timebase = Math.max(1, Math.round(rate));
@@ -40,7 +41,7 @@ export function formatTimecode(sec: number, fps?: number): string {
   const minutes = Math.floor(whole / 60) % 60;
   const remainder = ticks % timebase;
   const suffix = timebase > 100 ? pad3(remainder) : pad2(remainder);
-  const prefix = hours > 0 ? `${pad2(hours)}:` : "";
+  const prefix = hours > 0 || clipDuration >= 3600 ? `${pad2(hours)}:` : "";
   return `${prefix}${pad2(minutes)}:${pad2(whole % 60)}${validFps(fps) ? ":" : "."}${suffix}`;
 }
 
@@ -138,27 +139,30 @@ export function formatSizeUnderLimit(bytes: number): string {
   return `${(Math.floor(bytes / 10_000) / 100).toFixed(2)} MB`;
 }
 
-/** Remaining export time, rounded so it does not flicker between updates. */
-export function formatTimeLeft(seconds: number): string {
-  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
-  if (safe < 1) return "Almost done";
-  if (safe < 60) return `${Math.round(safe)} s left`;
-  return `${Math.round(safe / 60)} min left`;
+/** Both the queue and inspector show the likely size, including for Quality. */
+export function formatEstimatedSize(bytes: number, limited: boolean): string {
+  return `~${limited ? formatSizeUnderLimit(bytes) : formatBytes(bytes)}`;
 }
 
-/** Round Quality estimates up, promoting rounded values at unit boundaries. */
-export function formatBytesMax(maxBytes: number): string {
-  const safe = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
-  if (safe < 1_000) return `Up to ${Math.ceil(safe)} B`;
-
-  for (const [unit, scale] of [["KB", 1_000], ["MB", 1_000_000]] as const) {
-    const whole = Math.ceil(safe / scale);
-    if (whole >= 1_000) continue;
-    const tenths = Math.ceil(safe / (scale / 10));
-    const value = tenths < 100 ? (tenths / 10).toFixed(1) : whole;
-    return `Up to ${value} ${unit}`;
+/** Compare against the same length of source, including for trimmed exports. */
+export function largeExportWarning(media: MediaInfo, estimate: ExportEstimate): string | null {
+  const { estimatedBytes, durationSeconds } = estimate;
+  const sourceBytes = media.sizeBytes > 0 && media.durationSeconds > 0
+    ? media.sizeBytes * durationSeconds / media.durationSeconds
+    : (media.bitrate ?? 0) * durationSeconds / 8;
+  const growth = sourceBytes > 0 ? estimatedBytes / sourceBytes : null;
+  if (growth && (growth > 5 || (estimatedBytes >= 1e9 && growth >= 2))) {
+    return `About ${Math.round(growth)}× the source size.`;
   }
-  return `Up to ${(Math.ceil(safe / 10_000_000) / 100).toFixed(2)} GB`;
+  return !growth && estimatedBytes >= 1e9 ? "Large export. Check free space." : null;
+}
+
+/** An early sub-second ETA is unreliable, especially during the first pass. */
+export function formatTimeLeft(seconds: number, percent: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 1) return percent >= 90 ? "Almost done" : "";
+  if (seconds < 60) return `${Math.round(seconds)} s left`;
+  return `${Math.round(seconds / 60)} min left`;
 }
 
 /**
@@ -220,16 +224,6 @@ export function formatFps(rational: Rational): string {
     return `${rounded} fps`;
   }
   return `${val.toFixed(2).replace(/\.?0+$/, "")} fps`;
-}
-
-/** Precise clip length for the timeline: "12.05 s", "2:39.68". */
-export function formatClipLength(sec: number): string {
-  const hundredths = Math.round(
-    (Number.isFinite(sec) && sec > 0 ? sec : 0) * 100
-  );
-  if (hundredths < 6_000) return `${(hundredths / 100).toFixed(2)} s`;
-  const whole = formatDurationCompactClock(Math.floor(hundredths / 100));
-  return `${whole}.${pad2(hundredths % 100)}`;
 }
 
 export function formatDurationShort(sec: number): string {
@@ -954,7 +948,8 @@ export function describeFix(
 /** Text above the fixes for an export that is soft or doesn't fit. */
 export function describeSizeWarning(
   estimate: ExportEstimate,
-  targetMb: number
+  targetMb: number,
+  media?: MediaInfo | null
 ): { message: string; hint: string | null } {
   const { fixes, viability, dimensions, fps, durationSeconds } = estimate;
   if (viability !== "red") {
@@ -968,7 +963,7 @@ export function describeSizeWarning(
     const soft = fixes.some((fix) => fix.resultingViability !== "green");
     return {
       message: `This clip won't fit in ${targetMb} MB at ${formatResolution(dimensions)}, ${formatFps(fps)}.`,
-      hint: soft ? "Fits, but will look soft." : null,
+      hint: soft ? "These fixes may look soft." : null,
     };
   }
 
@@ -983,14 +978,15 @@ export function describeSizeWarning(
   }
   const limit = estimate.smallestLimitMb;
   const length = estimate.longestFittingSeconds;
+  const rate = rationalToNumber(media?.video.rFrameRate ?? fps) || 60;
+  const duration = media ? getClipDuration(media) : durationSeconds;
   const options = [
-    length && `keep ${formatDurationCompactClock(length)} or less`,
-    limit && `raise the limit to ${limit} MB`,
+    length && `trim to ${formatTimecode(length, rate, duration)}`,
+    limit && limit !== estimate.sameSettingsLimitMb && `use ${limit} MB`,
   ].filter(Boolean);
-  const hint = options.join(", or ");
   return {
     message,
-    hint: hint ? `${hint[0].toUpperCase()}${hint.slice(1)}.` : null,
+    hint: options.length ? `With other changes, ${options.join(" or ")}.` : null,
   };
 }
 
@@ -1160,7 +1156,7 @@ export function describeQueueItem(view: QueueItemView): string[] {
   } else if ("fitToSize" in settings.rateControl) {
     rate = `Up to ${settings.rateControl.fitToSize.targetMb} MB`;
   } else if ("targetBitrate" in settings.rateControl) {
-    rate = formatBitrate(settings.rateControl.targetBitrate.videoKbps * 1000);
+    rate = formatVideoBitrate(settings.rateControl.targetBitrate.videoKbps);
   } else {
     rate = {
       low: "Low quality",

@@ -394,7 +394,7 @@ fn choose_encoder(
     hdr: bool,
     mode: RateControl,
     source: SourceMatch,
-) -> Result<String> {
+) -> Result<(String, Option<&'static str>)> {
     let cpu = s.codec.software_encoder();
     let prores = s.codec == VideoCodec::ProRes;
     let (hardware, needs_quality) = match mode {
@@ -412,12 +412,21 @@ fn choose_encoder(
                 && (!hdr || prores || info.main10)
                 && (!needs_quality || info.quality)
             {
-                return Ok(name);
+                return Ok((name, None));
             }
         }
     }
     if caps.supports(cpu) {
-        Ok(cpu.into())
+        let reason = if !s.hardware_acceleration {
+            "Hardware acceleration off"
+        } else if hardware {
+            "No compatible hardware encoder"
+        } else if matches!(mode, RateControl::FitToSize { .. }) {
+            "Best quality"
+        } else {
+            "Match source quality"
+        };
+        Ok((cpu.into(), Some(reason)))
     } else {
         Err(CutdownError::new(format!(
             "No working {} encoder is available. Try another codec or FFmpeg build.",
@@ -578,7 +587,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         roomy: duration >= MATCH_HARDWARE_SECONDS
             && source_cap.is_some_and(|cap| !may_outgrow(QualityStop::Balanced, cap)),
     };
-    let encoder = choose_encoder(s, caps, preserve_hdr, mode, source_match)?;
+    let (encoder, cpu_reason) = choose_encoder(s, caps, preserve_hdr, mode, source_match)?;
     let device = caps.encoders[&encoder].device.clone();
     let bpp = target.map(|_| remaining as f64 * 8.0 / duration / moving);
     let estimate = ExportEstimate {
@@ -586,7 +595,9 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         fps,
         duration_seconds: duration,
         encoder,
+        cpu_reason: cpu_reason.map(str::to_owned),
         video_bps: None,
+        estimated_video_bps: 0,
         max_video_bps: None,
         audio_bps: audio.iter().map(|a| a.bps).collect(),
         overhead_bytes,
@@ -599,6 +610,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         fixes: vec![],
         longest_fitting_seconds: None,
         smallest_limit_mb: None,
+        same_settings_limit_mb: None,
         notes,
     };
     let needs_scale = crop.map_or((m.video.crop_width, m.video.crop_height), |r| {
@@ -660,6 +672,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         quality_cap: None,
         source_bytes: None,
     };
+    let mut custom_floor = 0;
     if target.is_some() {
         let two_pass = matches!(
             mode,
@@ -679,6 +692,9 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 }
                 "h264_videotoolbox" | "hevc_videotoolbox" | "libx264" => {
                     if caps.supports(s.codec.software_encoder()) {
+                        if plan.is_hardware() {
+                            plan.estimate.cpu_reason = Some("Tight size limit".into());
+                        }
                         plan.estimate.encoder = s.codec.software_encoder().into();
                         plan.passes = 2;
                     } else {
@@ -726,7 +742,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             // One pass missed the requested bitrate by up to 39%.
             plan.passes = 2;
         }
-        let (_, sharp) = bitrate_bounds(s.codec, moving);
+        // Keep the user's request for FFmpeg. Below the usable range, budget
+        // for the same floor as Fit to size, even if the encoder overshoots.
+        let (floor, sharp) = bitrate_bounds(s.codec, moving);
+        custom_floor = floor.ceil() as u64;
         if (bps as f64) < sharp {
             plan.estimate.viability = ViabilityLevel::Amber;
         }
@@ -761,6 +780,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             if may_outgrow && plan.estimate.encoder.ends_with("_videotoolbox") && caps.supports(cpu)
             {
                 plan.estimate.encoder = cpu.into();
+                plan.estimate.cpu_reason = Some("Keep within the source size".into());
                 plan.device = None;
             }
             if may_outgrow {
@@ -772,9 +792,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                 }
             }
         }
-        // Actual size depends on the footage, so show a range instead of one number.
+        // Use the typical rate for both readouts. Keep the range and the cap
+        // separate: two codecs can share a ceiling but differ in likely size.
         let (min, typical, max) = range(stop);
-        plan.estimate.estimated_bytes = total(typical);
+        plan.estimate.estimated_video_bps = typical as u64;
         plan.estimate.estimated_bytes_min = Some(total(min));
         plan.estimate.estimated_bytes_max = Some(total(max));
         plan.estimate.max_video_bps = Some(max as u64);
@@ -808,12 +829,12 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         }
     } else {
         // Bitrate modes know their rate. ProRes scales with the pixel rate.
-        let rate = plan.estimate.video_bps.map_or_else(
-            || pixels * [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize],
-            |rate| rate as f64,
+        plan.estimate.estimated_video_bps = plan.estimate.video_bps.map_or_else(
+            || (pixels * [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize]) as u64,
+            |rate| rate.max(custom_floor),
         );
-        plan.estimate.estimated_bytes = total(rate);
     }
+    plan.estimate.estimated_bytes = total(plan.estimate.estimated_video_bps as f64);
     Ok(plan)
 }
 
@@ -956,13 +977,15 @@ fn quality_range(
     let (Some(source), Some(cap)) = (source, cap) else {
         return (rate * 0.65, rate, rate * 1.45);
     };
-    let (typical, max) = if is_capped(stop) {
-        let ceiling = if stop == QualityStop::MatchSource {
-            cap.min(pixels * MATCH_MAX_BPP)
-        } else {
-            (rate * BUSY).min(cap)
-        };
+    let (typical, max) = if stop == QualityStop::MatchSource {
+        let ceiling = cap.min(pixels * MATCH_MAX_BPP);
         (rate.min(ceiling), ceiling)
+    } else if is_capped(stop) {
+        // For an easy source, scale the H.264 estimate down to its cap
+        // before applying the codec's usual saving. Keep the actual cap.
+        let reference = quality_bpp(VideoCodec::H264, stop);
+        let typical = rate.min(cap * (bpp / reference));
+        (typical, (rate * BUSY).min(cap))
     } else {
         // Even near-lossless exports stay within a few times the source.
         let multiple = if stop == QualityStop::High { 2.5 } else { 4.5 };

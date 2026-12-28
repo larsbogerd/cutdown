@@ -19,11 +19,12 @@ describe("timeline zoom", () => {
 });
 
 describe("timeline ruler", () => {
-  it("labels exact quarter seconds without padding or floating point noise", () => {
-    expect(rulerTicks(1, 1, 360, 0).map(t => t.label)).toEqual([
-      "0s", "0.25s", "0.5s", "0.75s", "1s",
+  it("uses the same frame timecode at every zoom", () => {
+    expect(rulerTicks(1, 1, 360, 0, 60).map(t => t.label)).toEqual([
+      "00:00:00", "00:00:15", "00:00:30", "00:00:45", "00:01:00",
     ]);
-    expect(rulerTicks(1, 1, 800, 0)[3].label).toBe("0.3s");
+    expect(rulerTicks(1, 1, 800, 0, 30)[3].label).toBe("00:00:09");
+    expect(rulerTicks(3600, 1, 800, 0, 60)[0].label).toBe("00:00:00:00");
   });
 
   it.each([1, 20, 125.25, maxTimelineZoom(3900, 1 / 60)])(
@@ -31,7 +32,7 @@ describe("timeline ruler", () => {
       const width = 630;
       for (const fraction of [0, 0.321, 0.99, 1]) {
         const left = width * (zoom - 1) * fraction;
-        const ticks = rulerTicks(3900, zoom, width, left);
+        const ticks = rulerTicks(3900, zoom, width, left, 60);
         expect(ticks.length).toBeLessThan(16);
         const visible = ticks.filter(t => t.left >= left && t.left <= left + width);
         expect(visible.length).toBeGreaterThanOrEqual(3);
@@ -42,7 +43,7 @@ describe("timeline ruler", () => {
   );
 
   it("does not draw a ruler before layout or without media", () => {
-    expect(rulerTicks(0, 1, 630, 0)).toEqual([]);
-    expect(rulerTicks(3900, 1, 0, 0)).toEqual([]);
+    expect(rulerTicks(0, 1, 630, 0, 60)).toEqual([]);
+    expect(rulerTicks(3900, 1, 0, 0, 60)).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQueueTimecodes } from "./lib/queueTimecodes";
 import { maxTimelineZoom } from "./lib/timeline";
 import { resolvePlaybackStart } from "./lib/playback";
 import { playExportSound } from "./lib/exportSound";
@@ -367,7 +368,7 @@ export default function App() {
   const lastShortcutDispatchRef = useRef<{ action: MenuAction; at: number } | null>(
     null
   );
-  const [estimate, setEstimate] = useState<ExportEstimate | null>(null);
+  const [lastEstimate, setEstimate] = useState<ExportEstimate | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
   // What the export would be without a custom bitrate. It outlives edits, so that
   // the Bitrate field doesn't go blank between two estimates.
@@ -388,6 +389,8 @@ export default function App() {
   const baselineMbps =
     lastAuto && lastAuto.media === media ? estimatedMbps(lastAuto.estimate) : null;
   const [estimating, setEstimating] = useState(false);
+  // Only the readout can reuse a previous result. Advice must match the edit.
+  const estimate = estimating ? null : lastEstimate;
   const [outputFolder, setOutputFolder] = useState("");
   const [outputFileStem, setOutputFileStem] = useState("");
   // Where the clip would go when it was opened. Null until that is known.
@@ -414,6 +417,7 @@ export default function App() {
   // Batch queue state
   const [queueExpanded, setQueueExpanded] = useState(false);
   const [queueItems, setQueueItems] = useState<QueueItemView[]>([]);
+  const timedQueueItems = useQueueTimecodes(queueItems, media, queueExpanded);
   const [queueRunning, setQueueRunning] = useState(false);
   const [editingQueueItemId, setEditingQueueItemId] = useState<number | null>(
     null
@@ -915,9 +919,9 @@ export default function App() {
 
   // Invalidate advice before the next paint, including during the debounce.
   useLayoutEffect(() => {
-    setEstimate(null);
     setEstimateError(null);
     if (!media || !ffmpegStatus?.available) {
+      setEstimate(null);
       setEstimating(false);
       return;
     }
@@ -934,6 +938,7 @@ export default function App() {
         }
       } catch (err) {
         if (cancelled) return;
+        setEstimate(null);
         setEstimateError(normalizeCutdownError(err).summary);
         if (autoSettings === settings) setLastAuto(null);
       } finally {
@@ -1733,41 +1738,23 @@ export default function App() {
       name,
       settings: createBatchTemplate(settings, media, baseResolutionRef.current),
     };
-    try {
-      const updated = await saveCustomPreset(cleanPreset);
-      if (Array.isArray(updated)) {
-        setCustomPresets(updated);
-      } else {
-        setCustomPresets((prev) => [
-          ...prev.filter((p) => p.name !== name),
-          cleanPreset,
-        ]);
-      }
-      setActivePreset({ name, builtIn: false });
-    } catch (err) {
-      setAppError(normalizeCutdownError(err).summary);
-    }
+    const updated = await saveCustomPreset(cleanPreset);
+    setCustomPresets((prev) => updated ?? [
+      ...prev.filter((p) => p.name !== name),
+      cleanPreset,
+    ]);
+    if (settingsRef.current === settings) setActivePreset({ name, builtIn: false });
   };
 
   const handleDeletePreset = async (name: string) => {
-    try {
-      const updated = await deleteCustomPreset(name);
-      if (Array.isArray(updated)) {
-        setCustomPresets(updated);
-      } else {
-        setCustomPresets((prev) => prev.filter((p) => p.name !== name));
-      }
-      if (activePreset?.name === name && !activePreset.builtIn) {
-        setActivePreset(null);
-      }
-    } catch (err) {
-      setAppError(normalizeCutdownError(err).summary);
-    }
+    const updated = await deleteCustomPreset(name);
+    setCustomPresets((prev) => updated ?? prev.filter((p) => p.name !== name));
+    setActivePreset((prev) => prev?.name === name && !prev.builtIn ? null : prev);
   };
 
   const handleApplyFix = (fix: ViabilityFix) => {
     if (!media || settings !== settingsRef.current) return;
-    if (!autoEstimate?.fixes.includes(fix)) return;
+    if (!("fitToSize" in settings.rateControl) || !(estimate ?? autoEstimate)?.fixes.includes(fix)) return;
     const prev = settings;
     // One update for all changes, so one Undo step takes them all back.
     const next = matchSourceFormat(
@@ -2341,7 +2328,7 @@ export default function App() {
           <div className="relative flex-1 min-h-0 flex overflow-hidden">
             {queueExpanded && (
               <BatchQueuePanel
-                items={queueItems}
+                items={timedQueueItems}
                 running={queueRunning}
                 editingItemId={editingQueueItemId}
                 editingItemUnsaved={itemUnsaved}
@@ -2518,7 +2505,7 @@ export default function App() {
           media={media}
           settings={settings}
           rateMemory={rateMemory}
-          estimate={estimate}
+          estimate={lastEstimate}
           autoEstimate={autoEstimate}
           baselineMbps={baselineMbps}
           estimateError={estimateError}
@@ -2544,8 +2531,8 @@ export default function App() {
           onCustomResolutionCommit={handleCustomResolutionCommit}
           onToggleAspectRatioLock={() => setAspectRatioLocked((v) => !v)}
           onSelectPreset={handleSelectPreset}
-          onSavePreset={(name) => void handleSavePreset(name)}
-          onDeletePreset={(name) => void handleDeletePreset(name)}
+          onSavePreset={handleSavePreset}
+          onDeletePreset={handleDeletePreset}
           onApplyFix={handleApplyFix}
           onToggleSoloAudio={(idx) =>
             setSoloAudioTrackIndex((prev) => (prev === idx ? null : idx))
@@ -2590,6 +2577,8 @@ export default function App() {
       <SplitConfirmModal
         open={splitModalOpen}
         splitTime={pendingSplitTime}
+        fps={1 / frameDuration}
+        duration={clipDuration}
         trimIn={trimIn}
         trimOut={trimOut}
         outputStem={

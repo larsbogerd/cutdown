@@ -331,6 +331,190 @@ describe("Preset menu", () => {
   });
 });
 
+describe("Saving and deleting presets", () => {
+  const name = () => labelled<HTMLInputElement>("Preset name");
+  const enterName = (value: string) => setValue(name(), value, "input");
+  const openForm = (onSavePreset: InspectorProps["onSavePreset"]) => {
+    mount({ quality: "balanced" }, {
+      builtInPresets: [preset("Everyday sharing")],
+      customPresets: [preset("Mine")],
+      onSavePreset,
+    });
+    click(labelled("Save these settings as a preset"));
+  };
+  const submit = (text: string) => act(async () => { button(text).click(); });
+
+  it("keeps the typed name and shows validation and save errors in the form", async () => {
+    const save = vi.fn().mockRejectedValueOnce({ kind: "other", summary: "Disk full." })
+      .mockResolvedValueOnce([]);
+    openForm(save);
+    enterName(" Everyday sharing ");
+    await submit("Save");
+    expect(save).not.toHaveBeenCalled();
+    expect(name().value).toBe(" Everyday sharing ");
+    expect(find("form [role=alert]")?.textContent).toContain("built in");
+    enterName("  New name  ");
+    expect(find("form [role=alert]")).toBeNull();
+    await submit("Save");
+    expect(name().value).toBe("  New name  ");
+    expect(save).toHaveBeenLastCalledWith("New name");
+    expect(find("form [role=alert]")?.textContent).toBe("Disk full.");
+    await submit("Save");
+    expect(find("form")).toBeNull();
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks before replacing a custom preset and cancels confirmation on edits", async () => {
+    const save = vi.fn();
+    openForm(save);
+    enterName(" Mine ");
+    await submit("Save");
+    expect(save).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Overwrite this preset?");
+    click(labelled("Cancel"));
+    expect(name().value).toBe(" Mine ");
+    await submit("Save");
+    enterName("Another");
+    expect(button("Overwrite")).toBeUndefined();
+    enterName("Mine");
+    await submit("Save");
+    await submit("Overwrite");
+    expect(save).toHaveBeenCalledExactlyOnceWith("Mine");
+    expect(find("form")).toBeNull();
+  });
+
+  it("confirms deletion by name and keeps a failed deletion retryable", async () => {
+    const remove = vi.fn().mockRejectedValueOnce(new Error("File locked."));
+    mount({ quality: "balanced" }, {
+      customPresets: [preset("Mine")],
+      activePreset: { name: "Mine", builtIn: false },
+      onDeletePreset: remove,
+    });
+    const trash = () => click(find("[aria-label^=Delete]")!);
+    trash();
+    expect(host.textContent).toContain("Delete “Mine”?");
+    click(labelled("Cancel"));
+    expect(remove).not.toHaveBeenCalled();
+    trash();
+    await submit("Delete");
+    expect(remove).toHaveBeenCalledExactlyOnceWith("Mine");
+    expect(find("form [role=alert]")?.textContent).toBe("File locked.");
+    await submit("Delete");
+    expect(find("form")).toBeNull();
+  });
+});
+
+describe("Export readout", () => {
+  it("reports the likely size and keeps the full range in the tooltip", () => {
+    const estimate = {
+      ...autoEstimate, estimatedBytes: 44_300_000,
+      estimatedBytesMin: 6_000_000, estimatedBytesMax: 133_000_000,
+    };
+    mount({ quality: "balanced" }, { estimate });
+    const footer = labelled("Export");
+    expect(footer.textContent).toContain("~44.3 MB");
+    expect(footer.textContent).not.toContain("Up to 133 MB");
+    expect(footer.querySelector("[title*=range]")?.getAttribute("title")).toContain("133.0 MB");
+  });
+
+  it("distinguishes an unreachable request from a soft but usable bitrate", () => {
+    const estimate = {
+      ...autoEstimate, videoBps: 100_000, estimatedVideoBps: 622_080,
+      viability: "amber" as const, estimatedBytes: 7_150_592,
+    };
+    mount(customRate(100), { estimate });
+    expect(field().value).toBe("0.1");
+    expect(slider().getAttribute("aria-valuetext")).toBe("0.1 Mbps");
+    expect(host.textContent).toContain("Below the encoder");
+    expect(host.textContent).toContain("0.623 Mbps");
+    expect(host.textContent).not.toContain("May look soft");
+    expect(labelled("Export").textContent).toContain("~7.2 MB");
+    expect(button("Export").disabled).toBe(false);
+    type(field(), "2");
+    mount(customRate(2000), { estimate: { ...estimate, estimatedVideoBps: 2_000_000 } });
+    expect(host.textContent).toContain("May look soft");
+    expect(host.textContent).not.toContain("Below the encoder");
+  });
+
+  it("labels CPU exports with the selected encoder and the planner's reason", () => {
+    mount({ quality: "matchSource" }, {
+      estimate: { ...autoEstimate, encoder: "libx264", cpuReason: "Match source quality" },
+    });
+    expect(find('[title="Match source quality"]')?.textContent).toBe("CPU (x264)");
+    expect(host.textContent).not.toContain("Using CPU for this size");
+  });
+
+  it("offers a verified fix directly from a blocked estimate without the slider baseline", () => {
+    const fix = {
+      changes: [{ resolution: { width: 1280, height: 720 } }],
+      resultingViability: "amber", slower: false,
+    } as const;
+    const onApplyFix = vi.fn();
+    const estimate: ExportEstimate = {
+      ...autoEstimate, viability: "red", targetBytes: 10_000_000,
+      fixes: [{ ...fix, changes: [...fix.changes] }],
+    };
+    mount({ fitToSize: { targetMb: 10, maxQuality: false } }, {
+      estimate, autoEstimate: null, onApplyFix,
+    });
+    const footer = labelled("Export");
+    expect(footer.textContent).toContain("won't fit in 10 MB");
+    expect(footer.textContent).toContain("These fixes may look soft.");
+    expect(footer.textContent).not.toContain("Fits, but");
+    expect(button("Export").disabled).toBe(true);
+    const apply = [...footer.querySelectorAll("button")].find((b) =>
+      b.textContent?.startsWith("Use 720p"));
+    click(apply!);
+    expect(onApplyFix).toHaveBeenCalledExactlyOnceWith(fix);
+  });
+
+  it("uses the verified limit for the current settings when no picture fix fits", () => {
+    const estimate: ExportEstimate = {
+      ...autoEstimate, durationSeconds: 600, viability: "red", targetBytes: 10_000_000,
+      smallestLimitMb: 14, sameSettingsLimitMb: 87, longestFittingSeconds: 446,
+    };
+    const rate = { fitToSize: { targetMb: 10, maxQuality: true } };
+    mount(rate, { estimate });
+    const action = "Use 87 MB with these settings";
+    expect(labelled("Export").textContent).toContain("too long for 10 MB");
+    mount(rate, { estimate, estimating: true, autoEstimate: null });
+    expect(button(action).disabled).toBe(true);
+    mount(rate, { estimate });
+    click(button(action));
+    expect(seen.settings.rateControl).toEqual({ fitToSize: { targetMb: 87, maxQuality: true } });
+  });
+
+  it("flags a large ProRes expansion and labels only enlarging options", () => {
+    mount({ quality: "balanced" }, {
+      settings: { ...createDefaultSettings(), codec: "proRes", container: "mov" },
+      media: { ...media, sizeBytes: 137_000_000 },
+      estimate: { ...autoEstimate, estimatedBytes: 3_360_000_000 },
+    });
+    expect(labelled("Export").textContent).toContain("~3.36 GB");
+    expect(labelled("Export").textContent).toContain("25× the source size");
+    const options = labelled<HTMLSelectElement>("Resolution").options;
+    const enlarged = [...options].filter((o) => o.textContent?.includes("(enlarges)"));
+    expect(enlarged.map((o) => o.value)).toEqual(["2160", "1440"]);
+  });
+
+  it("names WebM audio Opus", () => {
+    const track = { audioIndex: 0, displayLabel: "Track 1 (Opus, stereo)", bitrate: null };
+    mount({ quality: "balanced" }, {
+      settings: { ...createDefaultSettings(), codec: "vp9", container: "webm" },
+      media: { ...media, audioTracks: [track as MediaInfo["audioTracks"][number]] },
+    });
+    expect(labelled("Export").textContent).toContain("Opus");
+    expect(host.textContent).not.toContain("OPUS");
+  });
+
+  it("omits a sub-second ETA at 37 percent", () => {
+    const progress = { percent: 37, etaSeconds: 0.1 } as InspectorProps["exportProgress"];
+    mount(fit100, { exporting: true, exportProgress: progress });
+    expect(host.textContent).toContain("Exporting 37%");
+    expect(host.textContent).not.toContain("Almost done");
+  });
+});
+
 describe("Remove audio", () => {
   const clip = {
     ...media,

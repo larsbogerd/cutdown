@@ -58,7 +58,7 @@ export function automaticSettings(
 
 /** The video bitrate of an estimate, rounded the way the Bitrate field shows it. */
 export function estimatedMbps(estimate: ExportEstimate): number | null {
-  const bps = estimate.videoBps || estimate.maxVideoBps;
+  const bps = estimate.estimatedVideoBps || estimate.videoBps || estimate.maxVideoBps;
   if (!bps) return null;
   const step = bps >= 1_000_000 ? 100_000 : 10_000;
   return (Math.max(1, Math.round(bps / step)) * step) / 1_000_000;

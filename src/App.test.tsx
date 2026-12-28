@@ -28,6 +28,7 @@ const backend = vi.hoisted(() => ({
   probeClip: vi.fn(),
   preparePreview: vi.fn(),
   estimateExport: vi.fn(),
+  saveCustomPreset: vi.fn(),
   clipThumbnail: vi.fn(),
   ffmpegStatus: { available: true },
 }));
@@ -440,4 +441,114 @@ describe("opening a queue item", () => {
     await click("Edit part2.mp4");
     expect(backend.preparePreview).toHaveBeenCalledTimes(2);
   });
+});
+
+describe("Export estimates", () => {
+  const waitForEstimate = () => act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  });
+  const result = {
+    dimensions: { width: 1920, height: 1080 }, fps: { num: 60, den: 1 },
+    encoder: "libx264", durationSeconds: 10, estimatedBytes: 44_300_000,
+    estimatedBytesMin: 5_000_000, estimatedBytesMax: 45_000_000,
+    estimatedVideoBps: 35_440_000, viability: "green", notes: [], fixes: [],
+  };
+  const footer = () => host.querySelector("section[aria-label=Export]")!;
+
+  it("keeps the previous size and encoder dimmed through the debounce and IPC request", async () => {
+    backend.estimateExport.mockResolvedValue(result);
+    const item = { ...queued(1), estimatedBytes: result.estimatedBytes };
+    await open(item);
+    await waitForEstimate();
+    expect(host.querySelector("li")?.textContent).toContain("Waiting, ~44.3 MB");
+    expect(footer().textContent).toContain("~44.3 MB");
+    let finish!: (value: typeof result) => void;
+    backend.estimateExport.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await setEnd("0:28");
+    const checkPending = () => {
+      expect(footer().textContent).not.toContain("Estimating");
+      expect(footer().querySelector(".opacity-50")?.textContent).toBe("~44.3 MB");
+      expect(host.querySelector("[title=libx264].opacity-50")?.textContent).toBe("CPU (x264)");
+    };
+    checkPending();
+    await waitForEstimate();
+    checkPending();
+    await act(async () => finish({ ...result, encoder: "h264_videotoolbox", estimatedBytes: 35_440_000 }));
+    expect(footer().textContent).toContain("~35.4 MB");
+    expect(footer().querySelector(".opacity-50")).toBeNull();
+    expect(host.textContent).toContain("Apple Media Engine");
+    backend.estimateExport.mockRejectedValueOnce("Estimate failed.");
+    await setEnd("0:26");
+    await waitForEstimate();
+    expect(footer().textContent).toContain("Estimate failed.");
+    expect(footer().textContent).not.toContain("~35.4 MB");
+    expect(host.textContent).not.toContain("Apple Media Engine");
+  });
+
+  it("applies a verified fix directly after choosing Fit under 10 MB", async () => {
+    await open(queued(1));
+    backend.estimateExport.mockResolvedValue({
+      ...result, viability: "red", targetBytes: 10_000_000,
+      fixes: [{
+        changes: [{ codec: "hevc" }, { resolution: { width: 1280, height: 720 } }],
+        resultingViability: "green", slower: false,
+      }],
+    });
+    const presets = host.querySelector<HTMLSelectElement>("[aria-label=Preset]")!;
+    act(() => {
+      presets.value = "builtIn:Fit under 10 MB";
+      presets.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await waitForEstimate();
+    const fix = [...footer().querySelectorAll("button")].find((b) =>
+      b.textContent?.startsWith("Use HEVC at 720p"));
+    expect(button("Export").disabled).toBe(true);
+    backend.estimateExport.mockResolvedValue({
+      ...result, dimensions: { width: 1280, height: 720 },
+      estimatedBytes: 9_975_000, targetBytes: 10_000_000,
+    });
+    act(() => fix!.click());
+    expect(fix!.disabled).toBe(true);
+    expect(host.querySelector<HTMLSelectElement>("[aria-label=Codec]")?.value).toBe("hevc");
+    expect(host.querySelector<HTMLSelectElement>("[aria-label=Resolution]")?.value).toBe("720");
+    await waitForEstimate();
+    expect(footer().textContent).toContain("~9.97 MB");
+    expect(footer().textContent).not.toContain("Use HEVC at 720p");
+  });
+});
+
+it("keeps a failed preset save in the form without a global banner", async () => {
+  backend.saveCustomPreset.mockRejectedValueOnce("Presets are read-only.");
+  await open(queued(1));
+  await click("Save these settings as a preset");
+  const name = host.querySelector<HTMLInputElement>("[aria-label='Preset name']")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "My preset");
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click("Save");
+  expect(name.isConnected).toBe(true);
+  expect(name.value).toBe("My preset");
+  expect(host.querySelector("form [role=alert]")?.textContent).toBe("Presets are read-only.");
+  expect(host.textContent?.match(/Presets are read-only/g)).toHaveLength(1);
+});
+
+it("uses the source's frame rate and hours for the editor, split and queue", async () => {
+  backend.probeClip.mockResolvedValue({ ...media, durationSeconds: 3600 });
+  const row = queued(1);
+  row.item.settings.trimIn = 20.55;
+  row.item.settings.fps = { custom: { num: 24, den: 1 } };
+  row.durationSeconds = 9.45;
+  await open(row);
+  expect(button("Edit part1.mp4").textContent).toContain("00:00:20:33 to 00:00:30:00");
+  expect(button("Edit part1.mp4").textContent).toContain("00:00:09:27");
+  expect(host.querySelector<HTMLInputElement>("[aria-label='Start time']")?.value).toBe("00:00:20:33");
+  expect(host.querySelector<HTMLInputElement>("[aria-label='End time']")?.value).toBe("00:00:30:00");
+  await click("Forward 1 second");
+  expect(host.querySelector("[aria-label='Playhead position']")?.textContent).toBe("00:00:21:33");
+  await click("Split");
+  expect(dialog()!.textContent).toContain("Split at 00:00:21:33");
+  expect(dialog()!.textContent).toContain("00:00:20:33 to 00:00:21:33");
+  expect(dialog()!.textContent).toContain("00:00:08:27");
+  expect(dialog()!.textContent).not.toContain("21.550");
 });

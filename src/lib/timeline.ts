@@ -1,4 +1,4 @@
-import { formatDurationCompactClock } from "./format";
+import { formatTimecode } from "./format";
 
 // Keep at most 100 frames in view at full zoom, even on a narrow timeline.
 export function maxTimelineZoom(duration: number, frameDuration: number): number {
@@ -18,11 +18,11 @@ const STEPS_MS = [
   1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000, 900000, 1800000,
 ];
 
-export function rulerTicks(duration: number, zoom: number, viewportWidth: number, leftPx: number) {
+export function rulerTicks(duration: number, zoom: number, viewportWidth: number, leftPx: number, fps: number) {
   if (duration <= 0 || viewportWidth <= 0) return [];
   const trackWidth = viewportWidth * zoom;
   const msPerPx = duration * 1000 / trackWidth;
-  const minStep = MIN_TICK_PX * msPerPx;
+  const minStep = Math.max(MIN_TICK_PX * msPerPx, 1000 / fps);
   const step = STEPS_MS.find((s) => s >= minStep) ?? Math.ceil(minStep / 1800000) * 1800000;
 
   // One extra tick on each side keeps labels visible while scrolling. Integer
@@ -37,7 +37,7 @@ export function rulerTicks(duration: number, zoom: number, viewportWidth: number
       time,
       left,
       alignEnd: trackWidth - left < MIN_TICK_PX / 2,
-      label: step < 1000 ? `${time}s` : formatDurationCompactClock(time),
+      label: formatTimecode(time, fps, duration),
     });
   }
   return ticks;

@@ -1,11 +1,13 @@
 import { useState } from "react";
 import type { ContainerFormat } from "../types/ipc";
-import { formatClipLength, formatTimecode } from "../lib/format";
+import { formatTimecode } from "../lib/format";
 import { Button, CheckField, Dialog, FileName } from "./controls";
 
 interface SplitConfirmModalProps {
   open: boolean;
   splitTime: number;
+  fps: number;
+  duration: number;
   trimIn: number;
   trimOut: number;
   outputStem: string;
@@ -20,6 +22,8 @@ export function SplitConfirmModal({ open, ...props }: SplitConfirmModalProps) {
 
 function SplitDialog({
   splitTime,
+  fps,
+  duration,
   trimIn,
   trimOut,
   outputStem,
@@ -28,6 +32,7 @@ function SplitDialog({
   onConfirm,
 }: Omit<SplitConfirmModalProps, "open">) {
   const [dontAskAgain, setDontAskAgain] = useState(false);
+  const timecode = (seconds: number) => formatTimecode(seconds, fps, duration);
   const stem = outputStem.trim() || "clip";
   const parts = [
     { name: `${stem}_part1.${container}`, from: trimIn, to: splitTime },
@@ -36,7 +41,7 @@ function SplitDialog({
 
   return (
     <Dialog
-      title={`Split at ${formatTimecode(splitTime)}`}
+      title={`Split at ${timecode(splitTime)}`}
       className="w-105"
       onClose={onCancel}
     >
@@ -55,10 +60,10 @@ function SplitDialog({
                 <FileName name={part.name} className="font-medium" />
                 <span className="flex gap-3 text-ink-2">
                   <span>
-                    {formatTimecode(part.from)} to {formatTimecode(part.to)}
+                    {timecode(part.from)} to {timecode(part.to)}
                   </span>
                   <span>
-                    {formatClipLength(Math.max(0, part.to - part.from))}
+                    {timecode(part.to - part.from)}
                   </span>
                 </span>
               </li>

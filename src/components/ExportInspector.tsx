@@ -35,7 +35,7 @@ import {
   fileTypeLabel,
   formatBitrate,
   formatBytes,
-  formatBytesMax,
+  formatEstimatedSize,
   formatBytesRange,
   formatDurationShort,
   formatFps,
@@ -43,6 +43,7 @@ import {
   formatTimeLeft,
   isHardwareEncoder,
   isOverSizeLimit,
+  largeExportWarning,
   matchSourceFormat,
   rationalToNumber,
   resolveSelectedAudioIndices,
@@ -51,6 +52,8 @@ import {
   snapEvenRound,
   sourceFormat,
 } from "../lib/format";
+import { customBitrateWarning } from "../lib/bitrateScale";
+import { normalizeCutdownError } from "../lib/ipc";
 import { MATCH_SOURCE_PRESET } from "../lib/clipActions";
 import { rememberedRate, type RateMemory } from "../lib/rateMemory";
 import { BitrateControl } from "./BitrateControl";
@@ -71,6 +74,7 @@ interface ExportInspectorProps {
   media: MediaInfo | null;
   settings: ExportSettings;
   rateMemory: RateMemory;
+  /** Last successful estimate for this clip. Display only while estimating. */
   estimate: ExportEstimate | null;
   /**
    * The same export set by Quality or Fit to size. Differs from `estimate` for a
@@ -108,8 +112,8 @@ interface ExportInspectorProps {
   ) => void;
   onToggleAspectRatioLock: () => void;
   onSelectPreset: (preset: Preset, builtIn: boolean) => void;
-  onSavePreset: (name: string) => void;
-  onDeletePreset: (name: string) => void;
+  onSavePreset: (name: string) => Promise<void>;
+  onDeletePreset: (name: string) => Promise<void>;
   onApplyFix: (fix: ViabilityFix) => void;
   onToggleSoloAudio: (audioIndex: number) => void;
   onOutputFileStemChange: (stem: string) => void;
@@ -180,7 +184,7 @@ export function ExportInspector({
   media,
   settings,
   rateMemory,
-  estimate,
+  estimate: displayed,
   autoEstimate,
   baselineMbps,
   estimateError,
@@ -219,8 +223,11 @@ export function ExportInspector({
   onRevealOutput,
   onOpenLog,
 }: ExportInspectorProps) {
-  const [savingPreset, setSavingPreset] = useState(false);
+  const estimate = estimating ? null : displayed;
+  const [presetAction, setPresetAction] = useState<"save" | "overwrite" | "delete" | null>(null);
   const [presetDraftName, setPresetDraftName] = useState("");
+  const [presetError, setPresetError] = useState<string | null>(null);
+  const [presetBusy, setPresetBusy] = useState(false);
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
   const [customSizeSelected, setCustomSizeSelected] = useState(false);
 
@@ -237,6 +244,38 @@ export function ExportInspector({
     { label: "Saved", builtIn: false, presets: customPresets },
   ];
   const activePresetName = activePreset?.name;
+
+  const editPreset = (action: "save" | "delete" | null, name = "") => {
+    setPresetAction(action);
+    setPresetDraftName(name);
+    setPresetError(null);
+  };
+  const submitPreset = async () => {
+    const name = presetDraftName.trim();
+    if (!name || presetBusy) return;
+    if (presetAction === "save") {
+      // A legacy custom preset may share a name with a newer built-in.
+      if (customPresets.some((p) => p.name === name)) {
+        setPresetAction("overwrite");
+        return;
+      }
+      if (builtInPresets.some((p) => p.name === name)) {
+        setPresetError("That name is built in. Choose another.");
+        return;
+      }
+    }
+    setPresetBusy(true);
+    setPresetError(null);
+    try {
+      if (presetAction === "delete") await onDeletePreset(name);
+      else await onSavePreset(name);
+      editPreset(null);
+    } catch (error) {
+      setPresetError(normalizeCutdownError(error).summary);
+    } finally {
+      setPresetBusy(false);
+    }
+  };
   const unavailable = (candidate: ExportSettings) =>
     codecUnavailableReason(candidate, capabilities, media);
 
@@ -326,7 +365,10 @@ export function ExportInspector({
   // WebM audio is Opus, which has no 44.1 kHz.
   const isWebm = settings.container === "webm";
 
-  const isRedBlocked = isOverSizeLimit(settings, estimate);
+  const isRedBlocked = isOverSizeLimit(settings, estimate ?? autoEstimate);
+  const growthWarning = media && displayed && displayed.viability !== "red"
+    ? largeExportWarning(media, displayed)
+    : null;
   const formatUnavailable = !!unavailable(settings);
 
   const canExport =
@@ -355,6 +397,15 @@ export function ExportInspector({
     (customKbps !== null && rateMemory.auto === "fitToSize");
   const fitOverridden = fitShown && customKbps !== null;
   const fit = rateMemory.fit;
+  const fitAdvice = fitOverridden ? autoEstimate : estimate ?? autoEstimate;
+  // A stale warning can stay visible, but its fixes must never be actionable.
+  const blocked = isRedBlocked
+    ? fitAdvice
+    : estimating && displayed?.viability === "red" ? displayed : null;
+  const higherLimit = blocked?.sameSettingsLimitMb;
+  const bitrateWarning = customKbps !== null && media && estimate
+    ? customBitrateWarning(customKbps, estimate)
+    : null;
 
   const visibleNotes = (from: ExportEstimate | null) =>
     (from?.notes ?? []).filter((note) => note !== matched.note);
@@ -369,10 +420,10 @@ export function ExportInspector({
         );
 
   const estimateTitle =
-    estimate?.estimatedBytesMin != null && estimate.estimatedBytesMax != null
-      ? `Typical ~${formatBytes(estimate.estimatedBytes)} (range ${formatBytesRange(
-          estimate.estimatedBytesMin,
-          estimate.estimatedBytesMax
+    displayed?.estimatedBytesMin != null && displayed.estimatedBytesMax != null
+      ? `Typical ~${formatBytes(displayed.estimatedBytes)} (range ${formatBytesRange(
+          displayed.estimatedBytesMin,
+          displayed.estimatedBytesMax
         )}), depending on the footage`
       : undefined;
 
@@ -415,11 +466,11 @@ export function ExportInspector({
       : matchedFpsPresetId;
 
   const audioCount = media?.audioTracks.length ?? 0;
-  const outputSize = estimate?.dimensions ?? activeSourceDisplay;
+  const outputSize = displayed?.dimensions ?? activeSourceDisplay;
   const outputDetails = media
     ? [
         `${outputSize.width}×${outputSize.height}`,
-        formatFps(estimate?.fps ?? media.video.rFrameRate),
+        formatFps(displayed?.fps ?? media.video.rFrameRate),
         codecDisplayName(settings.codec),
         audioCount > 0 &&
           (audioMuted || selectedTrackIndices.length === 0
@@ -490,13 +541,11 @@ export function ExportInspector({
     onSettingsChange({ ...settings, fps: { custom: preset.rational } });
   };
 
-  // Hardware encoders overshoot tight limits and can't cap their quality mode, so
-  // the planner may pick the CPU. VP9 always uses it, whatever the size.
   const hardwareUnused =
     settings.hardwareAcceleration &&
     settings.codec !== "vp9" &&
-    estimate !== null &&
-    !isHardwareEncoder(estimate.encoder);
+    displayed !== null &&
+    !isHardwareEncoder(displayed.encoder);
 
   return (
     <aside className="w-[360px] shrink-0 ml-0.5 flex flex-col gap-0.5 min-h-0">
@@ -505,6 +554,7 @@ export function ExportInspector({
           <Row label="Preset">
             <Select
               aria-label="Preset"
+              disabled={presetBusy}
               className="flex-1"
               value={
                 activePreset ? presetKey(activePreset.name, activePreset.builtIn) : ""
@@ -514,7 +564,10 @@ export function ExportInspector({
                   const found = (builtIn ? builtInPresets : customPresets).find(
                     (p) => presetKey(p.name, builtIn) === e.target.value
                   );
-                  if (found) return onSelectPreset(found, builtIn);
+                  if (found) {
+                    editPreset(null);
+                    return onSelectPreset(found, builtIn);
+                  }
                 }
               }}
             >
@@ -530,52 +583,71 @@ export function ExportInspector({
               <IconButton
                 label={`Delete preset "${activePresetName}"`}
                 variant="danger"
-                onClick={() => onDeletePreset(activePresetName)}
+                disabled={presetBusy}
+                onClick={() => editPreset("delete", activePresetName)}
               >
                 <Trash2 className="w-4 h-4" />
               </IconButton>
             )}
             <IconButton
               label="Save these settings as a preset"
-              pressed={savingPreset}
+              pressed={presetAction === "save" || presetAction === "overwrite"}
+              disabled={presetBusy}
               onClick={() => {
-                setPresetDraftName(
-                  activePresetName ? `${activePresetName} copy` : ""
-                );
-                setSavingPreset((v) => !v);
+                if (presetAction === "save" || presetAction === "overwrite") editPreset(null);
+                else editPreset("save", activePresetName ? `${activePresetName} copy` : "");
               }}
             >
               <BookmarkPlus className="w-4 h-4" />
             </IconButton>
           </Row>
 
-          {savingPreset && (
+          {presetAction && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                const trimmed = presetDraftName.trim();
-                if (!trimmed) return;
-                onSavePreset(trimmed);
-                setSavingPreset(false);
-                setPresetDraftName("");
+                void submitPreset();
               }}
-              className="flex items-center gap-1.5"
+              className="space-y-1.5"
             >
-              <input
-                type="text"
-                autoFocus
-                aria-label="Preset name"
-                placeholder="Preset name"
-                value={presetDraftName}
-                onChange={(e) => setPresetDraftName(e.target.value)}
-                className="well flex-1 min-w-0 px-2"
-              />
-              <Button type="submit" disabled={!presetDraftName.trim()}>
-                Save
-              </Button>
-              <IconButton label="Cancel" onClick={() => setSavingPreset(false)}>
-                <X className="w-4 h-4" />
-              </IconButton>
+              {presetAction === "overwrite" && <p>Overwrite this preset?</p>}
+              <div className="flex items-center gap-1.5">
+                {presetAction === "delete" ? (
+                  <span className="flex-1 break-all">Delete “{presetDraftName}”?</span>
+                ) : (
+                  <input
+                    type="text"
+                    autoFocus
+                    aria-label="Preset name"
+                    aria-invalid={!!presetError}
+                    aria-describedby={presetError ? "preset-error" : undefined}
+                    placeholder="Preset name"
+                    value={presetDraftName}
+                    disabled={presetBusy}
+                    onChange={(e) => editPreset("save", e.target.value)}
+                    className="well flex-1 min-w-0 px-2"
+                  />
+                )}
+                <Button
+                  type="submit"
+                  variant={presetAction === "delete" ? "danger" : "default"}
+                  disabled={presetBusy || !presetDraftName.trim()}
+                >
+                  {presetAction === "delete" ? "Delete" : presetAction === "overwrite" ? "Overwrite" : "Save"}
+                </Button>
+                <IconButton
+                  label="Cancel"
+                  disabled={presetBusy}
+                  onClick={() => presetAction === "overwrite"
+                    ? editPreset("save", presetDraftName)
+                    : editPreset(null)}
+                >
+                  <X className="w-4 h-4" />
+                </IconButton>
+              </div>
+              {presetError && (
+                <Notice tone="error"><span id="preset-error">{presetError}</span></Notice>
+              )}
             </form>
           )}
         </section>
@@ -683,9 +755,10 @@ export function ExportInspector({
                     onChange={(maxQuality) => updateFit({ maxQuality })}
                   />
 
-                  {media && autoEstimate && autoEstimate.viability !== "green" && (
+                  {media && fitAdvice?.viability === "amber" && (
                     <SizeAdvice
-                      estimate={autoEstimate}
+                      media={media}
+                      estimate={fitAdvice}
                       targetMb={fit.targetMb}
                       disabled={fitOverridden}
                       onApplyFix={onApplyFix}
@@ -787,6 +860,7 @@ export function ExportInspector({
               {RESOLUTION_PRESETS.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.label}, {widthForHeight(p.height)}×{p.height}
+                  {media && p.height > activeSourceH && " (enlarges)"}
                 </option>
               ))}
               <option value="custom">Custom</option>
@@ -904,9 +978,7 @@ export function ExportInspector({
               onDragStateChange={onEditDrag}
             />
           )}
-          {customKbps !== null && media && estimate?.viability === "amber" && (
-            <Notice tone="warn">May look soft.</Notice>
-          )}
+          {bitrateWarning && <Notice tone="warn">{bitrateWarning}</Notice>}
           <Notes notes={customNotes} />
 
           {media?.video.isHdr && (
@@ -953,16 +1025,10 @@ export function ExportInspector({
               Hardware acceleration
             </label>
             <span
-              className="min-w-0 truncate text-ink-2"
-              title={estimate?.encoder ?? undefined}
+              className={`min-w-0 truncate text-ink-2 ${estimating ? "opacity-50" : ""}`}
+              title={displayed?.cpuReason ?? displayed?.encoder}
             >
-              {capabilitiesProbing
-                ? "Checking…"
-                : hardwareUnused
-                  ? "Using CPU for this size"
-                  : estimate
-                    ? shortEncoderLabel(estimate.encoder)
-                    : null}
+              {displayed ? shortEncoderLabel(displayed.encoder) : capabilitiesProbing ? "Checking…" : null}
             </span>
           </div>
         </section>
@@ -1127,30 +1193,45 @@ export function ExportInspector({
         className="shrink-0 px-4 py-3 bg-panel space-y-2.5"
       >
         <div>
-          <div
-            className="flex items-baseline gap-2 min-h-6"
-            title={estimateTitle}
-          >
-            {isRedBlocked ? (
-              <Notice tone="error" className="font-medium">
-                Can&apos;t fit in {fitTargetMb} MB
-              </Notice>
-            ) : estimate ? (
-              <span className="text-readout font-medium">
-                {estimate.estimatedBytesMax != null
-                  ? formatBytesMax(estimate.estimatedBytesMax)
-                  : `~${formatBytes(estimate.estimatedBytes)}`}
-              </span>
-            ) : (
-              <span className="text-ink-2">
-                {estimating
-                  ? "Estimating the size…"
-                  : media
-                    ? "No size estimate"
-                    : "Open a clip to export"}
-              </span>
-            )}
-          </div>
+          {blocked ? (
+            <div className={estimating ? "opacity-50" : ""}>
+              <SizeAdvice
+                media={media}
+                estimate={blocked}
+                targetMb={blocked.targetBytes != null ? blocked.targetBytes / 1e6 : fit.targetMb}
+                disabled={estimating}
+                onApplyFix={onApplyFix}
+              />
+              {higherLimit != null && (
+                <Button
+                  className="mt-2 w-full"
+                  disabled={estimating}
+                  onClick={() => updateFit({ targetMb: higherLimit })}
+                >
+                  Use {higherLimit} MB with these settings
+                </Button>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-baseline gap-2 min-h-6" title={estimateTitle}>
+              {displayed ? (
+                <span className={`text-readout font-medium ${estimating ? "opacity-50" : ""}`}>
+                  {formatEstimatedSize(displayed.estimatedBytes, displayed.targetBytes != null)}
+                </span>
+              ) : (
+                <span className="text-ink-2">
+                  {estimating
+                    ? "Estimating the size…"
+                    : media
+                      ? "No size estimate"
+                      : "Open a clip to export"}
+                </span>
+              )}
+            </div>
+          )}
+          {growthWarning && (
+            <Notice tone="warn" className={estimating ? "opacity-50" : ""}>{growthWarning}</Notice>
+          )}
           {outputDetails.length > 0 && (
             <div className="flex flex-wrap gap-x-3 text-ink-2">
               {outputDetails.map((detail) => (
@@ -1274,7 +1355,7 @@ function ExportingBar({
   const percent = Math.max(0, Math.min(100, progress?.percent ?? 0));
   const label = `Exporting ${Math.round(percent)}%`;
   const details = [
-    progress?.etaSeconds != null && formatTimeLeft(progress.etaSeconds),
+    progress?.etaSeconds != null && formatTimeLeft(progress.etaSeconds, percent),
     progress?.speed != null && `${progress.speed.toFixed(1)}× speed`,
     progress && progress.passes > 1 && `Pass ${progress.pass} of ${progress.passes}`,
     progress && progress.attempt > 1 && `Attempt ${progress.attempt} of 3`,
@@ -1326,17 +1407,19 @@ function Notes({ notes }: { notes: string[] }) {
 }
 
 function SizeAdvice({
+  media,
   estimate,
   targetMb,
   disabled,
   onApplyFix,
 }: {
+  media: MediaInfo | null;
   estimate: ExportEstimate;
   targetMb: number;
   disabled: boolean;
   onApplyFix: (fix: ViabilityFix) => void;
 }) {
-  const { message, hint } = describeSizeWarning(estimate, targetMb);
+  const { message, hint } = describeSizeWarning(estimate, targetMb, media);
   return (
     <div className="space-y-2">
       <Notice tone={estimate.viability === "red" ? "error" : "warn"}>

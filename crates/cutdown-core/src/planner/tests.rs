@@ -165,6 +165,32 @@ fn hevc_no_cbr_switches_to_cpu() {
     assert!(args(&p, 2).contains("-x265-params pass=2:stats=job.stats"));
 }
 #[test]
+fn cpu_reason_follows_the_encoder_decision() {
+    let reason = |s: ExportSettings| estimate_export(&media(), &s, &caps()).unwrap().cpu_reason;
+    let tight = settings(45.0, 10, VideoCodec::H264);
+    assert_eq!(reason(tight.clone()).as_deref(), Some("Tight size limit"));
+    let best = ExportSettings {
+        rate_control: fit(10.0, true),
+        ..tight
+    };
+    assert_eq!(reason(best.clone()).as_deref(), Some("Best quality"));
+    let cpu = ExportSettings {
+        hardware_acceleration: false,
+        ..best
+    };
+    assert_eq!(reason(cpu).as_deref(), Some("Hardware acceleration off"));
+    assert_eq!(
+        reason(quality(VideoCodec::Hevc, QualityStop::MatchSource)).as_deref(),
+        Some("Match source quality")
+    );
+    assert_eq!(
+        reason(quality(VideoCodec::Av1, QualityStop::Balanced)).as_deref(),
+        Some("No compatible hardware encoder")
+    );
+    assert!(reason(quality(VideoCodec::Hevc, QualityStop::Balanced)).is_none());
+}
+
+#[test]
 fn matched_crop_and_nominal_fps() {
     let mut m = media();
     m.video.r_frame_rate = Rational {
@@ -247,6 +273,27 @@ fn quality_estimates_are_ranges_scaled_by_codec() {
         }
     }
 }
+#[test]
+fn sharing_presets_have_distinct_estimates_even_with_a_shared_ceiling() {
+    let presets = presets::built_in_presets();
+    for bitrate in [12_180_000, 6_000_000] {
+        let mut m = media();
+        m.duration_seconds = 90.0;
+        m.bitrate = Some(bitrate);
+        let estimate = |name| {
+            let preset = presets.iter().find(|p| p.name == name).unwrap();
+            estimate_export(&m, &preset.settings, &caps()).unwrap()
+        };
+        let sharing = estimate("Everyday sharing");
+        let smaller = estimate("Smaller MP4");
+        assert_eq!(sharing.estimated_bytes_max, smaller.estimated_bytes_max);
+        assert!(smaller.estimated_bytes < sharing.estimated_bytes);
+        assert!(smaller.estimated_video_bps < sharing.estimated_video_bps);
+        assert!(smaller.estimated_bytes >= smaller.estimated_bytes_min.unwrap());
+        assert!(sharing.estimated_bytes_max.unwrap() <= bitrate * 90 / 8);
+    }
+}
+
 #[test]
 fn fixed_rate_estimates_have_no_range() {
     let bitrate = ExportSettings {
@@ -712,6 +759,44 @@ fn partial_sdr_metadata_only_defaults_unknown_tags() {
     m.video.color_transfer = Some("smpte170m".into());
     let p = plan_export(&m, &Default::default(), &caps()).unwrap();
     assert!(args(&p, 1).contains("colorspace=all=bt709:range=tv:ispace=bt709:iprimaries=bt709,"));
+}
+
+#[test]
+fn custom_estimates_budget_for_the_floor_without_changing_the_request() {
+    use VideoCodec::*;
+    for (codec, width, height, fps, floor) in [
+        (Hevc, 1920, 1080, 60, 622_080),
+        (Hevc, 1920, 1080, 30, 311_040),
+        (Hevc, 1280, 720, 60, 276_480),
+        (H264, 1920, 1080, 60, 995_328),
+        (Av1, 640, 360, 24, 96_000),
+        (Vp9, 640, 360, 24, 120_000),
+    ] {
+        for video_kbps in [50, 100, 1_000] {
+            let s = ExportSettings {
+                trim_out: Some(90.0),
+                codec,
+                resolution: Resolution::Custom(Dimensions { width, height }),
+                fps: Fps::Custom(Rational { num: fps, den: 1 }),
+                rate_control: RateControl::TargetBitrate { video_kbps },
+                ..Default::default()
+            };
+            let p = plan_export(&media(), &s, &caps()).unwrap();
+            let e = &p.estimate;
+            let requested = u64::from(video_kbps) * 1000;
+            assert_eq!(e.video_bps, Some(requested));
+            assert_eq!(e.estimated_video_bps, requested.max(floor));
+            assert_eq!(
+                e.estimated_bytes,
+                (requested.max(floor) + e.audio_bps[0]) * 90 / 8 + e.overhead_bytes
+            );
+            if requested < floor {
+                assert_eq!(e.viability, ViabilityLevel::Amber);
+                assert!(e.fixes.is_empty());
+                assert!(e.estimated_video_bps > requested);
+            }
+        }
+    }
 }
 
 #[test]
