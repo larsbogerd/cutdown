@@ -69,6 +69,7 @@ import {
 import {
   cancelExport,
   clearPreviewCache,
+  confirmAction,
   deleteCustomPreset,
   estimateExport,
   ffmpegCheck,
@@ -2047,37 +2048,43 @@ export default function App() {
       return;
     }
     if (updateBlockedRef.current) return;
-    const isWindows =
-      typeof navigator !== "undefined" &&
-      navigator.userAgent.includes("Windows");
-    // On Windows, the NSIS installer closes the app during install (before relaunch),
-    // so confirm up front if an open clip or pending queue items would be discarded.
-    if (isWindows && hasUnsavedWorkRef.current) {
-      const current = getUpdaterState();
-      const ver = current.status === "available" ? ` v${current.version}` : "";
-      const ok = window.confirm(
-        `Install Cutdown${ver} now? The installer will close Cutdown and clear your open clip and pending batch queue.`
-      );
-      if (!ok) return;
-    }
-    void downloadAndInstallUpdate({
-      autoRelaunch: true,
-      // On macOS/Linux, if a clip is open or items are queued, park safely in "ready"
-      // so the user can click Restart when they are ready instead of losing work.
-      canRelaunch: () =>
-        !updateBlockedRef.current && !hasUnsavedWorkRef.current,
-    });
+    void (async () => {
+      const isWindows =
+        typeof navigator !== "undefined" &&
+        navigator.userAgent.includes("Windows");
+      // On Windows, the NSIS installer closes the app during install (before relaunch),
+      // so confirm up front if an open clip or pending queue items would be discarded.
+      if (isWindows && hasUnsavedWorkRef.current) {
+        const current = getUpdaterState();
+        const ver = current.status === "available" ? ` v${current.version}` : "";
+        const ok = await confirmAction(
+          `Install Cutdown${ver} now? The installer will close Cutdown and clear your open clip and pending batch queue.`,
+          { title: "Install update?", okLabel: "Install", cancelLabel: "Cancel" }
+        );
+        if (!ok || updateBlockedRef.current) return;
+      }
+      await downloadAndInstallUpdate({
+        autoRelaunch: true,
+        // On macOS/Linux, if a clip is open or items are queued, park safely in "ready"
+        // so the user can click Restart when they are ready instead of losing work.
+        canRelaunch: () =>
+          !updateBlockedRef.current && !hasUnsavedWorkRef.current,
+      });
+    })();
   }, [isPortable]);
 
   const handleRestartToUpdate = useCallback(() => {
     if (updateBlockedRef.current) return;
-    if (hasUnsavedWorkRef.current) {
-      const ok = window.confirm(
-        "Restart Cutdown to finish updating? Your open clip and pending batch queue will be cleared."
-      );
-      if (!ok) return;
-    }
-    void restartToUpdate();
+    void (async () => {
+      if (hasUnsavedWorkRef.current) {
+        const ok = await confirmAction(
+          "Restart Cutdown to finish updating? Your open clip and pending batch queue will be cleared.",
+          { title: "Restart Cutdown?", okLabel: "Restart", cancelLabel: "Cancel" }
+        );
+        if (!ok || updateBlockedRef.current) return;
+      }
+      await restartToUpdate();
+    })();
   }, []);
 
   // Wire native desktop menu bar actions to latest React handlers

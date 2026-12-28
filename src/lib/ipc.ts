@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm as confirmDialog, open } from "@tauri-apps/plugin-dialog";
 import type {
   AppBootstrap,
   AppSettings,
@@ -302,6 +302,21 @@ export async function onFfmpegInstallProgress(
 export async function openDownloadPage(): Promise<void> {
   if (!isTauriEnvironment()) return;
   await invoke("open_download_page");
+}
+
+export async function confirmAction(
+  message: string,
+  options?: { title?: string; okLabel?: string; cancelLabel?: string }
+): Promise<boolean> {
+  if (!isTauriEnvironment()) {
+    return window.confirm(message);
+  }
+  return confirmDialog(message, {
+    title: options?.title ?? "Cutdown",
+    kind: "warning",
+    okLabel: options?.okLabel,
+    cancelLabel: options?.cancelLabel,
+  });
 }
 
 export async function clearPreviewCache(): Promise<number | void> {
