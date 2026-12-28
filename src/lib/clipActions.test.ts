@@ -9,7 +9,9 @@ import {
   newClipSettings,
   opensShortcuts,
 } from "./clipActions";
-import { applyPreset, createDefaultSettings, createMatchSourceSettings } from "./format";
+import {
+  applyPreset, createDefaultSettings, createMatchSourceSettings, formatTimecode, parseTimecode,
+} from "./format";
 import { getAppBootstrap } from "./ipc";
 
 describe("hasUnsavedClipEdits", () => {
@@ -18,7 +20,22 @@ describe("hasUnsavedClipEdits", () => {
 
   it("ignores implicit end times and rounding noise", () => {
     expect(hasUnsavedClipEdits(clean, clean, 10)).toBe(false);
-    expect(hasUnsavedClipEdits({ ...clean, trimIn: 0.004, trimOut: 9.996 }, clean, 10)).toBe(false);
+    expect(hasUnsavedClipEdits({ ...clean, trimIn: 0.00005, trimOut: 9.99995 }, clean, 10)).toBe(false);
+  });
+
+  it("detects one frame at 240 fps, but not a timecode round trip", () => {
+    const duration = 10;
+    for (const fps of [240, 60, 30000 / 1001]) {
+      const saved = { ...clean, trimIn: 480 / fps, trimOut: 960 / fps };
+      const typed = (sec: number) => parseTimecode(formatTimecode(sec, fps, duration), fps)!;
+      expect(hasUnsavedClipEdits(
+        { ...clean, trimIn: typed(saved.trimIn), trimOut: typed(saved.trimOut) }, saved, duration
+      )).toBe(false);
+      expect(hasUnsavedClipEdits({ ...saved, trimIn: 481 / fps }, saved, duration)).toBe(true);
+      expect(hasUnsavedClipEdits({ ...saved, trimOut: 959 / fps }, saved, duration)).toBe(true);
+      expect(hasUnsavedClipEdits({ ...clean, trimOut: duration - 1 / fps }, clean, duration)).toBe(true);
+    }
+    expect(hasUnsavedClipEdits({ ...clean, trimOut: duration }, clean, duration)).toBe(false);
   });
 
   it("detects trims at either end and crop changes", () => {
@@ -149,7 +166,7 @@ describe("newClipSettings", () => {
   });
 
   it("drops loose edits and matches the new clip", () => {
-    expect(newClipSettings(edited, base, null, clip("mov", "hevc"), null)).toEqual({
+    expect(newClipSettings(edited, base, null, null, clip("mov", "hevc"), null)).toEqual({
       settings: { ...createMatchSourceSettings(), container: "mov", codec: "hevc" },
       activePreset: MATCH_SOURCE_PRESET,
       baseResolution: "matchSource",
@@ -160,7 +177,7 @@ describe("newClipSettings", () => {
     { name: "Fit under 10 MB", builtIn: true },
     { name: "Discord", builtIn: false },
   ])("keeps the chosen preset $name without the last clip's edits", (preset) => {
-    expect(newClipSettings(edited, base, preset, clip("mov", "hevc"), null)).toEqual({
+    expect(newClipSettings(edited, base, preset, null, clip("mov", "hevc"), null)).toEqual({
       settings: { ...edited, trimIn: 0, trimOut: null, crop: null, resolution: base },
       activePreset: preset,
       baseResolution: base,
@@ -169,19 +186,33 @@ describe("newClipSettings", () => {
 
   it("matches every next clip again while Match source is chosen", () => {
     const open = (current: ExportSettings, media: MediaInfo) =>
-      newClipSettings(current, "matchSource", MATCH_SOURCE_PRESET, media, null).settings;
+      newClipSettings(current, "matchSource", MATCH_SOURCE_PRESET, null, media, null).settings;
     const webm = open(createMatchSourceSettings(), clip("webm", "vp9"));
     expect(webm).toMatchObject({ container: "webm", codec: "vp9" });
     expect(open(webm, clip("mp4", "h264"))).toEqual(createMatchSourceSettings());
   });
 
-  it("forgets which tracks were picked in the last clip", () => {
+  it.each([
+    ["some tracks", 3, [2], "first"],
+    ["all tracks", 2, [0, 1], "all"],
+    ["no tracks", 2, [], "mute"],
+    ["nothing to pick from", 0, [], "first"],
+  ] as const)("carries %s over without the indices", (_, count, audioIndices, expected) => {
     const { audio } = createDefaultSettings();
     if (audio === "mute") throw new Error();
-    const tracks = { ...audio.tracks, trackMode: "explicit" as const, audioIndices: [2] };
+    const tracks = {
+      ...audio.tracks, trackMode: "explicit" as const, audioIndices: [...audioIndices],
+    };
+    const previous = {
+      ...clip("mp4", "h264"),
+      audioTracks: Array.from({ length: count }, (_, audioIndex) => ({ audioIndex })),
+    } as unknown as MediaInfo;
     const next = newClipSettings(
-      { ...edited, audio: { tracks } }, base, MATCH_SOURCE_PRESET, clip("mp4", "h264"), null
+      { ...edited, audio: { tracks } }, base, { name: "Mine", builtIn: false }, previous,
+      clip("mp4", "h264"), null
     );
-    expect(next.settings.audio).toEqual(audio);
+    expect(next.settings.audio).toEqual(
+      expected === "mute" ? "mute" : { tracks: { ...audio.tracks, trackMode: expected } }
+    );
   });
 });

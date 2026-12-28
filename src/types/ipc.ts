@@ -366,6 +366,8 @@ export interface QueueItem {
   id: number;
   source: string;
   destination: string | null;
+  /** Where an item without a destination saves its file. */
+  folder: string | null;
   settings: ExportSettings;
   status: QueueItemStatus;
 }

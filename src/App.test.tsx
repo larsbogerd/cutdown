@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  AppSettings,
   ExportSettings,
   MediaInfo,
   PreviewSession,
@@ -18,6 +19,10 @@ const backend = vi.hoisted(() => ({
   queueList: vi.fn(),
   queueAdd: vi.fn(),
   queueUpdate: vi.fn(),
+  queueBulkAdd: vi.fn(),
+  pickMultipleVideoFiles: vi.fn(),
+  pickVideoFile: vi.fn(),
+  suggestOutputPath: vi.fn(),
   queueStart: vi.fn(),
   queueRetry: vi.fn(),
   queueCancelItem: vi.fn(),
@@ -31,18 +36,23 @@ const backend = vi.hoisted(() => ({
   saveCustomPreset: vi.fn(),
   clipThumbnail: vi.fn(),
   ffmpegStatus: { available: true },
+  appSettings: {} as Partial<AppSettings>,
 }));
 
 vi.mock("./lib/ipc", async (load) => {
   const actual = await load<typeof import("./lib/ipc")>();
-  const { ffmpegStatus, ...calls } = backend;
+  const { ffmpegStatus, appSettings: _, ...calls } = backend;
   return {
     ...actual,
     ...calls,
-    getAppBootstrap: async () => ({
-      ...(await actual.getAppBootstrap()),
-      ffmpegStatus: { ...actual.unavailableFfmpeg(""), ...ffmpegStatus },
-    }),
+    getAppBootstrap: async () => {
+      const boot = await actual.getAppBootstrap();
+      return {
+        ...boot,
+        settings: { ...boot.settings, ...backend.appSettings },
+        ffmpegStatus: { ...actual.unavailableFfmpeg(""), ...ffmpegStatus },
+      };
+    },
   };
 });
 
@@ -61,7 +71,7 @@ let items: QueueItemView[];
 const state = () => ({ items: [...items], running: false });
 const queued = (id: number, status: QueueItemStatus = "pending"): QueueItemView => ({
   item: {
-    id, source: "/clips/clip.mp4", destination: `/out/part${id}.mp4`, status,
+    id, source: "/clips/clip.mp4", destination: `/out/part${id}.mp4`, folder: "/clips", status,
     settings: { ...createDefaultSettings(), trimIn: 20, trimOut: 30 },
   },
   fileName: "clip.mp4", durationSeconds: 10, resolutionLabel: null,
@@ -87,14 +97,25 @@ const click = async (text: string) => {
   act(() => button(text).click());
   await settle();
 };
-const setEnd = async (time: string) => {
-  const input = document.querySelector<HTMLInputElement>("[aria-label='End time']")!;
+const field = (label: string) =>
+  document.querySelector<HTMLInputElement>(`[aria-label='${label}']`)!;
+const type = (label: string, text: string) => {
+  const input = field(label);
   act(() => input.focus());
   act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, time);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
+  return input;
+};
+const setEnd = async (time: string) => {
+  const input = type("End time", time);
   act(() => input.blur());
+  await settle();
+};
+const inDialog = async (text: string) => {
+  const found = [...dialog()!.querySelectorAll("button")].find((b) => b.textContent === text)!;
+  act(() => found.click());
   await settle();
 };
 const dialog = () => document.querySelector("dialog");
@@ -111,6 +132,13 @@ async function open(...views: QueueItemView[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  backend.appSettings = {};
+  backend.queueBulkAdd.mockImplementation(async () => state());
+  backend.pickMultipleVideoFiles.mockResolvedValue(["/other/a.mp4", "/other/b.mp4"]);
+  backend.suggestOutputPath.mockImplementation(
+    async (source: string, folder: string | null) =>
+      `${folder ?? "/clips"}/${source.split("/").at(-1)!.replace(/\.[^.]+$/, "_cutdown.mp4")}`
+  );
   backend.queueList.mockImplementation(async () => state());
   backend.queueStart.mockResolvedValue(undefined);
   backend.onQueueUpdated.mockImplementation(async (handler: typeof publish) => {
@@ -551,4 +579,309 @@ it("uses the source's frame rate and hours for the editor, split and queue", asy
   expect(dialog()!.textContent).toContain("00:00:20:33 to 00:00:21:33");
   expect(dialog()!.textContent).toContain("00:00:08:27");
   expect(dialog()!.textContent).not.toContain("21.550");
+});
+
+describe("editing while another clip loads", () => {
+  /** Opens part1 and starts opening part2, whose probe only ends with `finish`. */
+  const openSlowly = async () => {
+    const other = queued(2);
+    other.item.source = "/clips/other.mp4";
+    await open(queued(1), other);
+    let finish!: () => Promise<void>;
+    backend.probeClip.mockImplementationOnce(
+      (path: string) => new Promise((done) => {
+        finish = async () => {
+          await act(async () => done({ ...media, path }));
+          await settle();
+        };
+      })
+    );
+    await click("Edit part2.mp4");
+    return () => finish();
+  };
+  const openRow = () => host.querySelector("li [aria-current]")?.textContent;
+
+  it("just opens the clip when nothing changed", async () => {
+    const finish = await openSlowly();
+    expect(openRow()).toContain("part1.mp4");
+    await finish();
+    expect(dialog()).toBeNull();
+    expect(openRow()).toContain("part2.mp4");
+  });
+
+  it("asks about the edit, and Cancel keeps it open", async () => {
+    const finish = await openSlowly();
+    await setEnd("0:28");
+    await finish();
+    expect(dialog()!.textContent).toContain("Keep changes to clip.mp4?");
+    expect(openRow()).toContain("part1.mp4");
+    await inDialog("Cancel");
+    expect(dialog()).toBeNull();
+    expect(openRow()).toContain("part1.mp4");
+    expect(field("End time").value).toBe("00:28:00");
+    expect(unsavedRows()).toHaveLength(1);
+  });
+
+  it.each([["Update in queue", 28], ["Discard", 30]])("goes on after %s", async (choice, trimOut) => {
+    const finish = await openSlowly();
+    await setEnd("0:28");
+    await finish();
+    await inDialog(choice);
+    expect(openRow()).toContain("part2.mp4");
+    expect(field("End time").value).toBe("00:30:00");
+    expect(items.map((v) => v.item.settings.trimOut)).toEqual([trimOut, 30]);
+    expect(unsavedRows()).toHaveLength(0);
+  });
+
+  it("counts a time that is still being typed and a new file name", async () => {
+    let finish = await openSlowly();
+    type("End time", "0:28");
+    await finish();
+    expect(dialog()).not.toBeNull();
+    await inDialog("Discard");
+    expect(field("End time").value).toBe("00:30:00");
+
+    backend.probeClip.mockImplementationOnce(async () => {
+      await new Promise((done) => setTimeout(done, 20));
+      return { ...media };
+    });
+    await click("Edit part1.mp4");
+    type("File name", "renamed");
+    await act(async () => { await new Promise((done) => setTimeout(done, 30)); });
+    expect(dialog()).not.toBeNull();
+    expect(field("File name").value).toBe("renamed");
+  });
+
+  it("asks only once for edits that were already discarded", async () => {
+    const other = queued(2);
+    await open(queued(1), other);
+    await setEnd("0:28");
+    let done!: (value: MediaInfo) => void;
+    backend.probeClip.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
+    await click("Edit part2.mp4");
+    await inDialog("Discard");
+    await act(async () => done({ ...media }));
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(openRow()).toContain("part2.mp4");
+  });
+
+  it("drops the slow clip when another change is requested", async () => {
+    const finish = await openSlowly();
+    await setEnd("0:28");
+    await click("Close clip");
+    await finish();
+    await inDialog("Discard");
+    expect(openRow()).toBeUndefined();
+    expect(host.textContent).toContain("Open a clip to export");
+  });
+
+  it("keeps the edits when the same item was loading again", async () => {
+    await open(queued(1));
+    let done!: (value: MediaInfo) => void;
+    backend.probeClip.mockImplementationOnce(() => new Promise((resolve) => { done = resolve; }));
+    await click("Edit part1.mp4");
+    await setEnd("0:28");
+    await act(async () => done({ ...media }));
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(field("End time").value).toBe("00:28:00");
+    expect(unsavedRows()).toHaveLength(1);
+  });
+});
+
+describe("an empty file name", () => {
+  it("does not start the queue or lose the chosen folder", async () => {
+    await open(queued(1), queued(2));
+    type("File name", " ");
+    expect(host.textContent).toContain("Enter a file name.");
+    expect(button("Export").disabled).toBe(true);
+    expect(button("Update in queue").disabled).toBe(true);
+
+    await click("Export 2 items");
+    expect(backend.queueUpdate).not.toHaveBeenCalled();
+    expect(backend.queueStart).not.toHaveBeenCalled();
+    expect(items[0].item.destination).toBe("/out/part1.mp4");
+    expect(host.textContent).toContain("Enter a file name before updating the queue item.");
+    await click("Add this clip");
+    expect(backend.queueAdd).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Enter a file name before adding this clip to the queue.");
+
+    type("File name", "better");
+    await click("Export 2 items");
+    expect(items[0].item.destination).toBe("/out/better.mp4");
+    expect(backend.queueStart).toHaveBeenCalledOnce();
+  });
+
+  it("explains itself in the Keep changes dialog", async () => {
+    await open(queued(1));
+    type("File name", "");
+    await click("Close clip");
+    await inDialog("Update in queue");
+    expect(dialog()!.querySelector("[role=alert]")!.textContent).toContain("Enter a file name");
+    expect(backend.queueUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe("the folder of added files", () => {
+  it.each([
+    ["the editor", { rememberLastOutputFolder: true, lastOutputFolder: "/b" }, "/out"],
+    ["their source", { rememberLastOutputFolder: false, lastOutputFolder: "/b" }, null],
+  ])("is that of %s", async (_, appSettings, folder) => {
+    backend.appSettings = appSettings;
+    await open(queued(1));
+    await click("Add files");
+    expect(backend.queueBulkAdd).toHaveBeenCalledExactlyOnceWith(
+      ["/other/a.mp4", "/other/b.mp4"], expect.anything(), folder
+    );
+  });
+
+  it("is the remembered one without a clip, and shows when the item opens", async () => {
+    backend.appSettings = { rememberLastOutputFolder: true, lastOutputFolder: "/b" };
+    const unnamed = queued(2);
+    unnamed.item = { ...unnamed.item, destination: null, folder: "/kept" };
+    unnamed.fileName = "unnamed.mp4";
+    await open(queued(1), unnamed);
+    await click("Edit unnamed.mp4");
+    expect(backend.suggestOutputPath).toHaveBeenLastCalledWith("/clips/clip.mp4", "/kept", "mp4");
+    expect(host.querySelector("[title='/kept']")).not.toBeNull();
+    expect(unsavedRows()).toHaveLength(0);
+
+    await click("Close clip");
+    await click("Add files");
+    expect(backend.queueBulkAdd.mock.lastCall![2]).toBe("/b");
+  });
+});
+
+describe("typed trim times", () => {
+  const key = (input: HTMLElement, name: string) =>
+    act(() => void input.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true })));
+
+  it.each([
+    ["Start time", "00:20:00", "0:22", "00:22:00"],
+    ["End time", "00:30:00", "0:28", "00:28:00"],
+  ])("%s goes back on Escape and commits on Enter and blur", async (label, before, text, after) => {
+    await open(queued(1));
+    const input = type(label, text);
+    key(input, "Escape");
+    await settle();
+    expect(document.activeElement).not.toBe(input);
+    expect(input.value).toBe(before);
+    expect(unsavedRows()).toHaveLength(0);
+
+    // Escape only skips its own blur.
+    type(label, text);
+    act(() => input.blur());
+    expect(input.value).toBe(after);
+    expect(unsavedRows()).toHaveLength(1);
+
+    type(label, before);
+    key(input, "Enter");
+    expect(document.activeElement).not.toBe(input);
+    expect(input.value).toBe(before);
+    expect(unsavedRows()).toHaveLength(0);
+  });
+
+  it("notices one frame at 240 fps, but not a visit to the field", async () => {
+    backend.probeClip.mockResolvedValue({
+      ...media, video: { ...media.video, rFrameRate: { num: 240, den: 1 } },
+    });
+    const view = queued(1);
+    // Between two frames, so formatting it as a timecode loses a little.
+    view.item.settings.trimIn = 20.002;
+    await open(view);
+    for (const label of ["Start time", "End time"]) {
+      act(() => field(label).focus());
+      act(() => field(label).blur());
+    }
+    expect(unsavedRows()).toHaveLength(0);
+    await setEnd("0:29:239");
+    expect(unsavedRows()).toHaveLength(1);
+    await click("Export 1 item");
+    expect(items[0].item.settings.trimOut).toBeCloseTo(30 - 1 / 240, 9);
+  });
+});
+
+it("steps to the last frame when the duration is rounded down", async () => {
+  backend.probeClip.mockResolvedValue({ ...media, durationSeconds: 0.533333 });
+  const view = queued(1);
+  view.item.settings = { ...view.item.settings, trimIn: 0.5, trimOut: null };
+  await open(view);
+  for (let i = 0; i < 3; i++) act(() => button("Next frame").click());
+  expect(host.querySelector("[aria-label='Playhead position']")!.textContent).toBe("00:00:31");
+});
+
+describe("audio of presets and added files", () => {
+  const withTracks = (count: number) => ({
+    ...media,
+    audioTracks: Array.from({ length: count }, (_, audioIndex) => ({
+      audioIndex, displayLabel: `Track ${audioIndex + 1}`, bitrate: null,
+    })),
+  }) as unknown as MediaInfo;
+  const tracks = () =>
+    [...host.querySelectorAll<HTMLInputElement>("li label input[type=checkbox]")];
+  const saved = () => backend.saveCustomPreset.mock.lastCall![0].settings.audio;
+  const added = () => backend.queueBulkAdd.mock.lastCall![1].audio;
+  const savePreset = async () => {
+    await click("Save these settings as a preset");
+    type("Preset name", "Mine");
+    await click("Save");
+    expect(presetName()).toBe("Mine");
+  };
+  const first = { tracks: expect.objectContaining({ trackMode: "first", audioIndices: [] }) };
+
+  beforeEach(() => {
+    backend.saveCustomPreset.mockResolvedValue(undefined);
+  });
+
+  it("keeps No audio after every track is deselected", async () => {
+    backend.probeClip.mockResolvedValue(withTracks(2));
+    await open(queued(1), queued(2));
+    act(() => tracks()[0].click());
+    expect(host.textContent).toContain("No audio");
+    await click("Add files");
+    expect(added()).toBe("mute");
+    await savePreset();
+    expect(saved()).toBe("mute");
+    // The preset keeps the editor as it was.
+    expect(tracks()).toHaveLength(2);
+
+    await click("Update in queue");
+    await click("Close clip");
+    await click("Add files");
+    expect(added()).toBe("mute");
+  });
+
+  it("keeps the default for a clip without audio", async () => {
+    const view = queued(1);
+    const { audio } = view.item.settings;
+    if (audio === "mute") throw new Error();
+    view.item.settings.audio = { tracks: { ...audio.tracks, trackMode: "explicit" } };
+    await open(view);
+    await click("Add files");
+    expect(added()).toEqual(first);
+    await savePreset();
+    expect(saved()).toEqual(first);
+  });
+
+  it("uses all tracks of the next clip right after saving them as a preset", async () => {
+    backend.pickVideoFile.mockResolvedValue("/clips/next.mp4");
+    backend.probeClip.mockResolvedValue(withTracks(2));
+    await open(queued(1));
+    act(() => tracks()[1].click());
+    expect(tracks().map((t) => t.checked)).toEqual([true, true]);
+    await savePreset();
+    expect(saved()).toEqual({
+      tracks: expect.objectContaining({ trackMode: "all", audioIndices: [] }),
+    });
+    await click("Update in queue");
+
+    backend.probeClip.mockResolvedValue(withTracks(3));
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", ctrlKey: true })));
+    await settle();
+    expect(presetName()).toBe("Mine");
+    expect(tracks().map((t) => t.checked)).toEqual([true, true, true]);
+    await click("Add this clip");
+    expect(items.at(-1)!.item.settings.audio).toEqual(saved());
+  });
 });

@@ -93,6 +93,8 @@ interface ExportInspectorProps {
   activePreset: PresetSelection | null;
   outputFileStem: string;
   outputFolder: string;
+  /** The name was cleared. False while a new clip has no name yet. */
+  fileNameMissing: boolean;
   aspectRatioLocked: boolean;
   soloAudioTrackIndex: number | null;
   exporting: boolean;
@@ -197,6 +199,7 @@ export function ExportInspector({
   activePreset,
   outputFileStem,
   outputFolder,
+  fileNameMissing,
   aspectRatioLocked,
   soloAudioTrackIndex,
   exporting,
@@ -371,14 +374,12 @@ export function ExportInspector({
     : null;
   const formatUnavailable = !!unavailable(settings);
 
-  const canExport =
+  const canQueue =
     Boolean(media) &&
-    ffmpegAvailable &&
-    !exporting &&
-    !exportBlocked &&
     !isRedBlocked &&
     !formatUnavailable &&
     Boolean(buildOutputFileName(outputFileStem, settings.container));
+  const canExport = canQueue && ffmpegAvailable && !exporting && !exportBlocked;
 
   const fitTargetMb =
     "fitToSize" in settings.rateControl
@@ -1253,6 +1254,8 @@ export function ExportInspector({
                 onChange={(e) => onOutputFileStemChange(e.target.value)}
                 className="well w-full pl-2 pr-12"
                 aria-label="File name"
+                aria-invalid={fileNameMissing}
+                aria-describedby={fileNameMissing ? "file-name-error" : undefined}
                 title={outputFileStem}
               />
               <span className="absolute right-2 top-1.5 leading-4 text-ink-3 pointer-events-none">
@@ -1260,6 +1263,9 @@ export function ExportInspector({
               </span>
             </div>
           </Row>
+          {fileNameMissing && (
+            <Notice tone="error"><span id="file-name-error">Enter a file name.</span></Notice>
+          )}
           <Row label="Folder">
             <span
               className="flex-1 min-w-0 truncate"
@@ -1312,7 +1318,7 @@ export function ExportInspector({
             {editingQueueItemId !== null ? (
               <Button
                 className="h-9!"
-                disabled={!media || isRedBlocked || formatUnavailable}
+                disabled={!canQueue}
                 onClick={onUpdateQueueItem}
                 title="Save these settings to the selected queue item"
               >
@@ -1321,7 +1327,7 @@ export function ExportInspector({
             ) : (
               <Button
                 className="h-9!"
-                disabled={!media || isRedBlocked || formatUnavailable}
+                disabled={!canQueue}
                 onClick={onAddToQueue}
                 title="Export this later, together with other clips"
               >

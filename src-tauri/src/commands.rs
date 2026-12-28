@@ -151,7 +151,7 @@ fn reserved_destinations(jobs: &Jobs) -> HashSet<PathBuf> {
 
 /// A free name for the copy of a job, based on the name of the original. Unlike
 /// `reserved_destinations`, this also skips the names of finished jobs.
-fn duplicate_destination(jobs: &Jobs, id: u64, folder: Option<&Path>) -> Result<PathBuf> {
+fn duplicate_destination(jobs: &Jobs, id: u64) -> Result<PathBuf> {
     let items = jobs.queue.items();
     let original = items
         .iter()
@@ -174,7 +174,12 @@ fn duplicate_destination(jobs: &Jobs, id: u64, folder: Option<&Path>) -> Result<
                 QueueItemStatus::Pending | QueueItemStatus::Running
             )
     }) {
-        if let Ok(path) = output_path(&item.source, folder, item.settings.container, &reserved) {
+        if let Ok(path) = output_path(
+            &item.source,
+            item.folder.as_deref(),
+            item.settings.container,
+            &reserved,
+        ) {
             reserved.insert(path);
         }
     }
@@ -182,7 +187,7 @@ fn duplicate_destination(jobs: &Jobs, id: u64, folder: Option<&Path>) -> Result<
         Some(path) => available_path(&path, &reserved),
         None => output_path(
             &original.source,
-            folder,
+            original.folder.as_deref(),
             original.settings.container,
             &reserved,
         ),
@@ -215,11 +220,23 @@ struct ExportProgressEvent {
     progress: ExportProgress,
 }
 
+/// The file of a job that has no name yet. This takes the folder of the job and not the
+/// remembered one, which an earlier job of the same run can have changed.
+pub(crate) fn default_destination(
+    jobs: &Jobs,
+    source: &Path,
+    folder: Option<&Path>,
+    container: ContainerFormat,
+) -> Result<PathBuf> {
+    output_path(source, folder, container, &reserved_destinations(jobs))
+}
+
 struct Job {
     id: String,
     queue_item_id: Option<u64>,
     token: CancellationToken,
     destination: Option<PathBuf>,
+    folder: Option<PathBuf>,
 }
 
 impl Job {
@@ -246,16 +263,12 @@ impl Job {
         }
         let destination = match &self.destination {
             Some(path) => path.clone(),
-            None => {
-                let folder = state.output_folder();
-                let reserved = reserved_destinations(&state.jobs.lock().unwrap());
-                output_path(
-                    &media.path,
-                    folder.as_deref().map(Path::new),
-                    plan.container,
-                    &reserved,
-                )?
-            }
+            None => default_destination(
+                &state.jobs.lock().unwrap(),
+                &media.path,
+                self.folder.as_deref(),
+                plan.container,
+            )?,
         };
         let result = run_export_with_rejection(
             &installation.paths,
@@ -301,6 +314,7 @@ pub async fn start_export(
         queue_item_id: None,
         token: CancellationToken::new(),
         destination: Some(destination.into()),
+        folder: None,
     };
     {
         let mut jobs = state.jobs.lock().unwrap();
@@ -421,22 +435,25 @@ pub fn queue_add(
     settings: ExportSettings,
     destination: Option<String>,
 ) -> Result<QueueStateEvent> {
+    let folder = app.state::<AppState>().output_folder();
     estimate_pending(&app, |jobs| {
         add_item(
             jobs,
             source.into(),
             settings,
             destination.map(PathBuf::from),
+            folder.map(PathBuf::from),
         )
         .map(|id| vec![id])
     })
 }
 
-fn add_item(
+pub(crate) fn add_item(
     jobs: &mut Jobs,
     source: PathBuf,
     settings: ExportSettings,
     mut destination: Option<PathBuf>,
+    folder: Option<PathBuf>,
 ) -> Result<u64> {
     // Two clicks on Add can reuse the same suggestion before the UI refreshes.
     if let Some(path) = &mut destination {
@@ -445,15 +462,17 @@ fn add_item(
             *path = available_path(path, &reserved)?;
         }
     }
+    let folder = folder.or_else(|| source.parent().map(Path::to_owned));
     let id = jobs.queue.add(source, settings.clone());
+    jobs.queue.set_folder(id, folder)?;
     if destination.is_some() {
         jobs.queue.update(id, settings, destination)?;
     }
     Ok(id)
 }
 
-fn duplicate_item(jobs: &mut Jobs, id: u64, folder: Option<&Path>) -> Result<u64> {
-    let destination = duplicate_destination(jobs, id, folder)?;
+fn duplicate_item(jobs: &mut Jobs, id: u64) -> Result<u64> {
+    let destination = duplicate_destination(jobs, id)?;
     jobs.queue.duplicate(id, destination)
 }
 
@@ -563,11 +582,17 @@ pub fn queue_bulk_add(
     app: AppHandle,
     sources: Vec<String>,
     settings: ExportSettings,
+    folder: Option<String>,
 ) -> Result<QueueStateEvent> {
+    let folder = folder.or_else(|| app.state::<AppState>().output_folder());
     estimate_pending(&app, |jobs| {
-        Ok(jobs
-            .queue
-            .bulk_add(sources.into_iter().map(PathBuf::from), &settings))
+        sources
+            .into_iter()
+            .map(|source| {
+                let folder = folder.clone().map(PathBuf::from);
+                add_item(jobs, source.into(), settings.clone(), None, folder)
+            })
+            .collect()
     })
 }
 
@@ -595,10 +620,9 @@ pub struct DuplicatedItem {
 
 #[tauri::command]
 pub fn queue_duplicate(app: AppHandle, id: u64) -> Result<DuplicatedItem> {
-    let folder = app.state::<AppState>().output_folder();
     let mut duplicated_item_id = 0;
     let state = estimate_pending(&app, |jobs| {
-        duplicated_item_id = duplicate_item(jobs, id, folder.as_deref().map(Path::new))?;
+        duplicated_item_id = duplicate_item(jobs, id)?;
         Ok(vec![duplicated_item_id])
     })?;
     Ok(DuplicatedItem {
@@ -679,6 +703,7 @@ async fn run_item(
         queue_item_id: Some(item.id),
         token: token.clone(),
         destination: item.destination,
+        folder: item.folder,
     }
     .run(app, installation, media, item.settings)
     .await
@@ -842,7 +867,7 @@ mod tests {
         let mut jobs = Jobs::default();
         let add = |jobs: &mut Jobs| {
             let source = dir.path().join("game.mkv");
-            add_item(jobs, source, Default::default(), Some(first.clone())).unwrap()
+            add_item(jobs, source, Default::default(), Some(first.clone()), None).unwrap()
         };
         let id = add(&mut jobs);
         let fail = |jobs: &mut Jobs| {
@@ -926,7 +951,7 @@ mod tests {
         let mut jobs = Jobs::default();
         let settings = ExportSettings::default();
         let source = Path::new("clip.mkv");
-        let id = add_item(&mut jobs, source.to_owned(), settings.clone(), None).unwrap();
+        let id = add_item(&mut jobs, source.to_owned(), settings.clone(), None, None).unwrap();
         let media=cutdown_core::probe::parse_probe_json(source,br#"{"streams":[{"codec_type":"video","width":320,"height":180,"duration":"2","r_frame_rate":"24/1"}]}"#).unwrap();
         let mut caps = cutdown_core::HardwareCapabilities::default();
         caps.encoders.insert("libx264".into(), Default::default());
@@ -1034,6 +1059,7 @@ mod tests {
             source.clone(),
             Default::default(),
             Some(first.clone()),
+            None,
         )
         .unwrap();
         assert_eq!(suggest(&jobs), second);
@@ -1043,6 +1069,7 @@ mod tests {
             source.clone(),
             Default::default(),
             Some(first.clone()),
+            None,
         )
         .unwrap();
         assert_eq!(jobs.queue.items()[1].destination.as_ref(), Some(&second));
@@ -1064,10 +1091,11 @@ mod tests {
             source.clone(),
             Default::default(),
             Some(name("game_cutdown.mp4")),
+            None,
         )
         .unwrap();
         let copy = |jobs: &mut Jobs, id| {
-            let new_id = duplicate_item(jobs, id, None).unwrap();
+            let new_id = duplicate_item(jobs, id).unwrap();
             jobs.queue
                 .items()
                 .iter()
@@ -1082,7 +1110,28 @@ mod tests {
         jobs.queue.start_next().unwrap();
         jobs.queue.cancel(original).unwrap();
         assert_eq!(copy(&mut jobs, original), name("game_cutdown_5.mp4"));
-        assert!(duplicate_item(&mut jobs, 99, None).is_err());
+        assert!(duplicate_item(&mut jobs, 99).is_err());
+    }
+
+    #[test]
+    fn duplicates_of_unnamed_jobs_stay_in_their_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("game.mkv");
+        let folder = dir.path().join("chosen");
+        std::fs::create_dir(&folder).unwrap();
+        let mut jobs = Jobs::default();
+        let mut add =
+            |folder| add_item(&mut jobs, source.clone(), Default::default(), None, folder).unwrap();
+        let chosen = add(Some(folder.clone()));
+        let beside_source = add(None);
+        for (id, expected) in [(chosen, folder.as_path()), (beside_source, dir.path())] {
+            let copy = duplicate_item(&mut jobs, id).unwrap();
+            // The original takes the first name when it starts.
+            assert_eq!(
+                pending(&jobs, copy).unwrap().destination,
+                Some(expected.join("game_cutdown_2.mp4"))
+            );
+        }
     }
 
     #[test]
@@ -1091,11 +1140,11 @@ mod tests {
         let source = dir.path().join("game.mkv");
         let mut jobs = Jobs::default();
         // Without a destination, the running export uses the default name.
-        let original = add_item(&mut jobs, source.clone(), Default::default(), None).unwrap();
+        let original = add_item(&mut jobs, source.clone(), Default::default(), None, None).unwrap();
         jobs.runner = Some(CancellationToken::new());
         let running = jobs.queue.start_next().unwrap();
 
-        let copy = duplicate_item(&mut jobs, original, None).unwrap();
+        let copy = duplicate_item(&mut jobs, original).unwrap();
 
         let items = jobs.queue.items();
         assert_eq!(items[0].id, running.id);

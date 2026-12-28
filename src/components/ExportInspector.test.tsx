@@ -554,6 +554,21 @@ describe("Remove audio", () => {
   });
 });
 
+it.each([
+  [null, "Add to queue"],
+  [1, "Update in queue"],
+])("asks for a file name before exporting or queueing (item %s)", (editingQueueItemId, queue) => {
+  const props = { editingQueueItemId, autoEstimate };
+  mount(fit100, props);
+  expect([button("Export").disabled, button(queue).disabled]).toEqual([false, false]);
+  expect(labelled("File name").getAttribute("aria-invalid")).not.toBe("true");
+
+  mount(fit100, { ...props, outputFileStem: "  ", fileNameMissing: true });
+  expect([button("Export").disabled, button(queue).disabled]).toEqual([true, true]);
+  const error = labelled("File name").getAttribute("aria-describedby")!;
+  expect(document.getElementById(error)!.textContent).toBe("Enter a file name.");
+});
+
 it("keeps Cancel level with the buttons that replace it", () => {
   const progress = {
     percent: 40, elapsedSeconds: 1, etaSeconds: 5, speed: 2, pass: 1, passes: 1, attempt: 1,

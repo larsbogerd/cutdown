@@ -2,7 +2,7 @@
 //! Settings are copied at insertion. A failed item never blocks the next claim.
 use crate::*;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +20,9 @@ pub struct QueueItem {
     pub id: u64,
     pub source: PathBuf,
     pub destination: Option<PathBuf>,
+    /// Where a job without a destination saves its file. Kept from when the job was
+    /// added, because the remembered folder can change before the job starts.
+    pub folder: Option<PathBuf>,
     pub settings: ExportSettings,
     pub status: QueueItemStatus,
 }
@@ -42,6 +45,7 @@ impl BatchQueue {
             source,
             settings,
             destination: None,
+            folder: None,
             status: QueueItemStatus::Pending,
         });
         id
@@ -68,6 +72,7 @@ impl BatchQueue {
             id: self.next_id,
             source: self.items[pos].source.clone(),
             destination: Some(destination),
+            folder: self.items[pos].folder.clone(),
             settings: self.items[pos].settings.clone(),
             status: QueueItemStatus::Pending,
         };
@@ -94,7 +99,13 @@ impl BatchQueue {
         self.items.insert(to, item);
         Ok(())
     }
-    /// Editing a finished job puts it back into the pending list.
+    pub fn set_folder(&mut self, id: u64, folder: Option<PathBuf>) -> Result<()> {
+        let pos = self.editable(id)?;
+        self.items[pos].folder = folder;
+        Ok(())
+    }
+    /// Editing a finished job puts it back into the pending list. Without a destination,
+    /// the job gets a default name in the folder that it already had.
     pub fn update(
         &mut self,
         id: u64,
@@ -104,6 +115,11 @@ impl BatchQueue {
         let pos = self.editable(id)?;
         let item = &mut self.items[pos];
         item.settings = settings;
+        if destination.is_none()
+            && let Some(folder) = item.destination.as_deref().and_then(Path::parent)
+        {
+            item.folder = Some(folder.to_owned());
+        }
         item.destination = destination;
         item.status = QueueItemStatus::Pending;
         Ok(())
@@ -244,6 +260,20 @@ mod tests {
         assert_eq!(q.next_pending().unwrap().settings.trim_in, 3.0);
         q.remove(ids[1]).unwrap();
         assert_eq!(q.items()[0].settings, Default::default());
+    }
+
+    #[test]
+    fn update_without_a_destination_keeps_the_folder() {
+        let mut q = BatchQueue::default();
+        let id = q.add("clips/a.mkv".into(), Default::default());
+        q.update(id, Default::default(), Some("chosen/a.mp4".into()))
+            .unwrap();
+        assert_eq!(q.items()[0].folder, None);
+        for _ in 0..2 {
+            q.update(id, Default::default(), None).unwrap();
+            assert_eq!(q.items()[0].destination, None);
+            assert_eq!(q.items()[0].folder, Some("chosen".into()));
+        }
     }
 
     #[test]

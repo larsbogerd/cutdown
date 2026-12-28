@@ -9,6 +9,7 @@ import type {
 import type { PresetSelection } from "./history";
 import {
   applyPreset,
+  createBatchTemplate,
   createMatchSourceSettings,
   matchSourceFormat,
   normalizeSavedFormat,
@@ -16,44 +17,21 @@ import {
 
 export const MATCH_SOURCE_PRESET: PresetSelection = { name: "Match source", builtIn: true };
 
-/** Settings without anything that belongs to one clip. */
-export function withoutClipEdits(
-  settings: ExportSettings,
-  baseResolution: Resolution
-): ExportSettings {
-  const { audio } = settings;
-  return {
-    ...settings,
-    trimIn: 0,
-    trimOut: null,
-    crop: null,
-    resolution: baseResolution,
-    audio:
-      audio === "mute"
-        ? "mute"
-        : {
-            tracks: {
-              ...audio.tracks,
-              trackMode: audio.tracks.trackMode === "all" ? "all" : "first",
-              audioIndices: [],
-            },
-          },
-  };
-}
-
 /**
  * What a newly opened clip starts with. A chosen preset stays. Loose edits were
- * meant for the previous clip, so they make way for Match source.
+ * meant for the previous clip, so they make way for Match source. The picked tracks
+ * only have a meaning for the previous clip: all of its tracks, none, or the first.
  */
 export function newClipSettings(
   current: ExportSettings,
   baseResolution: Resolution,
   activePreset: PresetSelection | null,
+  previousMedia: MediaInfo | null,
   media: MediaInfo,
   capabilities: HardwareCapabilities | null
 ): { settings: ExportSettings; activePreset: PresetSelection; baseResolution: Resolution } {
   const settings = activePreset
-    ? withoutClipEdits(current, baseResolution)
+    ? createBatchTemplate(current, previousMedia, baseResolution)
     : createMatchSourceSettings();
   return {
     settings: matchSourceFormat(settings, media, capabilities).settings,
@@ -64,11 +42,15 @@ export function newClipSettings(
 
 type ClipEdits = Pick<ExportSettings, "trimIn" | "trimOut" | "crop">;
 
+// Hides rounding noise, like the check for the end of the clip in the editor, but
+// stays well below one frame. At 240 fps, a frame takes 4.2 ms.
+const TRIM_TOLERANCE = 1e-4;
+
 export function hasUnsavedClipEdits(current: ClipEdits, saved: ClipEdits, duration: number) {
   const a = current.crop;
   const b = saved.crop;
-  return Math.abs(current.trimIn - saved.trimIn) > 0.005 ||
-    Math.abs((current.trimOut ?? duration) - (saved.trimOut ?? duration)) > 0.005 ||
+  return Math.abs(current.trimIn - saved.trimIn) > TRIM_TOLERANCE ||
+    Math.abs((current.trimOut ?? duration) - (saved.trimOut ?? duration)) > TRIM_TOLERANCE ||
     a?.x !== b?.x || a?.y !== b?.y || a?.width !== b?.width || a?.height !== b?.height;
 }
 

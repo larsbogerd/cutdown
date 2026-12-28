@@ -1,5 +1,13 @@
 import { formatTimecode } from "./format";
 
+/**
+ * The index of the last frame of a clip. Durations are often rounded to a millisecond
+ * or a microsecond, in both directions, which is always less than half a frame.
+ */
+export function lastFrameIndex(duration: number, fps: number): number {
+  return Math.max(0, Math.round(duration * fps) - 1);
+}
+
 // Keep at most 100 frames in view at full zoom, even on a narrow timeline.
 export function maxTimelineZoom(duration: number, frameDuration: number): number {
   const frames = duration / (frameDuration > 0 ? frameDuration : 1 / 60);
