@@ -579,8 +579,14 @@ describe("H3: audio trackMode defaults, selection & batch templates", () => {
       },
     });
 
-    // Muted stays muted
+    // Muted stays muted, and so does a clip with every track deselected
     expect(normalizeTemplateAudio("mute", multiTrackMedia)).toBe("mute");
+    const noneSelected = {
+      tracks: { ...singleTrackPicked.audio.tracks, audioIndices: [] },
+    };
+    expect(normalizeTemplateAudio(noneSelected, multiTrackMedia)).toBe("mute");
+    const oneTrack = { ...multiTrackMedia, audioTracks: multiTrackMedia.audioTracks.slice(0, 1) };
+    expect(normalizeTemplateAudio(noneSelected, oneTrack)).toBe("mute");
   });
 });
 

@@ -108,6 +108,7 @@ export function TrimTimeline({
   const [inDraft, setInDraft] = useState(timelineTimecode(trimIn));
   const [outDraft, setOutDraft] = useState(timelineTimecode(trimOut));
   const [editingField, setEditingField] = useState<"in" | "out" | null>(null);
+  const skipNextBlurRef = useRef(false);
   const [zoomedStrip, setZoomedStrip] = useState<LoadedStrip | null>(null);
   const [loadingStrip, setLoadingStrip] = useState<StripWindow | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
@@ -499,9 +500,13 @@ export function TrimTimeline({
     }
   };
 
+  // An untouched timecode keeps the exact time, which can lie between two frames.
+  const parseDraft = (draft: string, committed: number) =>
+    draft === timelineTimecode(committed) ? committed : parseTimecode(draft, fps);
+
   const commitIn = () => {
     setEditingField(null);
-    const parsed = parseTimecode(inDraft, fps);
+    const parsed = parseDraft(inDraft, trimIn);
     if (parsed === null || duration <= 0) {
       setInDraft(timelineTimecode(trimIn));
       return;
@@ -514,7 +519,7 @@ export function TrimTimeline({
 
   const commitOut = () => {
     setEditingField(null);
-    const parsed = parseTimecode(outDraft, fps);
+    const parsed = parseDraft(outDraft, trimOut);
     if (parsed === null || duration <= 0) {
       setOutDraft(timelineTimecode(trimOut));
       return;
@@ -561,11 +566,18 @@ export function TrimTimeline({
       aria-label={field === "in" ? "Start time" : "End time"}
       onFocus={() => setEditingField(field)}
       onChange={(e) => setDraft(e.target.value)}
-      onBlur={commit}
+      onBlur={() => {
+        if (skipNextBlurRef.current) {
+          skipNextBlurRef.current = false;
+          return;
+        }
+        commit();
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
           e.currentTarget.blur();
         } else if (e.key === "Escape") {
+          skipNextBlurRef.current = true;
           setEditingField(null);
           setDraft(timelineTimecode(committed));
           e.currentTarget.blur();

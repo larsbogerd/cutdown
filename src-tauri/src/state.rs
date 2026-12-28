@@ -483,7 +483,7 @@ mod tests {
             event["items"][1],
             json!({
                 "item": {
-                    "id": ids[1], "source": "next.mov", "destination": null,
+                    "id": ids[1], "source": "next.mov", "destination": null, "folder": null,
                     "settings": cutdown_core::ExportSettings::default(), "status": "running"
                 },
                 "fileName": "next.mov", "durationSeconds": null, "resolutionLabel": null,
@@ -609,6 +609,60 @@ mod tests {
             .configure_with(AppSettings::default(), |_| {})
             .unwrap();
         assert_eq!(state.store.load().unwrap().window_size, Some(size));
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_does_not_move_later_jobs_to_its_folder() {
+        use crate::commands::{add_item, default_destination};
+        let temp = tempfile::tempdir().unwrap();
+        let [clips, a, b] = ["clips", "a", "b"].map(|name| temp.path().join(name));
+        let remember = AppSettings {
+            remember_last_output_folder: true,
+            last_output_folder: Some(b.to_string_lossy().into()),
+            ..Default::default()
+        };
+        let forget = AppSettings {
+            remember_last_output_folder: false,
+            ..remember.clone()
+        };
+        // What an unnamed job uses, before and after the named job finishes.
+        for (settings, before, after) in [(remember, &b, &a), (forget, &clips, &clips)] {
+            let state = app_state(temp.path(), settings).await;
+            let mut jobs = Jobs::default();
+            let mut add = |name: &str, destination| {
+                let folder = state.output_folder().map(Into::into);
+                add_item(
+                    &mut jobs,
+                    clips.join(name),
+                    Default::default(),
+                    destination,
+                    folder,
+                )
+                .unwrap()
+            };
+            add("one.mkv", Some(a.join("one.mp4")));
+            add("two.mkv", None);
+
+            let first = jobs.queue.start_next().unwrap();
+            state.remember_folder(first.destination.as_ref().unwrap());
+            let error = CutdownError::new("Already checked");
+            jobs.queue.finish(first.id, Err(error)).unwrap();
+            let folder = state.output_folder().map(Into::into);
+            let source = clips.join("three.mkv");
+            add_item(&mut jobs, source, Default::default(), None, folder).unwrap();
+
+            for (name, folder) in [("two_cutdown.mp4", before), ("three_cutdown.mp4", after)] {
+                let item = jobs.queue.start_next().unwrap();
+                let output = default_destination(
+                    &jobs,
+                    &item.source,
+                    item.folder.as_deref(),
+                    item.settings.container,
+                );
+                assert_eq!(output.unwrap(), folder.join(name));
+                jobs.queue.cancel(item.id).unwrap();
+            }
+        }
     }
 
     #[tokio::test]

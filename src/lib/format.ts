@@ -359,6 +359,7 @@ export function resolveSelectedAudioIndices(
 /**
  * Normalize audio selection for reusable templates (bulk queue & custom presets)
  * so clip-specific track indices never break files with different track counts.
+ * Deselecting every track means no audio. A clip without tracks has no such choice.
  */
 export function normalizeTemplateAudio(
   audio: AudioSelection,
@@ -375,11 +376,12 @@ export function normalizeTemplateAudio(
     };
   }
 
-  if (media && media.audioTracks.length > 1) {
+  if (media && media.audioTracks.length > 0) {
     const selected = resolveSelectedAudioIndices(audio, media);
-    const allSelected = media.audioTracks.every((t) =>
-      selected.includes(t.audioIndex)
-    );
+    if (selected.length === 0) return "mute";
+    const allSelected =
+      media.audioTracks.length > 1 &&
+      media.audioTracks.every((t) => selected.includes(t.audioIndex));
     if (allSelected) {
       return {
         tracks: {

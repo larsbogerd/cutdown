@@ -351,10 +351,11 @@ export async function queueAdd(
 
 export async function queueBulkAdd(
   sources: string[],
-  settings: ExportSettings
+  settings: ExportSettings,
+  folder: string | null
 ): Promise<QueueStateEvent | null> {
   if (!isTauriEnvironment()) return null;
-  const raw = await invoke<unknown>("queue_bulk_add", { sources, settings });
+  const raw = await invoke<unknown>("queue_bulk_add", { sources, settings, folder });
   return raw ? normalizeQueueState(raw) : null;
 }
 

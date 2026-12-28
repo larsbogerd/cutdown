@@ -1,5 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { maxTimelineZoom, rulerTicks, zoomAtPosition } from "./timeline";
+import { lastFrameIndex, maxTimelineZoom, rulerTicks, zoomAtPosition } from "./timeline";
+
+describe("lastFrameIndex", () => {
+  it.each([24000 / 1001, 24, 30000 / 1001, 60000 / 1001, 60, 240])(
+    "finds the last frame at %s fps for exact and rounded durations", (fps) => {
+      for (const frames of [1, 2, 32, 1000, 86_401]) {
+        const exact = frames / fps;
+        const durations = [exact];
+        for (const unit of [1000, 1e6]) {
+          durations.push(Math.floor(exact * unit) / unit, Math.ceil(exact * unit) / unit);
+        }
+        for (const duration of durations) {
+          expect(lastFrameIndex(duration, fps)).toBe(frames - 1);
+        }
+      }
+    }
+  );
+
+  it("reaches frame 31 of a 32-frame clip and ignores a sliver after the last frame", () => {
+    expect(lastFrameIndex(0.533333, 60)).toBe(31);
+    expect(lastFrameIndex(0.54, 60)).toBe(31);
+    expect(lastFrameIndex(0, 60)).toBe(0);
+  });
+});
 
 describe("timeline zoom", () => {
   it.each([24, 30000 / 1001, 60, 120])("makes individual frames reachable at %s fps", (fps) => {

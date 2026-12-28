@@ -1,6 +1,7 @@
+import { flushSync } from "react-dom";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueueTimecodes } from "./lib/queueTimecodes";
-import { maxTimelineZoom } from "./lib/timeline";
+import { lastFrameIndex, maxTimelineZoom } from "./lib/timeline";
 import { resolvePlaybackStart } from "./lib/playback";
 import { playExportSound } from "./lib/exportSound";
 import {
@@ -34,6 +35,7 @@ import type {
   MenuAction,
   Preset,
   PreviewSession,
+  QueueItem,
   QueueItemView,
   QueueStateEvent,
   Resolution,
@@ -135,7 +137,6 @@ import {
   newClipSettings,
   opensShortcuts,
   sameJson,
-  withoutClipEdits,
 } from "./lib/clipActions";
 import { pressableControl, spacePressesControl } from "./lib/shortcuts";
 import { Banner } from "./components/controls";
@@ -171,7 +172,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 // Only text fields own an undo stack. A focused picker still edits the clip.
-function hasTextUndo(target: EventTarget | null): boolean {
+function hasTextUndo(target: EventTarget | null): target is HTMLElement {
   return isEditableElement(target) && !(target instanceof HTMLSelectElement);
 }
 
@@ -706,9 +707,32 @@ export default function App() {
     );
   }, [hasUnsavedEdits]);
 
+  const editorRef = useRef<{
+    unsaved: boolean;
+    itemId: number | null;
+    settings: ExportSettings;
+    outputFolder: string;
+    outputFileStem: string;
+  }>(null!);
+  editorRef.current = {
+    unsaved: hasUnsavedEdits,
+    itemId: editingQueueItemId,
+    settings,
+    outputFolder,
+    outputFileStem,
+  };
+  // What the editor held when the user last agreed to replace it. A clip can take a
+  // while to load, and edits made in the meantime are not part of that.
+  const replaceableEditsRef = useRef<object | null>(null);
+  const keepChangesCountRef = useRef(0);
+
   const requestChange = useCallback((proceed: () => void) => {
     if (modalOpen) return;
+    const { unsaved: _, itemId: __, ...edits } = editorRef.current;
+    replaceableEditsRef.current = edits;
     if (hasUnsavedEdits) {
+      // This request replaces a clip that is still loading, also when it is cancelled.
+      keepChangesCountRef.current += 1;
       setSaveError(null);
       setPendingChange(() => proceed);
     } else {
@@ -740,38 +764,55 @@ export default function App() {
     }
   }, []);
 
-  // Load a clip into the workbench
+  // Load a clip into the workbench, or a queue item to edit
   const loadClip = useCallback(
-    async (
-      path: string,
-      overrideSettings?: ExportSettings,
-      queueItemId: number | null = null,
-      overrideDestination?: string | null
-    ) => {
+    async (path: string, item: QueueItem | null = null) => {
       const seq = ++loadSeqRef.current;
+      const keepChangesCount = keepChangesCountRef.current;
+      const replaced = () =>
+        seq !== loadSeqRef.current || keepChangesCount !== keepChangesCountRef.current;
 
       setClipLoadError(null);
       setPlaying(false);
       setShuttleRate(0);
-      setSplitModalOpen(false);
 
+      let probed: MediaInfo;
       try {
-        const probed = await probeClip(path);
-        if (seq !== loadSeqRef.current) return;
+        probed = await probeClip(path);
+      } catch (err) {
+        if (!replaced()) setClipLoadError(normalizeCutdownError(err).summary);
+        return;
+      }
+      if (replaced()) return;
 
+      // Until here the open clip stays as it is, in case the new one fails. It could
+      // also be edited, so finish a value that is still being typed and ask again.
+      const typing = document.activeElement;
+      if (hasTextUndo(typing) && !typing.closest("dialog")) flushSync(() => typing.blur());
+      const { unsaved, itemId, ...edits } = editorRef.current;
+      if (unsaved && !sameJson(edits, replaceableEditsRef.current)) {
+        // Loading the same item again would only drop the edits that it is open for.
+        if (item && item.id === itemId) return;
+        setSaveError(null);
+        setPendingChange(() => () => void showClip());
+        return;
+      }
+      await showClip();
+
+      async function showClip() {
         // Another queue item of the same, unchanged file keeps the preview and playhead.
         const keepPreview =
-          queueItemId !== null &&
+          item !== null &&
           previewPathRef.current === path &&
           sameJson(mediaRef.current, probed);
 
-        // Until here the open clip stays as it is, in case the new one fails.
         cancelCropSession();
         if (!keepPreview) {
           dropPreview();
           setTimelineZoom(1);
           setSoloAudioTrackIndex(null);
         }
+        setSplitModalOpen(false);
         setLastExportResult(null);
         setLastExportError(null);
         setEstimate(null);
@@ -780,13 +821,13 @@ export default function App() {
         setCropAspect("free");
         setCustomCropAspectRatio(null);
         setMedia(probed);
-        setEditingQueueItemId(queueItemId);
+        setEditingQueueItemId(item?.id ?? null);
         setOpenedOutput(null);
 
         let nextSettings: ExportSettings;
-        if (overrideSettings) {
+        if (item) {
           nextSettings = matchSourceFormat(
-            normalizeSavedFormat(overrideSettings),
+            normalizeSavedFormat(item.settings),
             probed,
             capabilitiesRef.current
           ).settings;
@@ -801,8 +842,8 @@ export default function App() {
           baseResolutionRef.current = match
             ? match.preset.settings.resolution
             : deriveBaseResolutionFromCropped(
-                overrideSettings.resolution,
-                overrideSettings.crop,
+                item.settings.resolution,
+                item.settings.crop,
                 probed
               );
         } else {
@@ -810,6 +851,7 @@ export default function App() {
             settingsRef.current,
             baseResolutionRef.current,
             activePresetRef.current,
+            mediaRef.current,
             probed,
             capabilitiesRef.current
           );
@@ -832,16 +874,16 @@ export default function App() {
         };
 
         // Suggest output path (store stem only; extension is locked to container)
-        if (overrideDestination) {
+        if (item?.destination) {
           showOutput(
-            folderFromPath(overrideDestination),
-            stripKnownVideoExtension(fileNameFromPath(overrideDestination))
+            folderFromPath(item.destination),
+            stripKnownVideoExtension(fileNameFromPath(item.destination))
           );
         } else {
           const preferredFolder =
-            appSettings.rememberLastOutputFolder && appSettings.lastOutputFolder
-              ? appSettings.lastOutputFolder
-              : null;
+            item?.folder ||
+            (appSettings.rememberLastOutputFolder && appSettings.lastOutputFolder) ||
+            null;
           try {
             const suggested = await suggestOutputPath(
               path,
@@ -861,10 +903,6 @@ export default function App() {
         }
 
         if (!keepPreview) await loadPreview(path);
-      } catch (err) {
-        if (seq !== loadSeqRef.current) return;
-        const norm = normalizeCutdownError(err);
-        setClipLoadError(norm.summary);
       }
     },
     [appSettings, cancelCropSession, dropPreview, loadPreview]
@@ -911,7 +949,8 @@ export default function App() {
     setOutputFileStem("");
     setOutputFolder("");
     setSplitModalOpen(false);
-    setSettings((prev) => withoutClipEdits(prev, baseResolutionRef.current));
+    const closed = mediaRef.current;
+    setSettings((prev) => createBatchTemplate(prev, closed, baseResolutionRef.current));
   }, [exporting, cancelCropSession, dropPreview]);
 
   const handleCloseClip = useCallback(() => {
@@ -1004,11 +1043,17 @@ export default function App() {
   queueExpandedRef.current = queueExpanded;
   const requestLoad = (...args: Parameters<typeof loadClip>) =>
     requestChange(() => void loadClip(...args));
+  // With remembered folders on, added files go where the editor says. Later exports can
+  // change the remembered folder, but not the folder of items that are already queued.
+  const batchFolder = () => {
+    if (!appSettings.rememberLastOutputFolder || !appSettings.lastOutputFolder) return null;
+    return (media && outputFolder) || appSettings.lastOutputFolder;
+  };
   const dropRef = useRef<(paths: string[], overQueue: boolean) => void>(() => {});
   dropRef.current = (paths, overQueue) => {
     const addFiles = () => {
       const template = createBatchTemplate(settings, media, baseResolutionRef.current);
-      void queueBulkAdd(paths, template)
+      void queueBulkAdd(paths, template, batchFolder())
         .then((res) => {
           if (res) {
             setQueueItems(res.items);
@@ -1283,7 +1328,7 @@ export default function App() {
       stopPlayback();
       const fps = frameDuration > 0 ? 1 / frameDuration : 60;
       const currentFrame = Math.floor(currentTime * fps + 1e-4);
-      const maxFrame = Math.max(0, Math.floor(clipDuration * fps) - 1);
+      const maxFrame = lastFrameIndex(clipDuration, fps);
       const nextFrame = Math.max(0, Math.min(maxFrame, currentFrame + deltaFrames));
       seekTo(nextFrame / fps);
     },
@@ -1875,20 +1920,28 @@ export default function App() {
     return clearPreviewCache();
   };
 
+  const failSave = (message: string) => {
+    if (pendingChange) setSaveError(message);
+    else setAppError(message);
+    return false;
+  };
+
+  /** What to fix before the open clip can go into the queue. The same as for Export. */
+  const getQueueBlocker = () => {
+    if (formatError) return "Choose an available file type and codec";
+    if (isOverSizeLimit(settings, estimate)) return "Adjust the export size";
+    return buildOutputFileName(outputFileStem, settings.container) ? null : "Enter a file name";
+  };
+
   const handleAddCurrentToQueue = async () => {
-    if (formatError) {
-      setSaveError("Choose an available file type and codec before adding this clip to the queue.");
-      return false;
-    }
-    if (!media || isOverSizeLimit(settings, estimate)) {
-      setSaveError("Adjust the export size before adding this clip to the queue.");
-      return false;
-    }
+    if (!media) return false;
+    const blocker = getQueueBlocker();
+    if (blocker) return failSave(`${blocker} before adding this clip to the queue.`);
     applyCropSession();
-    const fullName = buildOutputFileName(outputFileStem, settings.container);
-    const dest = fullName
-      ? joinPath(outputFolder || folderFromPath(media.path), fullName)
-      : null;
+    const dest = joinPath(
+      outputFolder || folderFromPath(media.path),
+      buildOutputFileName(outputFileStem, settings.container)
+    );
     try {
       const res = await queueAdd(media.path, settings, dest);
       if (!res) throw new Error("Could not add the clip to the queue.");
@@ -1902,41 +1955,32 @@ export default function App() {
       setQueueExpanded(true);
       return true;
     } catch (err) {
-      const message = normalizeCutdownError(err).summary;
-      if (pendingChange) setSaveError(message);
-      else setAppError(message);
-      return false;
+      return failSave(normalizeCutdownError(err).summary);
     }
   };
 
   const handleUpdateQueueItem = async (): Promise<boolean> => {
     if (!media || editingQueueItemId === null) return false;
-    const fail = (message: string) => {
-      if (pendingChange) setSaveError(message);
-      else setAppError(message);
-      return false;
-    };
-    if (formatError) {
-      return fail("Choose an available file type and codec before updating the queue item.");
-    }
-    if (isOverSizeLimit(settings, estimate)) {
-      return fail("Adjust the export size before updating the queue item.");
-    }
+    const blocker = getQueueBlocker();
+    if (blocker) return failSave(`${blocker} before updating the queue item.`);
     applyCropSession();
-    const fullName = buildOutputFileName(outputFileStem, settings.container);
-    const dest = fullName
-      ? joinPath(outputFolder || folderFromPath(media.path), fullName)
-      : null;
+    const dest = joinPath(
+      outputFolder || folderFromPath(media.path),
+      buildOutputFileName(outputFileStem, settings.container)
+    );
     try {
       const res = await queueUpdate(editingQueueItemId, settings, dest);
       if (!res) throw new Error("Could not update the queue item.");
-      if (mediaRef.current === media) savedEdits.current = settings;
+      // Another item can have opened in the meantime.
+      if (mediaRef.current === media) {
+        savedEdits.current = settings;
+        setEditingQueueItemId(null);
+      }
       setQueueItems(res.items);
       setQueueRunning(res.running);
-      setEditingQueueItemId(null);
       return true;
     } catch (err) {
-      return fail(normalizeCutdownError(err).summary);
+      return failSave(normalizeCutdownError(err).summary);
     }
   };
 
@@ -1962,12 +2006,7 @@ export default function App() {
         (v) => v.item.id === res.duplicatedItemId
       );
       if (copy) {
-        requestLoad(
-          copy.item.source,
-          copy.item.settings,
-          copy.item.id,
-          copy.item.destination
-        );
+        requestLoad(copy.item.source, copy.item);
       }
     } catch (err) {
       setAppError(normalizeCutdownError(err).summary);
@@ -1983,7 +2022,7 @@ export default function App() {
       baseResolutionRef.current
     );
     try {
-      const res = await queueBulkAdd(files, template);
+      const res = await queueBulkAdd(files, template, batchFolder());
       if (res) {
         setQueueItems(res.items);
         setQueueRunning(res.running);
@@ -2373,12 +2412,7 @@ export default function App() {
                 onSelectItem={(view) => {
                   // Loading it again would drop the edits that it is open for.
                   if (itemUnsaved && view.item.id === editingQueueItemId) return;
-                  requestLoad(
-                    view.item.source,
-                    view.item.settings,
-                    view.item.id,
-                    view.item.destination
-                  );
+                  requestLoad(view.item.source, view.item);
                 }}
                 onReorderItem={(id, to) =>
                   void queueReorder(id, to)
@@ -2525,6 +2559,11 @@ export default function App() {
           activePreset={activePreset}
           outputFileStem={outputFileStem}
           outputFolder={outputFolder}
+          fileNameMissing={
+            !!media &&
+            openedOutput !== null &&
+            !buildOutputFileName(outputFileStem, settings.container)
+          }
           aspectRatioLocked={aspectRatioLocked}
           soloAudioTrackIndex={soloAudioTrackIndex}
           exporting={exporting}
