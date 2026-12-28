@@ -56,14 +56,71 @@ pub fn available_path(desired: &Path, reserved: &HashSet<PathBuf>) -> Result<Pat
 /// the part and any pass logs together, even when the future is dropped.
 pub fn private_part(destination: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     let dest = std::path::absolute(destination)?;
-    let dir = tempfile::Builder::new().prefix(".cutdown-").tempdir_in(
-        dest.parent()
-            .ok_or_else(|| CutdownError::new("Choose an output folder."))?,
-    )?;
-    let mut name = dest.file_name().unwrap().to_os_string();
-    name.push(".cutdown.part");
-    let part = dir.path().join(name);
+    let folder = dest
+        .parent()
+        .ok_or_else(|| CutdownError::new("Choose an output folder."))?;
+    let dir = tempfile::Builder::new()
+        .prefix(".cutdown-")
+        .tempdir_in(folder)
+        .map_err(|e| folder_error(folder, e))?;
+    let part = part_path(dir.path(), &dest);
     Ok((dir, part))
+}
+
+fn part_path(dir: &Path, destination: &Path) -> PathBuf {
+    let mut name = destination.file_name().unwrap().to_os_string();
+    name.push(".cutdown.part");
+    dir.join(name)
+}
+
+/// Picks a free output name and reserves its staging directory, after checking
+/// that the finished file can be published there. This can block for as long as
+/// macOS shows a folder permission prompt, so keep it off the async threads.
+pub fn stage_output(
+    desired: &Path,
+    reserved: &HashSet<PathBuf>,
+) -> Result<(PathBuf, tempfile::TempDir, PathBuf)> {
+    let folder = desired
+        .parent()
+        .ok_or_else(|| CutdownError::new("Choose an output folder."))?;
+    // Opening the folder for listing raises the macOS prompt. Publishing doesn't
+    // need this to succeed, so the writes below decide whether the folder works.
+    let _ = fs::read_dir(folder);
+    // Create this first: it explains a bad folder better than `available_path`.
+    let (dir, _) = private_part(desired)?;
+    let output = available_path(desired, reserved)?;
+    let part = part_path(dir.path(), &output);
+    rehearse_publication(&part, &dir.path().with_added_extension("probe"))
+        .map_err(|e| folder_error(folder, e))?;
+    Ok((output, dir, part))
+}
+
+/// Publishes an empty file the way the export will be, so a refusal happens
+/// before the encode instead of after it.
+fn rehearse_publication(part: &Path, probe: &Path) -> io::Result<()> {
+    fs::write(part, b"")?;
+    publish_atomic_no_overwrite(part, probe)?;
+    // Some shares allow adding files but not removing them. Exports still work there.
+    let _ = fs::remove_file(probe);
+    Ok(())
+}
+
+fn folder_error(folder: &Path, error: io::Error) -> CutdownError {
+    let folder = folder.display();
+    match error.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            CutdownError::new(format!(
+                "Cutdown isn't allowed to save in {folder}. Allow access or choose another folder."
+            ))
+        }
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => CutdownError::new(format!(
+            "The output folder {folder} doesn't exist. Choose another folder."
+        )),
+        io::ErrorKind::StorageFull => error.into(),
+        _ => CutdownError::new(format!(
+            "Cutdown couldn't save in {folder}. Choose another folder. {error}"
+        )),
+    }
 }
 
 /// A same-volume hard link creates the complete destination atomically or fails
@@ -150,5 +207,36 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read(dest).unwrap(), b"first");
+    }
+
+    #[test]
+    fn staging_numbers_past_collisions_and_leaves_only_its_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let desired = d.path().join("out.mp4");
+        fs::write(&desired, b"old").unwrap();
+        let entries = || fs::read_dir(d.path()).unwrap().count();
+
+        let (output, dir, part) = stage_output(&desired, &HashSet::new()).unwrap();
+        assert_eq!(output, d.path().join("out_2.mp4"));
+        assert_eq!(part, dir.path().join("out_2.mp4.cutdown.part"));
+        // FFmpeg refuses to overwrite, so the rehearsal must not leave the part.
+        assert!(!part.exists());
+        assert_eq!(entries(), 2);
+
+        // Another writer takes the name during the encode.
+        fs::write(&output, b"theirs").unwrap();
+        fs::write(&part, b"ours").unwrap();
+        assert_eq!(
+            publish_atomic_no_overwrite(&part, &output)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let next = available_path(&desired, &HashSet::new()).unwrap();
+        publish_atomic_no_overwrite(&part, &next).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"theirs");
+        assert_eq!(fs::read(next).unwrap(), b"ours");
+        drop(dir);
+        assert_eq!(entries(), 3);
     }
 }
