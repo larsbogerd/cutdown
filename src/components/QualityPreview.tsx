@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Contrast, Loader2, X } from "lucide-react";
 import { cancelQualitySample, normalizeCutdownError, previewQualitySample } from "../lib/ipc";
 import type { ExportSettings, MediaInfo, QualitySample } from "../types/ipc";
-import { Button, IconButton } from "./controls";
+import { Button, IconButton, Notice } from "./controls";
 
 interface Request {
   id: string;
@@ -83,9 +83,13 @@ export function QualityPreview({ media, settings, time, stage, cropping, busy }:
     <>
       {stale || error ? (
         <>
-          <span role="status" className="truncate text-ui text-ink-2" title={error}>
-            {stale ? "Sample out of date" : error}
-          </span>
+          {stale ? (
+            <span role="status" className="truncate text-ui text-ink-2">Sample out of date</span>
+          ) : (
+            <Notice tone="error" className="min-w-0">
+              <p className="truncate" title={error}>{error}</p>
+            </Notice>
+          )}
           <Button disabled={busy} onClick={start}>Refresh</Button>
         </>
       ) : visible && stage.current ? (
@@ -120,7 +124,9 @@ export function QualityPreview({ media, settings, time, stage, cropping, busy }:
           {busy ? "Preview paused" : "Encoding sample…"}
         </span>
       )}
-      <IconButton label="Dismiss quality preview" onClick={dismiss}><X className="w-4 h-4" /></IconButton>
+      <IconButton className="order-last" label="Dismiss quality preview" onClick={dismiss}>
+        <X className="w-4 h-4" />
+      </IconButton>
     </>
   );
 }

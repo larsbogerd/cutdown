@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { BookmarkPlus, Check, ChevronRight, Headphones, Link2, Trash2, Unlink2, X } from "lucide-react";
 import type {
   ContainerFormat,
@@ -26,6 +26,7 @@ import {
   codecUnavailableReason,
   CONTAINER_CODECS,
   containerUnavailableReason,
+  createDefaultSettings,
   cropToDisplayDimensions,
   describeFix,
   describeSizeWarning,
@@ -301,22 +302,16 @@ export function ExportInspector({
     });
   };
 
+  // Each load gets a new MediaInfo, even when two queue items share a path.
+  const beforeMute = useRef<{ media: MediaInfo | null; audio: ExportSettings["audio"] } | null>(null);
   const toggleMute = () => {
     if (audioMuted) {
-      onSettingsChange({
-        ...settings,
-        audio: {
-          tracks: {
-            audioIndices: [],
-            trackMode: "first",
-            mixDown: true,
-            sampleRate: "matchSource",
-            channels: "matchSource",
-            bitrateKbps: null,
-          },
-        },
-      });
+      const saved = beforeMute.current;
+      const audio = saved?.media === media ? saved.audio : createDefaultSettings().audio;
+      onSettingsChange({ ...settings, audio });
     } else {
+      beforeMute.current = { media, audio: settings.audio };
+      if (soloAudioTrackIndex !== null) onToggleSoloAudio(soloAudioTrackIndex);
       onSettingsChange({ ...settings, audio: "mute" });
     }
   };

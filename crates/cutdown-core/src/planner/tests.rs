@@ -750,8 +750,24 @@ fn preview_keeps_full_budget_and_obeys_trim_edges() {
         plan.clone().quality_window(11.9).unwrap().0.start_us,
         10_000_000
     );
-    assert!(plan.clone().quality_window(12.).is_err());
+    assert!(plan.clone().quality_window(1.999999).is_err());
+    assert!(plan.clone().quality_window(12.000001).is_err());
     assert!(plan.quality_window(f64::NAN).is_err());
+}
+
+#[test]
+fn quality_window_on_out_samples_the_last_included_frame() {
+    for (start, end) in [(2., 12.), (11.75, 12.), (0., 1200.)] {
+        let settings = ExportSettings {
+            trim_in: start,
+            trim_out: (end < 1200.).then_some(end),
+            ..Default::default()
+        };
+        let plan = plan_export(&media(), &settings, &caps()).unwrap();
+        let (window, offset_us) = plan.quality_window(end).unwrap();
+        assert_eq!(window.start_us + window.duration_us, (end * 1e6) as u64);
+        assert_eq!(offset_us, window.duration_us - 1);
+    }
 }
 
 fn webm(codec: VideoCodec, rate_control: RateControl) -> ExportSettings {

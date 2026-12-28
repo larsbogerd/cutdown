@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { maxTimelineZoom } from "./lib/timeline";
 import { resolvePlaybackStart } from "./lib/playback";
 import { playExportSound } from "./lib/exportSound";
 import {
@@ -1548,7 +1549,7 @@ export default function App() {
         case "+":
           e.preventDefault();
           setTimelineZoom((z) =>
-            Math.min(20, Number((z * 1.25).toFixed(2)))
+            Math.min(maxTimelineZoom(clipDuration, frameDuration), Number((z * 1.25).toFixed(2)))
           );
           break;
         case "-":
@@ -1603,6 +1604,8 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     restoreEdit,
+    clipDuration,
+    frameDuration,
     media,
     preview?.ready,
     settingsOpen,
@@ -2323,8 +2326,8 @@ export default function App() {
           <TrimTimeline
             previewAudio={previewAudio}
             onTogglePreviewMute={() => setPreviewAudio(togglePreviewMute)}
-            onPreviewVolumeChange={(level) =>
-              setPreviewAudio((audio) => changePreviewVolume(audio, level))
+            onPreviewVolumeChange={(level, dragStart) =>
+              setPreviewAudio((audio) => changePreviewVolume(audio, level, dragStart))
             }
             duration={clipDuration}
             frameDuration={frameDuration}

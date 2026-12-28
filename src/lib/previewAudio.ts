@@ -31,6 +31,11 @@ export function togglePreviewMute(audio: PreviewAudio): PreviewAudio {
   return { ...audio, muted: !audio.muted };
 }
 
-export function changePreviewVolume(audio: PreviewAudio, level: number): PreviewAudio {
-  return level === 0 ? { ...audio, muted: true } : { level, muted: false };
+export function changePreviewVolume(
+  audio: PreviewAudio,
+  level: number,
+  dragStart = audio.level
+): PreviewAudio {
+  // A single drag to zero can pass through 1% on the way down.
+  return level === 0 ? { level: dragStart || 100, muted: true } : { level, muted: false };
 }

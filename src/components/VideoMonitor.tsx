@@ -84,18 +84,12 @@ interface VideoMonitorProps {
   onRetryPreview: () => void;
 }
 
-// The monitor gets narrow next to the queue. The size matters more than the position.
-const CROP_FIELDS: Array<{
-  field: keyof CropRect;
-  label: string;
-  name: string;
-  className: string;
-}> = [
-  { field: "x", label: "X", name: "Crop left edge", className: "hidden @min-[860px]:flex" },
-  { field: "y", label: "Y", name: "Crop top edge", className: "hidden @min-[860px]:flex" },
-  { field: "width", label: "W", name: "Crop width", className: "hidden @min-[680px]:flex" },
-  { field: "height", label: "H", name: "Crop height", className: "hidden @min-[680px]:flex" },
-];
+const CROP_FIELDS = [
+  { field: "x", label: "X", name: "Crop left edge" },
+  { field: "y", label: "Y", name: "Crop top edge" },
+  { field: "width", label: "W", name: "Crop width" },
+  { field: "height", label: "H", name: "Crop height" },
+] as const;
 
 const ASPECT_OPTIONS: Array<{ id: CropAspectPreset; label: string }> = [
   { id: "free", label: "Free" },
@@ -146,7 +140,8 @@ export function VideoMonitor({
   onRetryPreview,
 }: VideoMonitorProps) {
   const wellRef = useRef<HTMLDivElement | null>(null);
-  const shapeByKeyboardRef = useRef(false);
+  const pictureRef = useRef<HTMLDivElement | null>(null);
+  const shapeInput = useRef<"pointer" | "keyboard" | "picked">("keyboard");
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const boundaryMode = useRef<PlaybackBoundaryMode>("trim");
   const seekingRef = useRef(false);
@@ -177,8 +172,8 @@ export function VideoMonitor({
     fallbackRequestedForSessionRef.current = null;
   }, [media?.path]);
 
-  // Measure the recessed monitor well for exact letterboxed CropOverlay alignment
-  useEffect(() => {
+  // The crop toolbar can add a row. Measure before painting the handles.
+  useLayoutEffect(() => {
     const el = wellRef.current;
     if (!el) return;
     const update = () => {
@@ -189,7 +184,7 @@ export function VideoMonitor({
     const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [cropMode]);
 
   // Reset paint/decode/seek flags when preview source URL changes
   useEffect(() => {
@@ -504,10 +499,8 @@ export function VideoMonitor({
 
   return (
     <section className="flex-1 min-w-0 min-h-0 flex flex-col">
-      {/* This bar is always present, so turning crop on never moves the video. */}
-      <div className="@container shrink-0 h-10 px-3 bg-panel flex items-center gap-2">
-        {/* The padding leaves room for the focus ring of the first button. */}
-        <div className="flex-1 min-w-0 h-full -ml-1 pl-1 flex items-center gap-2 overflow-hidden">
+      <div className="@container shrink-0 px-3 py-1.5 bg-panel">
+        <div className={`flex items-center gap-2 ${cropMode ? "flex-wrap" : ""}`}>
           <Button
             disabled={!media}
             onClick={onToggleCropMode}
@@ -522,9 +515,12 @@ export function VideoMonitor({
             }
           >
             <Crop className={`w-4 h-4 ${crop ? "text-marker" : "text-ink-2"}`} />
-            {croppedSize && !cropMode
-              ? `Cropped to ${croppedSize.width}×${croppedSize.height}`
-              : "Crop"}
+            {croppedSize && !cropMode ? (
+              <>
+                <span className="@max-[520px]:hidden">Cropped to {croppedSize.width}×{croppedSize.height}</span>
+                <span className="@min-[520px]:hidden">Crop</span>
+              </>
+            ) : "Crop"}
           </Button>
 
           {media && cropMode && (
@@ -535,17 +531,31 @@ export function VideoMonitor({
                 fit={shapeLabel}
                 value={outputShapeLabel ? "output" : cropAspect}
                 onPointerDown={() => {
-                  shapeByKeyboardRef.current = false;
+                  shapeInput.current = "pointer";
                 }}
-                onKeyDown={() => {
-                  shapeByKeyboardRef.current = true;
+                onKeyDown={(e) => {
+                  // Keep arrow navigation in the native picker. After a selection,
+                  // handle crop shortcuts here since App skips focused selects.
+                  if (shapeInput.current !== "picked") {
+                    shapeInput.current = "keyboard";
+                    return;
+                  }
+                  if (e.key !== "Enter" && e.key !== "Escape") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (e.repeat) return;
+                  if (e.key === "Enter") onApplyCrop();
+                  else onCancelCrop();
+                }}
+                onFocus={() => {
+                  if (shapeInput.current === "picked") shapeInput.current = "keyboard";
                 }}
                 onChange={(e) => {
                   if (e.target.value !== "output") {
                     handleAspectSelect(e.target.value as CropAspectPreset);
                   }
-                  // Enter and Esc then work at once. Arrow keys keep the focus here.
-                  if (!shapeByKeyboardRef.current) focusCropFrame();
+                  if (shapeInput.current === "pointer") focusCropFrame();
+                  else shapeInput.current = "picked";
                 }}
               >
                 {outputShapeLabel && (
@@ -558,50 +568,50 @@ export function VideoMonitor({
                 ))}
               </Select>
 
-              {CROP_FIELDS.map(({ field, label, name, className }) => {
-                const position = field === "x" || field === "y";
-                const side = field === "x" || field === "width" ? "width" : "height";
-                return (
-                  <label
-                    key={field}
-                    className={`shrink-0 items-center gap-1.5 ${className}`}
-                  >
-                    <span className="text-ui text-ink-2">{label}</span>
-                    <NumberField
-                      min={position ? 0 : Math.min(MIN_CROP_PX, maxCrop[side])}
-                      max={
-                        position
-                          ? Math.max(0, maxCrop[side] - effectiveCrop[side])
-                          : maxCrop[side]
-                      }
-                      step={2}
-                      value={effectiveCrop[field]}
-                      onCommit={(val) =>
-                        onCropChange(
-                          setCropField(effectiveCrop, field, val, frame, cropRatio)
-                        )
-                      }
-                      aria-label={name}
-                      className="w-15"
-                    />
-                  </label>
-                );
-              })}
+              <div className="flex items-center gap-2 @max-[820px]:order-last @max-[820px]:basis-full">
+                {CROP_FIELDS.map(({ field, label, name }) => {
+                  const position = field === "x" || field === "y";
+                  const side = field === "x" || field === "width" ? "width" : "height";
+                  return (
+                    <label key={field} className="flex items-center gap-1.5">
+                      <span className="text-ui text-ink-2">{label}</span>
+                      <NumberField
+                        min={position ? 0 : Math.min(MIN_CROP_PX, maxCrop[side])}
+                        max={
+                          position
+                            ? Math.max(0, maxCrop[side] - effectiveCrop[side])
+                            : maxCrop[side]
+                        }
+                        step={2}
+                        value={effectiveCrop[field]}
+                        onCommit={(val) =>
+                          onCropChange(
+                            setCropField(effectiveCrop, field, val, frame, cropRatio)
+                          )
+                        }
+                        aria-label={name}
+                        className="w-15 @max-[460px]:w-12"
+                        inputClassName="@max-[460px]:px-1"
+                      />
+                    </label>
+                  );
+                })}
 
-              <Button
-                variant="quiet"
-                disabled={!crop}
-                onClick={() => {
-                  onCropChange(null, {
-                    clearMatchedAspect: true,
-                    nextAspectPreset: "free",
-                  });
-                  focusCropFrame();
-                }}
-                title="Use the full frame again"
-              >
-                Reset
-              </Button>
+                <Button
+                  variant="quiet"
+                  disabled={!crop}
+                  onClick={() => {
+                    onCropChange(null, {
+                      clearMatchedAspect: true,
+                      nextAspectPreset: "free",
+                    });
+                    focusCropFrame();
+                  }}
+                  title="Use the full frame again"
+                >
+                  Reset
+                </Button>
+              </div>
             </>
           )}
 
@@ -611,7 +621,7 @@ export function VideoMonitor({
               media={media}
               settings={settings}
               time={currentTime}
-              stage={wellRef}
+              stage={pictureRef}
               cropping={cropMode}
               busy={playing || exportRunning}
             />
@@ -628,7 +638,7 @@ export function VideoMonitor({
             </span>
           )}
 
-          {media && preview && !preview.ready && !previewError && (
+          {media && !cropMode && preview && !preview.ready && !previewError && (
             <span className="min-w-0 flex items-center gap-1.5 text-ui text-ink-2">
               <Loader2 className="w-4 h-4 animate-spin shrink-0" />
               <span className="truncate">
@@ -637,7 +647,7 @@ export function VideoMonitor({
             </span>
           )}
 
-          {media && preview && previewError && (
+          {media && !cropMode && preview && previewError && (
             <span
               className="min-w-0 flex items-center gap-1.5 text-ui text-ink"
               title={previewError}
@@ -646,18 +656,18 @@ export function VideoMonitor({
               <span className="truncate">Showing still frames only</span>
             </span>
           )}
-        </div>
 
-        {media && cropMode && (
-          <div className="shrink-0 flex items-center gap-1.5">
-            <Button variant="quiet" onClick={onCancelCrop} title="Cancel (Esc)">
-              Cancel
-            </Button>
-            <Button variant="confirm" onClick={onApplyCrop} title="Apply crop (Enter)">
-              Apply crop
-            </Button>
-          </div>
-        )}
+          {media && cropMode && (
+            <div className="shrink-0 flex items-center gap-1.5">
+              <Button variant="quiet" onClick={onCancelCrop} title="Cancel (Esc)">
+                Cancel
+              </Button>
+              <Button variant="confirm" onClick={onApplyCrop} title="Apply crop (Enter)">
+                Apply crop
+              </Button>
+            </div>
+          )}
+        </div>
       </div>
 
       <div
@@ -681,6 +691,7 @@ export function VideoMonitor({
           </div>
         ) : (
           <div
+            ref={pictureRef}
             className={`relative bg-black ${cropMode ? "" : "overflow-hidden"}`}
             style={pictureReady ? picture.view : { width: "100%", height: "100%" }}
           >

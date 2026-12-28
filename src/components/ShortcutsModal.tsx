@@ -18,7 +18,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
       ["Zoom timeline", `+ / − or ${mac ? "⌘" : "Alt+"}Scroll`],
       ["Slide trimmed range", "Hold yellow bar"],
       ["Apply / cancel crop", "Enter / Esc"],
-      ["Scale crop from center", `${mac ? "⌥" : "Alt+"}drag`],
+      ["Scale crop from center", mac ? "⌥ or ⌘+drag" : "Alt or Ctrl+drag"],
       ["Keep shape / straight move", "Shift+drag"],
     ],
     "Editing & App": [
