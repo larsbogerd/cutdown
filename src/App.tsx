@@ -107,7 +107,7 @@ import {
 } from "./lib/ipc";
 import {
   cancelFfmpegInstall,
-  clearFfmpegInstallError,
+  clearFfmpegInstallResult,
   getFfmpegInstallState,
   installFfmpeg,
   useFfmpegInstallState,
@@ -1720,9 +1720,15 @@ export default function App() {
     setConfigWarning(boot.configWarning ?? null);
   };
 
-  const handleSaveAppSettings = async (next: AppSettings) => {
+  const appSettingsRef = useRef(appSettings);
+  appSettingsRef.current = appSettings;
+  const settingsSaveRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  const saveAppSettings = async (change: Partial<AppSettings>) => {
+    const next = { ...appSettingsRef.current, ...change };
     capsUpdatedByEventRef.current = false;
     const res = await updateAppSettings(next);
+    appSettingsRef.current = next;
     setAppSettings(next);
     if (res && typeof res === "object" && "ffmpegStatus" in res) {
       applyBootstrap(res);
@@ -1735,24 +1741,30 @@ export default function App() {
     }
   };
 
+  /** One save at a time, so that each one builds on the result of the one before. */
+  const handleSaveAppSettings = (change: Partial<AppSettings>) => {
+    const save = settingsSaveRef.current.then(() => saveAppSettings(change));
+    settingsSaveRef.current = save.catch(() => {});
+    return save;
+  };
+
   const handleInstallFfmpeg = async () => {
     if (exportRunningRef.current || isAppUpdating()) return;
     capsUpdatedByEventRef.current = false;
-    const boot = await installFfmpeg();
+    const boot = await installFfmpeg(ffmpegStatus);
     if (boot) applyBootstrap(boot);
   };
 
   const handleCheckFfmpeg = async () => {
-    clearFfmpegInstallError();
+    clearFfmpegInstallResult();
     capsUpdatedByEventRef.current = false;
     applyBootstrap(await ffmpegCheck());
   };
 
   /** Forgets the chosen FFmpeg files, so that Cutdown finds FFmpeg by itself again. */
   const handleUseAutomaticFfmpeg = async () => {
-    clearFfmpegInstallError();
+    clearFfmpegInstallResult();
     await handleSaveAppSettings({
-      ...appSettings,
       customFfmpegPath: null,
       customFfprobePath: null,
     });

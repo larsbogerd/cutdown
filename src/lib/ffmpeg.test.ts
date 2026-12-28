@@ -44,7 +44,7 @@ afterEach(() => {
 /** Starts an install and waits until the backend works on it. */
 async function start() {
   mocks.invoke.mockClear();
-  const result = ffmpeg.installFfmpeg();
+  const result = ffmpeg.installFfmpeg(null);
   await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("ffmpeg_install"));
   return { result };
 }
@@ -76,15 +76,35 @@ describe("installFfmpeg", () => {
 
     finish.resolve({ ffmpegStatus: {} });
     expect(await result).toEqual({ ffmpegStatus: {} });
-    expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "idle" });
+    const done = { status: "done", message: "FFmpeg installed." };
+    expect(ffmpeg.getFfmpegInstallState()).toEqual(done);
     expect(mocks.unlisten).toHaveBeenCalledOnce();
     emit({ stage: "downloading" });
+    expect(ffmpeg.getFfmpegInstallState()).toEqual(done);
+    ffmpeg.clearFfmpegInstallDone();
     expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "idle" });
+  });
+
+  it("confirms what it did", async () => {
+    for (const [status, message] of [
+      ["up_to_date", "FFmpeg reinstalled."],
+      ["damaged", "FFmpeg reinstalled."],
+      ["update_available", "FFmpeg updated."],
+      ["missing", "FFmpeg installed."],
+    ] as const) {
+      const result = ffmpeg.installFfmpeg({ status } as FfmpegStatus);
+      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("ffmpeg_install"));
+      finish.resolve({});
+      await result;
+      expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "done", message });
+      ffmpeg.clearFfmpegInstallResult();
+      mocks.invoke.mockClear();
+    }
   });
 
   it("never starts two installs at the same time", async () => {
     const { result } = await start();
-    expect(await ffmpeg.installFfmpeg()).toBeNull();
+    expect(await ffmpeg.installFfmpeg(null)).toBeNull();
     expect(mocks.invoke).toHaveBeenCalledOnce();
     finish.resolve({});
     await result;
@@ -115,7 +135,10 @@ describe("installFfmpeg", () => {
     expect(ffmpeg.getFfmpegInstallState().status).toBe("installing");
     finish.reject({ kind: "other", summary: "No connection." });
     await again.result;
-    ffmpeg.clearFfmpegInstallError();
+    // Closing Settings only forgets a confirmation, not a failure.
+    ffmpeg.clearFfmpegInstallDone();
+    expect(ffmpeg.getFfmpegInstallState().status).toBe("error");
+    ffmpeg.clearFfmpegInstallResult();
     expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "idle" });
   });
 });
@@ -186,7 +209,7 @@ describe("descriptions", () => {
     expect(describeIt({ source: "custom", status: "not_managed" })).toEqual([
       "FFmpeg 9.1 · Chosen by you",
       null,
-      "Use automatic",
+      "Use Cutdown's FFmpeg",
     ]);
     expect(describeIt({ source: "portable", status: "portable" })).toEqual([
       "FFmpeg 9.1 · Included with this portable copy",
@@ -204,7 +227,7 @@ describe("descriptions", () => {
     ]);
     expect(
       describeIt({ ...missing, source: "custom", status: "custom_invalid" })
-    ).toEqual(["The FFmpeg that you chose does not work", null, "Use automatic"]);
+    ).toEqual(["The FFmpeg that you chose does not work", null, "Use Cutdown's FFmpeg"]);
     // No build for this computer, so there is nothing to download.
     expect(
       describeIt({

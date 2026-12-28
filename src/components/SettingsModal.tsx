@@ -10,8 +10,12 @@ import {
   friendlyEncoderLabel,
   isHardwareEncoder,
   shortEncoderLabel,
+  videoEncoderEntries,
 } from "../lib/format";
-import type { FfmpegInstallState } from "../lib/ffmpeg";
+import {
+  clearFfmpegInstallDone,
+  type FfmpegInstallState,
+} from "../lib/ffmpeg";
 import { normalizeCutdownError } from "../lib/ipc";
 import {
   Button,
@@ -37,7 +41,8 @@ interface SettingsModalProps {
   updatesFocusRequest: number;
   ffmpegFocusRequest: number;
   onClose: () => void;
-  onSave: (next: AppSettings) => Promise<void>;
+  /** Saves these settings and keeps the others. */
+  onSave: (change: Partial<AppSettings>) => Promise<void>;
   onInstallFfmpeg: () => void;
   onCancelFfmpegInstall: () => void;
   onCheckFfmpeg: () => Promise<void>;
@@ -74,16 +79,6 @@ export function SettingsModal({
   const [ffprobePath, setFfprobePath] = useState(
     settings.customFfprobePath ?? ""
   );
-  const [rememberFolder, setRememberFolder] = useState(
-    settings.rememberLastOutputFolder
-  );
-  const [askBeforeSplit, setAskBeforeSplit] = useState(
-    !settings.skipSplitConfirmation
-  );
-  const [playExportSound, setPlayExportSound] = useState(settings.playExportSound);
-  const [checkUpdates, setCheckUpdates] = useState(
-    settings.checkUpdatesOnLaunch
-  );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [reprobing, setReprobing] = useState(false);
@@ -91,16 +86,13 @@ export function SettingsModal({
   const [cacheMessage, setCacheMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setFfmpegPath(settings.customFfmpegPath ?? "");
-      setFfprobePath(settings.customFfprobePath ?? "");
-      setRememberFolder(settings.rememberLastOutputFolder);
-      setAskBeforeSplit(!settings.skipSplitConfirmation);
-      setPlayExportSound(settings.playExportSound);
-      setCheckUpdates(settings.checkUpdatesOnLaunch);
-      setSaveError(null);
-      setCacheMessage(null);
-    }
+    if (!open) return;
+    setFfmpegPath(settings.customFfmpegPath ?? "");
+    setFfprobePath(settings.customFfprobePath ?? "");
+    setSaveError(null);
+    setCacheMessage(null);
+    // The confirmation of an install is only news until the dialog closes.
+    return clearFfmpegInstallDone;
     // Only when the dialog opens. Settings can change while it is open, for example by a
     // finished export, and that must not undo what the user has not saved yet.
   }, [open]);
@@ -108,25 +100,25 @@ export function SettingsModal({
   if (!open) return null;
 
   const encoderEntries = capabilities
-    ? Object.entries(capabilities.encoders).sort(([a], [b]) => {
-        const hwDiff = Number(isHardwareEncoder(b)) - Number(isHardwareEncoder(a));
-        return hwDiff !== 0 ? hwDiff : a.localeCompare(b);
-      })
+    ? videoEncoderEntries(capabilities.encoders)
     : [];
+
+  // Only the chosen FFmpeg files wait for Save. Everything else applies at once.
+  const unsaved =
+    ffmpegPath.trim() !== (settings.customFfmpegPath?.trim() ?? "") ||
+    ffprobePath.trim() !== (settings.customFfprobePath?.trim() ?? "");
+  const pathsLocked =
+    ffmpegBlocked !== null || ffmpegInstall.status === "installing";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!unsaved || pathsLocked || saving) return;
     setSaving(true);
     setSaveError(null);
     try {
       await onSave({
         customFfmpegPath: ffmpegPath.trim() || null,
         customFfprobePath: ffprobePath.trim() || null,
-        rememberLastOutputFolder: rememberFolder,
-        lastOutputFolder: rememberFolder ? settings.lastOutputFolder : null,
-        skipSplitConfirmation: !askBeforeSplit,
-        playExportSound,
-        checkUpdatesOnLaunch: checkUpdates,
       });
       onClose();
     } catch (err) {
@@ -191,25 +183,38 @@ export function SettingsModal({
           <CheckField
             label="Remember the last output folder"
             hint="When this is off, exports go next to the original clip."
-            checked={rememberFolder}
-            onChange={setRememberFolder}
+            checked={settings.rememberLastOutputFolder}
+            onChange={(checked) =>
+              void attempt(() =>
+                onSave({
+                  rememberLastOutputFolder: checked,
+                  ...(!checked && { lastOutputFolder: null }),
+                })
+              )
+            }
           />
           <CheckField
             label="Play a sound when an export finishes"
-            checked={playExportSound}
-            onChange={setPlayExportSound}
+            checked={settings.playExportSound}
+            onChange={(checked) =>
+              void attempt(() => onSave({ playExportSound: checked }))
+            }
           />
           <CheckField
             label="Ask before splitting a clip"
             hint="Shows both parts before they go to the queue."
-            checked={askBeforeSplit}
-            onChange={setAskBeforeSplit}
+            checked={!settings.skipSplitConfirmation}
+            onChange={(checked) =>
+              void attempt(() => onSave({ skipSplitConfirmation: !checked }))
+            }
           />
         </section>
 
         <UpdatesSection
-          checkOnLaunch={checkUpdates}
-          onCheckOnLaunchChange={setCheckUpdates}
+          checkOnLaunch={settings.checkUpdatesOnLaunch}
+          onCheckOnLaunchChange={(checked) =>
+            void attempt(() => onSave({ checkUpdatesOnLaunch: checked }))
+          }
           blocked={updateBlocked}
           isPortable={ffmpegStatus?.isPortable ?? false}
           focusRequest={updatesFocusRequest}
@@ -328,15 +333,23 @@ export function SettingsModal({
             {saveError}
           </Notice>
         )}
-        <Button onClick={onClose}>Cancel</Button>
-        <Button
-          type="submit"
-          form="settings-form"
-          variant="confirm"
-          disabled={saving}
-        >
-          {saving ? "Saving…" : "Save"}
-        </Button>
+        {unsaved ? (
+          <>
+            <Button onClick={onClose}>Cancel</Button>
+            <Button
+              type="submit"
+              form="settings-form"
+              variant="confirm"
+              disabled={saving || pathsLocked}
+            >
+              {saving ? "Saving…" : "Save"}
+            </Button>
+          </>
+        ) : (
+          <Button variant="confirm" onClick={onClose}>
+            Done
+          </Button>
+        )}
       </div>
     </Dialog>
   );

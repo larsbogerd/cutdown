@@ -1,5 +1,9 @@
 import type { FfmpegStatus } from "../types/ipc";
-import { formatMegabytes, type FfmpegInstallState } from "../lib/ffmpeg";
+import {
+  formatMegabytes,
+  USE_AUTOMATIC_LABEL,
+  type FfmpegInstallState,
+} from "../lib/ffmpeg";
 import { Button, Notice } from "./controls";
 import { FfmpegProgress } from "./FfmpegProgress";
 
@@ -27,6 +31,14 @@ export function FfmpegSetupCard({
   const customInvalid = ffmpegStatus.status === "custom_invalid";
   const size = ffmpegStatus.downloadSizeBytes;
   const installing = install.status === "installing";
+  // A broken chosen FFmpeg is not solved by a download, so say nothing about one.
+  const footer =
+    blocked ??
+    (customInvalid
+      ? null
+      : size === null
+        ? "There is no FFmpeg download for this computer. Install FFmpeg 6.1 or later yourself."
+        : "Downloads from Cutdown's GitHub page and is checked before it is installed.");
 
   return (
     <section
@@ -40,10 +52,12 @@ export function FfmpegSetupCard({
         >
           Set up FFmpeg
         </h2>
-        <p className="mt-1 text-ink-2">
-          Cutdown uses FFmpeg to open and export video. You download it once, so
-          Cutdown updates stay small.
-        </p>
+        {!customInvalid && (
+          <p className="mt-1 text-ink-2">
+            Cutdown uses FFmpeg to open and export video. You download it once,
+            so Cutdown updates stay small.
+          </p>
+        )}
       </div>
 
       {customInvalid && (
@@ -65,8 +79,12 @@ export function FfmpegSetupCard({
       ) : (
         <div className="flex flex-wrap justify-center gap-2">
           {customInvalid ? (
-            <Button variant="confirm" onClick={onUseAutomatic}>
-              Use Cutdown's FFmpeg
+            <Button
+              variant="confirm"
+              disabled={blocked !== null}
+              onClick={onUseAutomatic}
+            >
+              {USE_AUTOMATIC_LABEL}
             </Button>
           ) : (
             size !== null && (
@@ -85,12 +103,7 @@ export function FfmpegSetupCard({
         </div>
       )}
 
-      <p className="text-center text-note text-ink-3">
-        {blocked ??
-          (size === null
-            ? "There is no FFmpeg download for this computer. Install FFmpeg 6.1 or later yourself."
-            : "Downloads from Cutdown's GitHub page and is checked before it is installed.")}
-      </p>
+      {footer && <p className="text-center text-note text-ink-3">{footer}</p>}
     </section>
   );
 }

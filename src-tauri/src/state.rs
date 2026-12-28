@@ -1,7 +1,7 @@
 use crate::{
     managed::Manifest,
     preview::PreviewManager,
-    settings::{AppSettings, Discovery, FfmpegStatus, Store},
+    settings::{AppSettings, Discovery, FfmpegStatus, Store, WindowSize},
 };
 use cutdown_core::{
     CancellationToken, CutdownError, ExportEstimate, ExportProgress, FfmpegPaths,
@@ -219,6 +219,9 @@ pub struct AppState {
     pub preview: PreviewManager,
     pub jobs: Mutex<Jobs>,
     pub idle: tokio::sync::Notify,
+    /// The latest size of the window. It has its own lock, because `config` can be locked for
+    /// seconds and a resize must not wait for that.
+    window_size: Mutex<Option<WindowSize>>,
 }
 
 impl AppState {
@@ -236,6 +239,7 @@ impl AppState {
             ))?,
             jobs: Mutex::default(),
             idle: Default::default(),
+            window_size: Mutex::default(),
         })
     }
 
@@ -325,18 +329,65 @@ impl AppState {
     }
 
     pub fn configure(&self, app: &AppHandle, settings: AppSettings) -> Result<AppBootstrap> {
+        self.configure_with(settings, |config| config.probe(app, &self.store, false))
+    }
+
+    fn configure_with(
+        &self,
+        mut settings: AppSettings,
+        probe: impl FnOnce(&Configuration),
+    ) -> Result<AppBootstrap> {
         let mut config = self.config.lock().unwrap();
-        self.store.save(&settings)?;
-        if config.settings.custom_ffmpeg_path != settings.custom_ffmpeg_path
-            || config.settings.custom_ffprobe_path != settings.custom_ffprobe_path
-            || config.ffmpeg.as_ref().is_some_and(|f| f.paths.is_err())
-        {
-            let ffmpeg = self.store.discover(&settings);
-            config.use_ffmpeg(ffmpeg);
-            config.probe(app, &self.store, false);
+        // The frontend can hold an old value.
+        settings.window_size = config.settings.window_size;
+        let changed = config.settings.custom_ffmpeg() != settings.custom_ffmpeg();
+        // Stays locked, so no export or install can start before the new FFmpeg is in place.
+        let jobs = changed.then(|| self.jobs.lock().unwrap());
+        if let Some(jobs) = &jobs {
+            jobs.ensure_idle()?;
         }
+        let broken = config.ffmpeg.as_ref().is_some_and(|f| f.paths.is_err());
+        let found = (changed || broken).then(|| self.store.discover(&settings));
+        // Only new paths can block a save, so that other settings still save when the old ones
+        // stopped working.
+        if changed && let Some(found) = &found {
+            self.store.check_custom(&settings, found)?;
+        }
+        self.store.save(&settings)?;
         config.settings = settings;
+        if let Some(found) = found {
+            config.use_ffmpeg(found);
+            probe(&config);
+        }
         config.bootstrap(&self.store)
+    }
+
+    pub fn window_size(&self) -> Option<WindowSize> {
+        self.config.lock().unwrap().settings.window_size
+    }
+
+    pub fn track_window_size(&self, size: WindowSize) {
+        *self.window_size.lock().unwrap() = Some(size);
+    }
+
+    /// Writes the latest window size. Reads the file first, so that this does not undo what
+    /// another running copy of Cutdown saved.
+    pub fn save_window_size(&self) {
+        let Some(size) = *self.window_size.lock().unwrap() else {
+            return;
+        };
+        let mut config = self.config.lock().unwrap();
+        config.settings.window_size = Some(size);
+        let saved = self.store.load().and_then(|mut settings| {
+            if settings.window_size == Some(size) {
+                return Ok(());
+            }
+            settings.window_size = Some(size);
+            self.store.save(&settings)
+        });
+        if let Err(e) = saved {
+            eprintln!("Could not remember the window size. {e}");
+        }
     }
 
     pub fn remember_folder(&self, output: &Path) {
@@ -438,6 +489,122 @@ mod tests {
         assert!(jobs.ensure_idle().is_err());
     }
 
+    async fn app_state(root: &Path, settings: AppSettings) -> AppState {
+        AppState {
+            store: crate::settings::tests::store(root),
+            config: Mutex::new(Configuration::new(settings)),
+            probe_lock: Mutex::default(),
+            estimate_lock: Default::default(),
+            preview: PreviewManager::new(root.join("previews")).await.unwrap(),
+            jobs: Mutex::default(),
+            idle: Default::default(),
+            window_size: Mutex::default(),
+        }
+    }
+
+    fn chosen(path: &Path) -> AppSettings {
+        AppSettings {
+            custom_ffmpeg_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_a_broken_custom_ffmpeg_fails_and_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = app_state(temp.path(), AppSettings::default()).await;
+        let save = |settings| state.configure_with(settings, |_| panic!("probed"));
+
+        let error = save(chosen(&temp.path().join("gone"))).err().unwrap();
+        assert_eq!(error.summary, "The ffmpeg path does not point to a file.");
+        let mut settings = AppSettings {
+            custom_ffprobe_path: Some(temp.path().join("gone").to_string_lossy().into()),
+            ..Default::default()
+        };
+        let error = save(settings.clone()).err().unwrap();
+        assert_eq!(error.summary, "The ffprobe path does not point to a file.");
+        // A file that is not a program.
+        let text = temp.path().join("notes.txt");
+        std::fs::write(&text, b"notes").unwrap();
+        settings.custom_ffprobe_path = Some(text.to_string_lossy().into());
+        let error = save(settings).err().unwrap();
+        assert!(error.summary.starts_with("That FFmpeg does not work."));
+
+        assert_eq!(
+            state.config.lock().unwrap().settings.custom_ffmpeg(),
+            [None, None]
+        );
+        assert!(state.store.load().unwrap().custom_ffprobe_path.is_none());
+        assert!(!temp.path().join("config/settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_paths_cannot_change_during_an_export_or_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = chosen(&temp.path().join("old"));
+        let state = app_state(temp.path(), old.clone()).await;
+        let busy: [fn(&mut Jobs); 3] = [
+            |jobs| jobs.single = Some(("job".into(), CancellationToken::new())),
+            |jobs| jobs.runner = Some(CancellationToken::new()),
+            |jobs| jobs.installing = Some(CancellationToken::new()),
+        ];
+        for start in busy {
+            *state.jobs.lock().unwrap() = Jobs::default();
+            start(&mut state.jobs.lock().unwrap());
+            for next in [chosen(&temp.path().join("new")), AppSettings::default()] {
+                let error = state.configure_with(next, |_| {}).err().unwrap();
+                assert!(error.summary.contains("Wait for it to finish"));
+            }
+            assert_eq!(
+                state.config.lock().unwrap().settings.custom_ffmpeg(),
+                old.custom_ffmpeg()
+            );
+
+            // Other settings still save.
+            let next = AppSettings {
+                play_export_sound: false,
+                ..old.clone()
+            };
+            state.configure_with(next, |_| {}).unwrap();
+            assert!(!state.store.load().unwrap().play_export_sound);
+        }
+        *state.jobs.lock().unwrap() = Jobs::default();
+        state
+            .configure_with(AppSettings::default(), |_| {})
+            .unwrap();
+        assert_eq!(state.store.load().unwrap().custom_ffmpeg(), [None, None]);
+    }
+
+    #[tokio::test]
+    async fn the_window_size_persists_and_the_frontend_cannot_undo_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = app_state(temp.path(), AppSettings::default()).await;
+        state.save_window_size();
+        assert!(!temp.path().join("config/settings.json").exists());
+
+        // Another running copy saved a setting in the meantime.
+        let other = AppSettings {
+            play_export_sound: false,
+            ..Default::default()
+        };
+        state.store.save(&other).unwrap();
+        let size = WindowSize {
+            width: 1200.0,
+            height: 750.0,
+        };
+        state.track_window_size(size);
+        state.save_window_size();
+        let saved = state.store.load().unwrap();
+        assert_eq!(saved.window_size, Some(size));
+        assert!(!saved.play_export_sound);
+        assert_eq!(state.window_size(), Some(size));
+
+        state
+            .configure_with(AppSettings::default(), |_| {})
+            .unwrap();
+        assert_eq!(state.store.load().unwrap().window_size, Some(size));
+    }
+
     #[tokio::test]
     async fn the_window_does_not_wait_for_the_first_ffmpeg_search_but_clips_do() {
         let temp = tempfile::tempdir().unwrap();
@@ -446,17 +613,7 @@ mod tests {
             "customFfprobePath": temp.path().join("gone too"),
         }))
         .unwrap();
-        let state = AppState {
-            store: crate::settings::tests::store(temp.path()),
-            config: Mutex::new(Configuration::new(settings.clone())),
-            probe_lock: Mutex::default(),
-            estimate_lock: Default::default(),
-            preview: PreviewManager::new(temp.path().join("previews"))
-                .await
-                .unwrap(),
-            jobs: Mutex::default(),
-            idle: Default::default(),
-        };
+        let state = app_state(temp.path(), settings.clone()).await;
         let boot = || serde_json::to_value(state.bootstrap().unwrap()).unwrap();
         assert_eq!(boot()["ffmpegStatus"], json!(null));
         assert_eq!(boot()["capabilitiesProbing"], true);

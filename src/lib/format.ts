@@ -1040,6 +1040,18 @@ export function isHardwareEncoder(encoder: string): boolean {
   );
 }
 
+/** The video encoders for the details table, hardware first. libopus only encodes audio. */
+export function videoEncoderEntries(
+  encoders: HardwareCapabilities["encoders"]
+): [string, HardwareCapabilities["encoders"][string]][] {
+  return Object.entries(encoders)
+    .filter(([name]) => name !== "libopus")
+    .sort(([a], [b]) => {
+      const hwDiff = Number(isHardwareEncoder(b)) - Number(isHardwareEncoder(a));
+      return hwDiff !== 0 ? hwDiff : a.localeCompare(b);
+    });
+}
+
 export function fileNameFromPath(filePath: string): string {
   const parts = filePath.split(/[/\\]/);
   return parts[parts.length - 1] || filePath;
