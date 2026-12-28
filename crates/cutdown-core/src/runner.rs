@@ -1,6 +1,6 @@
 use crate::{
     ffmpeg::command_log,
-    naming::{available_path, private_part, publish_atomic_no_overwrite},
+    naming::{available_path, publish_atomic_no_overwrite, stage_output},
     probe::parse_probe_json,
     *,
 };
@@ -59,6 +59,23 @@ fn output_extension(path: &Path, extension: &str) -> PathBuf {
         path.with_extension(extension)
     } else {
         path.with_added_extension(extension)
+    }
+}
+
+/// Runs a filesystem call that may not return for a long time, such as one
+/// waiting on a macOS folder prompt. After cancellation the call carries on by
+/// itself and Tokio drops its result, which removes any staging directory in it.
+async fn blocking_unless_cancelled<T: Send + 'static>(
+    token: &CancellationToken,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let task = tokio::task::spawn_blocking(work);
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(CutdownError::cancelled()),
+        done = task => done.map_err(|e| {
+            CutdownError::new(format!("Could not prepare the output folder. {e}"))
+        })?,
     }
 }
 
@@ -143,8 +160,12 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         for attempt in 1..=3 {
             self.attempt = attempt;
             self.check()?;
-            let mut output = available_path(&desired, &reserved)?;
-            let (dir, part) = private_part(&output)?;
+            // Fails before the encode if the folder can't take the result.
+            let (mut output, dir, part) = {
+                let (desired, reserved) = (desired.clone(), reserved.clone());
+                blocking_unless_cancelled(self.token, move || stage_output(&desired, &reserved))
+                    .await?
+            };
             let size = match self.attempt(plan, &part, caps).await {
                 Ok(Some(size)) => size,
                 Ok(None) => continue,
@@ -490,5 +511,96 @@ mod tests {
         let text = tail.text();
         assert!(text.starts_with(TRUNCATED) && text.ends_with("final"));
         assert!(text.len() <= LOG_LIMIT && !text.contains("initial"));
+    }
+
+    async fn export_to(destination: &Path) -> CutdownError {
+        let media = parse_probe_json(
+            Path::new("/clip.mkv"),
+            br#"{"format":{"duration":"10"},"streams":[
+            {"codec_type":"video","width":1280,"height":720,"r_frame_rate":"30/1"}]}"#,
+        )
+        .unwrap();
+        let mut caps = HardwareCapabilities::default();
+        caps.encoders.insert("libx264".into(), Default::default());
+        let plan = plan_export(&media, &ExportSettings::default(), &caps).unwrap();
+        // Starting either program would fail with a different error.
+        let paths = FfmpegPaths {
+            ffmpeg: "/missing/ffmpeg".into(),
+            ffprobe: "/missing/ffprobe".into(),
+        };
+        let error = run_export(
+            &paths,
+            &plan,
+            destination,
+            &caps,
+            &CancellationToken::new(),
+            |_| panic!("the encode started"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.ffmpeg_command.as_deref(), Some(""));
+        error
+    }
+
+    #[tokio::test]
+    async fn non_directory_destination_fails_before_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-folder");
+        fs::write(&file, b"keep").unwrap();
+        for folder in [file.clone(), dir.path().join("missing")] {
+            let error = export_to(&folder.join("out.mp4")).await;
+            assert!(error.summary.contains("doesn't exist"), "{error}");
+        }
+        assert_eq!(fs::read(file).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_destination_fails_before_ffmpeg() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let set_mode =
+            |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o555);
+        // Root ignores the mode, which leaves nothing to test.
+        if fs::write(dir.path().join("root"), b"").is_err() {
+            let error = export_to(&dir.path().join("out.mp4")).await;
+            assert!(error.summary.contains("isn't allowed to save"), "{error}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+        set_mode(0o755);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_blocked_preflight_returns_at_once_and_cleans_up_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let desired = dir.path().join("out.mp4");
+        let token = CancellationToken::new();
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (release, prompt) = std::sync::mpsc::channel();
+        let (staged, created) = tokio::sync::oneshot::channel();
+        let preflight = blocking_unless_cancelled(&token, move || {
+            entered.send(()).unwrap();
+            prompt.recv().unwrap();
+            let result = stage_output(&desired, &HashSet::new());
+            staged.send(result.is_ok()).unwrap();
+            result
+        });
+        let cancel = async {
+            blocked.await.unwrap();
+            token.cancel();
+        };
+        let (result, ()) = tokio::join!(preflight, cancel);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+
+        // The user answers the prompt after cancelling.
+        release.send(()).unwrap();
+        assert!(created.await.unwrap());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while fs::read_dir(dir.path()).unwrap().count() != 0 {
+            assert!(Instant::now() < deadline, "staging directory left behind");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 }
