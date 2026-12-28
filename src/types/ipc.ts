@@ -301,7 +301,8 @@ export type MenuAction =
   | "check-updates";
 
 export interface AppBootstrap {
-  ffmpegStatus: FfmpegStatus;
+  /** Null while Cutdown still looks for FFmpeg. The `ffmpeg-ready` event brings it later. */
+  ffmpegStatus: FfmpegStatus | null;
   capabilities: HardwareCapabilities | null;
   capabilitiesProbing: boolean;
   settings: AppSettings;

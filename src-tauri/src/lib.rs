@@ -17,7 +17,7 @@ pub fn run() {
         .setup(|app| {
             menu::install(app.handle())?;
             app.manage(AppState::new(app.handle())?);
-            app.state::<AppState>().probe(app.handle());
+            AppState::find_ffmpeg(app.handle());
             Ok(())
         })
         .on_menu_event(|app, event| menu::forward(app, event.id().as_ref()))

@@ -70,7 +70,11 @@ impl FfmpegVersion {
 
 #[derive(Clone)]
 enum BinaryCheck {
-    Working(Option<FfmpegVersion>),
+    Working {
+        /// The first line that the program prints.
+        banner: String,
+        version: Option<FfmpegVersion>,
+    },
     TimedOut,
     Broken,
 }
@@ -153,7 +157,7 @@ pub(crate) fn succeeds(
 }
 
 /// What `-version` prints, or `None` when the program fails.
-pub(crate) fn version_output(binary: &Path, timeout: Duration) -> io::Result<Option<String>> {
+fn version_output(binary: &Path, timeout: Duration) -> io::Result<Option<String>> {
     let mut file = tempfile::tempfile()?;
     let mut cmd = new_std_command(binary);
     if !succeeds(cmd.arg("-version").stdout(file.try_clone()?), timeout)? {
@@ -189,7 +193,7 @@ impl FfmpegPaths {
         Some(CheckedFfmpeg {
             paths: Self { ffmpeg, ffprobe },
             version: match ffmpeg_state {
-                BinaryCheck::Working(version) => version,
+                BinaryCheck::Working { version, .. } => version,
                 _ => None,
             },
         })
@@ -245,7 +249,10 @@ fn check_binary(path: &Path) -> Option<(PathBuf, BinaryCheck)> {
         .and_then(|cache| cache.get(&key).cloned());
     let state = cached.unwrap_or_else(|| {
         let state = match version_output(&path, VERSION_CHECK_TIMEOUT) {
-            Ok(Some(output)) => BinaryCheck::Working(FfmpegVersion::parse(&output)),
+            Ok(Some(output)) => BinaryCheck::Working {
+                banner: output.lines().next().unwrap_or_default().into(),
+                version: FfmpegVersion::parse(&output),
+            },
             Ok(None) => BinaryCheck::Broken,
             // Try these again next time. A slow antivirus scan ends at some point.
             Err(e) if e.kind() == io::ErrorKind::TimedOut => return BinaryCheck::TimedOut,
@@ -257,6 +264,14 @@ fn check_binary(path: &Path) -> Option<(PathBuf, BinaryCheck)> {
         state
     });
     (!matches!(state, BinaryCheck::Broken)).then_some((path, state))
+}
+
+/// The first line of `-version`. Only starts the program when no earlier check did.
+pub(crate) fn version_banner(path: &Path) -> Option<String> {
+    match check_binary(path)?.1 {
+        BinaryCheck::Working { banner, .. } => Some(banner),
+        _ => None,
+    }
 }
 
 // For the log drawer only. All execution uses the original argument array.

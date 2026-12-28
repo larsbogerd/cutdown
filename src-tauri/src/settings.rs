@@ -51,6 +51,10 @@ impl AppSettings {
                 .map(PathBuf::from)
         })
     }
+
+    fn chosen_files(&self) -> Vec<PathBuf> {
+        self.custom_ffmpeg().into_iter().flatten().collect()
+    }
 }
 
 /// Where the active FFmpeg comes from.
@@ -115,6 +119,8 @@ pub struct Store {
     pub manifest: Manifest,
     /// Comes with a full installer, or stays behind when a slim version replaces an old one.
     bundled: PathBuf,
+    /// Whether this was the only running copy of Cutdown when it started.
+    alone: bool,
     warnings: Mutex<Vec<String>>,
 }
 
@@ -132,23 +138,25 @@ impl Store {
             presets: config.join("presets.json"),
             capabilities: app.path().app_cache_dir()?.join("capabilities.json"),
             bundled: app.path().resource_dir()?.join("binaries"),
+            alone: false,
         })
     }
 
-    /// Removes FFmpeg versions that nothing uses any more, then finds the one to use.
-    pub fn start(&mut self, settings: &AppSettings) -> Discovery {
-        let custom: Vec<_> = settings.custom_ffmpeg().into_iter().flatten().collect();
-        let alone = self.managed.sweep(&custom);
-        let found = self.discover(settings);
-        // The Windows installer does not remove files that a new version no longer contains.
+    /// Removes FFmpeg versions that nothing uses any more. Call this once, when Cutdown starts.
+    pub fn sweep(&mut self, settings: &AppSettings) {
+        self.alone = self.managed.sweep(&settings.chosen_files());
+    }
+
+    /// The Windows installer does not remove files that a new version no longer contains, so
+    /// this removes an old bundled FFmpeg when the managed one works.
+    pub fn remove_leftover(&self, found: &Discovery, settings: &AppSettings) {
         if cfg!(windows)
-            && alone
+            && self.alone
             && found.source == FfmpegSource::Managed
             && self.portable.is_none()
         {
-            managed::remove_leftover(&self.bundled, &custom);
+            managed::remove_leftover(&self.bundled, &settings.chosen_files());
         }
-        found
     }
 
     fn read_config<T: serde::de::DeserializeOwned + Default>(&self, path: &Path) -> Result<T> {
@@ -351,12 +359,12 @@ fn portable_binaries(program_dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::managed::tests::manifest;
     use serde_json::json;
 
-    fn store(root: &Path) -> Store {
+    pub fn store(root: &Path) -> Store {
         Store {
             warnings: Default::default(),
             settings: root.join("config/settings.json"),
@@ -366,6 +374,7 @@ mod tests {
             managed: Managed::new(root.join("ffmpeg")),
             manifest: manifest(),
             bundled: root.join("bundled"),
+            alone: false,
         }
     }
 
@@ -581,7 +590,7 @@ mod tests {
         }
 
         #[test]
-        fn start_keeps_an_old_install_that_the_user_chose() {
+        fn sweep_keeps_an_old_install_that_the_user_chose() {
             let temp = tempfile::tempdir().unwrap();
             let mut store = store(temp.path());
             let chosen = managed_install(&store, "9.0-1", "9.0");
@@ -592,7 +601,8 @@ mod tests {
                 custom_ffmpeg_path: Some(program.to_string_lossy().into()),
                 ..Default::default()
             };
-            let found = store.start(&settings);
+            store.sweep(&settings);
+            let found = store.discover(&settings);
             assert_eq!(found.source, FfmpegSource::Custom);
             assert_eq!(found.paths.unwrap().ffmpeg, program);
             assert!(store.managed.dir(&current).exists());

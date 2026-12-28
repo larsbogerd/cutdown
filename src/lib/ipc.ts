@@ -401,6 +401,15 @@ export async function queueStop(): Promise<void> {
 
 // Event listeners
 
+export async function onFfmpegReady(
+  handler: (status: FfmpegStatus) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnvironment()) return () => {};
+  return listen<FfmpegStatus>("ffmpeg-ready", (event) => {
+    handler(event.payload);
+  });
+}
+
 export async function onCapabilitiesReady(
   handler: (caps: HardwareCapabilities) => void
 ): Promise<UnlistenFn> {
