@@ -369,3 +369,18 @@ describe("Remove audio", () => {
     expect(seen.settings.audio).toEqual(createDefaultSettings().audio);
   });
 });
+
+it("keeps Cancel level with the buttons that replace it", () => {
+  const progress = {
+    percent: 40, elapsedSeconds: 1, etaSeconds: 5, speed: 2, pass: 1, passes: 1, attempt: 1,
+  };
+  mount(fit100, { exporting: true, exportProgress: progress });
+  const footer = labelled("Export");
+  expect(footer.textContent).toContain("5 s left");
+  const buttons = [...footer.querySelectorAll("button")];
+  expect(buttons.at(-1)!.textContent).toBe("Cancel");
+  // Nothing may follow the row with Cancel, or it moves up towards Change.
+  for (let el: Element = buttons.at(-1)!.parentElement!; el !== footer; el = el.parentElement!) {
+    expect(el.nextElementSibling).toBeNull();
+  }
+});

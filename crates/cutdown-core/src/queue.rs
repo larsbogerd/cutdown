@@ -108,6 +108,23 @@ impl BatchQueue {
         item.status = QueueItemStatus::Pending;
         Ok(())
     }
+    /// Puts a failed or cancelled job back into the pending list, in the same place.
+    pub fn retry(&mut self, id: u64, destination: Option<PathBuf>) -> Result<()> {
+        let item = self
+            .items
+            .iter_mut()
+            .find(|i| {
+                i.id == id
+                    && matches!(
+                        i.status,
+                        QueueItemStatus::Failed(_) | QueueItemStatus::Cancelled
+                    )
+            })
+            .ok_or_else(|| CutdownError::new("Only a failed or cancelled job can be retried."))?;
+        item.destination = destination;
+        item.status = QueueItemStatus::Pending;
+        Ok(())
+    }
     /// Shows the format found for a job that matches its source, once it is known.
     pub fn set_matched_format(&mut self, id: u64, matched: &ExportSettings) {
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id)
@@ -184,6 +201,35 @@ mod tests {
         let ids = q.bulk_add(["a".into(), "b".into()], &Default::default());
         let item = q.start_next().unwrap();
         q.requeue(item.id).unwrap();
+        assert_eq!(q.start_next().unwrap().id, ids[0]);
+    }
+    #[test]
+    fn retry_requeues_only_failed_and_cancelled_jobs_in_place() {
+        let mut q = BatchQueue::default();
+        let settings = ExportSettings {
+            trim_in: 2.0,
+            ..Default::default()
+        };
+        let ids = q.bulk_add(["a".into(), "b".into(), "c".into()], &settings);
+        assert!(q.retry(ids[0], None).is_err());
+        q.start_next().unwrap();
+        assert!(q.retry(ids[0], None).is_err());
+        q.finish(ids[0], Err(CutdownError::new("Disk full")))
+            .unwrap();
+        q.start_next().unwrap();
+        q.cancel(ids[1]).unwrap();
+
+        q.retry(ids[0], Some("a.mp4".into())).unwrap();
+        q.retry(ids[1], None).unwrap();
+        assert!(q.retry(99, None).is_err());
+        assert!(
+            q.items()
+                .iter()
+                .all(|i| matches!(i.status, QueueItemStatus::Pending))
+        );
+        assert_eq!(q.items().iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+        assert_eq!(q.items()[0].settings, settings);
+        assert_eq!(q.items()[0].destination, Some("a.mp4".into()));
         assert_eq!(q.start_next().unwrap().id, ids[0]);
     }
     #[test]

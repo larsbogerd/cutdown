@@ -1175,6 +1175,32 @@ export function describeQueueItem(view: QueueItemView): string[] {
   );
 }
 
+/**
+ * The audio of a queued export where it differs from one default track, for
+ * example ["2 of 3 tracks", "Mixed"]. Empty when there is nothing to point out.
+ */
+export function describeQueueAudio(view: QueueItemView): string[] {
+  const { audio } = view.item.settings;
+  const count = view.audioTrackCount ?? null;
+  if (count === 0) return [];
+  if (audio === "mute") return ["No audio"];
+  const { trackMode, audioIndices, mixDown } = audio.tracks;
+  const selected =
+    trackMode === "first" ? 1 : trackMode === "all" ? count : audioIndices.length;
+  if (selected === 0) return ["No audio"];
+  // All tracks, of a file that isn't probed yet.
+  if (selected === null) return [mixDown ? "Mixed" : "Separate tracks"];
+
+  const omitted = count !== null && selected < count;
+  const parts = omitted ? [`${selected} of ${count} tracks`] : [];
+  if (selected > 1) {
+    parts.push(
+      mixDown ? "Mixed" : omitted ? "Separate" : `${selected} separate tracks`
+    );
+  }
+  return parts;
+}
+
 export function createDefaultSettings(): ExportSettings {
   return {
     trimIn: 0,

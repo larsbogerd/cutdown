@@ -20,6 +20,7 @@ import {
   cropToDisplayDimensions,
   deriveBaseResolutionFromCropped,
   describeFix,
+  describeQueueAudio,
   describeQueueItem,
   describeSizeWarning,
   folderFromPath,
@@ -921,6 +922,37 @@ describe("labels in the export panel and queue", () => {
       "H.264",
       "Up to 10 MB",
     ]);
+  });
+
+  it("points out audio that is muted, combined or left out", () => {
+    const audio = createDefaultSettings().audio;
+    if (audio === "mute") throw new Error();
+    const describe = (
+      change: Partial<typeof audio.tracks> | "mute", audioTrackCount: number | null
+    ) =>
+      describeQueueAudio({
+        audioTrackCount,
+        item: {
+          settings: {
+            ...createDefaultSettings(),
+            audio: change === "mute" ? "mute" : { tracks: { ...audio.tracks, ...change } },
+          },
+        },
+      } as QueueItemView);
+    const pick = (...audioIndices: number[]) => ({ trackMode: "explicit" as const, audioIndices });
+
+    expect(describe({}, null)).toEqual([]);
+    expect(describe({}, 1)).toEqual([]);
+    expect(describe({}, 3)).toEqual(["1 of 3 tracks"]);
+    expect(describe("mute", null)).toEqual(["No audio"]);
+    expect(describe("mute", 0)).toEqual([]);
+    expect(describe(pick(), 2)).toEqual(["No audio"]);
+    expect(describe({ trackMode: "all" }, 1)).toEqual([]);
+    expect(describe({ trackMode: "all" }, 2)).toEqual(["Mixed"]);
+    expect(describe({ trackMode: "all", mixDown: false }, 3)).toEqual(["3 separate tracks"]);
+    expect(describe({ trackMode: "all", mixDown: false }, null)).toEqual(["Separate tracks"]);
+    expect(describe(pick(0, 2), 3)).toEqual(["2 of 3 tracks", "Mixed"]);
+    expect(describe({ ...pick(0, 2), mixDown: false }, 3)).toEqual(["2 of 3 tracks", "Separate"]);
   });
 });
 

@@ -367,6 +367,8 @@ export interface QueueItemView {
   durationSeconds: number | null;
   resolutionLabel: string | null;
   estimatedBytes: number | null;
+  /** How many audio tracks the source has. Null until the file is probed. */
+  audioTrackCount: number | null;
   progress: ExportProgress | null;
 }
 

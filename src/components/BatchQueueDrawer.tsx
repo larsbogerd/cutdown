@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { CutdownError, ExportResult, QueueItemView } from "../types/ipc";
 import {
+  describeQueueAudio,
   describeQueueItem,
   fileNameFromPath,
   formatBytes,
@@ -29,6 +30,8 @@ export interface BatchQueuePanelProps {
   /** The item in the editor differs from what is in the queue. */
   editingItemUnsaved: boolean;
   hasActiveClip: boolean;
+  /** Add files uses this preset. Null for custom settings. */
+  activePresetName: string | null;
   isDragOverQueue: boolean;
   panelRef: React.RefObject<HTMLElement | null>;
   onClose: () => void;
@@ -40,6 +43,8 @@ export interface BatchQueuePanelProps {
   onSelectItem: (view: QueueItemView) => void;
   onReorderItem: (id: number, toIndex: number) => void;
   onDuplicateItem: (id: number) => void;
+  onRetryItem: (id: number) => void;
+  onCancelItem: (id: number) => void;
   onRemoveItem: (id: number) => void;
   onRevealOutput: (path: string) => void;
   onInspectLog: (info: {
@@ -55,6 +60,7 @@ export function BatchQueuePanel({
   editingItemId,
   editingItemUnsaved,
   hasActiveClip,
+  activePresetName,
   isDragOverQueue,
   panelRef,
   onClose,
@@ -66,6 +72,8 @@ export function BatchQueuePanel({
   onSelectItem,
   onReorderItem,
   onDuplicateItem,
+  onRetryItem,
+  onCancelItem,
   onRemoveItem,
   onRevealOutput,
   onInspectLog,
@@ -114,7 +122,11 @@ export function BatchQueuePanel({
           <Button
             className="flex-1"
             onClick={onAddMultipleFiles}
-            title="Add other clips with the current settings"
+            title={
+              activePresetName
+                ? `Add other clips with the preset "${activePresetName}"`
+                : "Add other clips with the current settings"
+            }
           >
             Add files
           </Button>
@@ -150,6 +162,8 @@ export function BatchQueuePanel({
                     : undefined
                 }
                 onDuplicate={() => onDuplicateItem(view.item.id)}
+                onRetry={() => onRetryItem(view.item.id)}
+                onCancel={() => onCancelItem(view.item.id)}
                 onRemove={() => onRemoveItem(view.item.id)}
                 onRevealOutput={onRevealOutput}
                 onInspectLog={onInspectLog}
@@ -192,6 +206,8 @@ function QueueRow({
   onMoveUp,
   onMoveDown,
   onDuplicate,
+  onRetry,
+  onCancel,
   onRemove,
   onRevealOutput,
   onInspectLog,
@@ -203,17 +219,20 @@ function QueueRow({
   onMoveUp?: () => void;
   onMoveDown?: () => void;
   onDuplicate: () => void;
+  onRetry: () => void;
+  onCancel: () => void;
   onRemove: () => void;
   onRevealOutput: BatchQueuePanelProps["onRevealOutput"];
   onInspectLog: BatchQueuePanelProps["onInspectLog"];
 }) {
   const { item, durationSeconds, progress } = view;
   const { settings, status } = item;
-  const name = item.destination
-    ? fileNameFromPath(item.destination)
-    : view.fileName;
   const completed =
     typeof status === "object" && "completed" in status ? status.completed : null;
+  // The saved name can differ from the planned one, if that was already taken.
+  const output = completed?.outputPath ?? item.destination;
+  const name = output ? fileNameFromPath(output) : view.fileName;
+  const audio = describeQueueAudio(view);
   const failed =
     typeof status === "object" && "failed" in status ? status.failed : null;
   const percent = Math.round(progress?.percent ?? 0);
@@ -262,6 +281,13 @@ function QueueRow({
               <span key={part}>{part}</span>
             ))}
           </span>
+          {audio.length > 0 && (
+            <span className="flex gap-2 text-note text-ink-2">
+              {audio.map((part) => (
+                <span key={part}>{part}</span>
+              ))}
+            </span>
+          )}
           {unsaved && (
             <span className="flex items-center gap-1.5 text-note">
               <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-ink" />
@@ -271,17 +297,17 @@ function QueueRow({
         </span>
       </button>
 
-      <div className="min-h-7 px-3 pb-1.5 flex items-center gap-1.5">
-        <div className="min-w-0 flex-1">
+      <div className="min-h-7 px-3 pb-1.5 flex flex-wrap items-center justify-end gap-1.5">
+        <div className={`min-w-0 ${failed ? "basis-full" : "flex-1"}`}>
           {status === "pending" && (
             <span className="text-ink-2">
               {view.estimatedBytes ? `Waiting, ~${size(view.estimatedBytes)}` : "Waiting"}
             </span>
           )}
-          {status === "cancelled" && <span className="text-ink-2">Stopped</span>}
+          {status === "cancelled" && <span className="text-ink-2">Cancelled</span>}
           {status === "running" && (
             <div className="space-y-1.5 pb-1">
-              <div className="flex justify-between">
+              <div className="flex flex-wrap justify-between gap-x-2">
                 <span className="font-medium">Exporting {percent}%</span>
                 {progress?.etaSeconds != null && (
                   <span className="text-ink-2">
@@ -317,6 +343,16 @@ function QueueRow({
           >
             <FolderOpen className="w-4 h-4" />
           </IconButton>
+        )}
+        {(failed || status === "cancelled") && (
+          <Button variant="quiet" aria-label={`Retry ${name}`} onClick={onRetry}>
+            Retry
+          </Button>
+        )}
+        {status === "running" && (
+          <Button variant="quiet" aria-label={`Cancel ${name}`} onClick={onCancel}>
+            Cancel
+          </Button>
         )}
         {(completed || failed) && (
           <Button

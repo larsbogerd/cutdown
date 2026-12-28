@@ -123,6 +123,8 @@ pub fn run() {
             commands::queue_bulk_add,
             commands::queue_update,
             commands::queue_duplicate,
+            commands::queue_retry,
+            commands::queue_cancel_item,
             commands::queue_remove,
             commands::queue_reorder,
             commands::queue_clear_finished,

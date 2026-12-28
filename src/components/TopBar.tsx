@@ -90,7 +90,11 @@ export function TopBar({
             <Layers className="w-4 h-4 text-ink-2" />
           )}
           Queue
-          {queueCount > 0 && <span className="text-ink-2">{queueCount}</span>}
+          {queueCount > 0 && (
+            <span className={queueExpanded ? "text-ink" : "text-ink-2"}>
+              {queueCount}
+            </span>
+          )}
         </Button>
 
         {media ? (

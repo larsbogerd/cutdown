@@ -142,6 +142,8 @@ struct QueueItemView {
     duration_seconds: Option<f64>,
     resolution_label: Option<String>,
     estimated_bytes: Option<u64>,
+    /// How many audio tracks the source has. `None` until the file is probed.
+    audio_track_count: Option<usize>,
     progress: Option<ExportProgress>,
 }
 
@@ -152,7 +154,10 @@ pub struct Jobs {
     /// An FFmpeg download or install.
     pub installing: Option<CancellationToken>,
     pub queue: BatchQueue,
+    /// The item the runner exports now. Taken when the user cancels only that item.
+    pub running_item: Option<(u64, CancellationToken)>,
     pub estimates: HashMap<u64, ExportEstimate>,
+    pub audio_tracks: HashMap<u64, usize>,
     pub progress: Option<(u64, ExportProgress)>,
 }
 
@@ -190,6 +195,7 @@ impl Jobs {
                     resolution_label: estimate
                         .map(|e| format!("{} × {}", e.dimensions.width, e.dimensions.height)),
                     estimated_bytes: estimate.map(|e| e.estimated_bytes),
+                    audio_track_count: self.audio_tracks.get(&item.id).copied(),
                     progress: self
                         .progress
                         .as_ref()
@@ -481,7 +487,7 @@ mod tests {
                     "settings": cutdown_core::ExportSettings::default(), "status": "running"
                 },
                 "fileName": "next.mov", "durationSeconds": null, "resolutionLabel": null,
-                "estimatedBytes": null, "progress": null
+                "estimatedBytes": null, "audioTrackCount": null, "progress": null
             })
         );
         jobs.runner.as_ref().unwrap().cancel();
