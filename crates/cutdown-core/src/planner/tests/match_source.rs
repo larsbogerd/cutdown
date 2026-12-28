@@ -189,13 +189,15 @@ fn x264_uses_a_faster_preset_above_1080p60() {
 }
 
 #[test]
-fn audio_follows_the_source_between_128_and_320_kbps() {
+fn audio_follows_the_source_up_to_320_kbps() {
     let mut m = clip(Some(48_500_000));
     let audio = |m: &MediaInfo, s: &ExportSettings| plan(m, s, &caps()).estimate.audio_bps.clone();
     let s = quality(H264, MatchSource);
     for (source, expected) in [
         (None, 128_000),
-        (Some(64_000), 128_000),
+        (Some(32_000), 64_000),
+        (Some(64_000), 64_000),
+        (Some(96_500), 96_500),
         (Some(192_000), 192_000),
         (Some(1_536_000), 320_000),
     ] {
@@ -206,7 +208,23 @@ fn audio_follows_the_source_between_128_and_320_kbps() {
     // AAC can't hold 320 kbps in one channel.
     m.audio_tracks[0].channels = 1;
     assert_eq!(audio(&m, &s), [288_000]);
+    for (channels, source, aac, opus) in [
+        (1, 48_247, 48_247, 48_247),
+        (1, 24_000, 48_000, 48_000),
+        (2, 80_000, 80_000, 80_000),
+        (6, 64_000, 128_000, 192_000),
+    ] {
+        m.audio_tracks[0].channels = channels;
+        m.audio_tracks[0].bitrate = Some(source);
+        assert_eq!(audio(&m, &s), [aac]);
+        let webm = ExportSettings {
+            container: ContainerFormat::Webm,
+            ..quality(Vp9, MatchSource)
+        };
+        assert_eq!(audio(&m, &webm), [opus]);
+    }
     m.audio_tracks[0].channels = 2;
+    m.audio_tracks[0].bitrate = Some(1_536_000);
     let webm = ExportSettings {
         container: ContainerFormat::Webm,
         ..quality(Vp9, MatchSource)
@@ -218,6 +236,27 @@ fn audio_follows_the_source_between_128_and_320_kbps() {
         *bitrate_kbps = Some(96);
     }
     assert_eq!(audio(&m, &fixed), [96_000]);
+}
+
+#[test]
+fn mixed_audio_only_drops_below_the_usual_rate_when_every_track_is_known() {
+    let mut m = clip(Some(48_500_000));
+    let track = m.audio_tracks[0].clone();
+    m.audio_tracks.push(track);
+    let mut s = quality(H264, MatchSource);
+    if let AudioSelection::Tracks { track_mode, .. } = &mut s.audio {
+        *track_mode = AudioTrackMode::All;
+    }
+    for (first, second, expected) in [
+        (Some(48_000), Some(50_000), 98_000),
+        (Some(96_000), Some(96_000), 128_000),
+        (Some(192_000), Some(48_000), 192_000),
+        (Some(48_000), None, 128_000),
+    ] {
+        m.audio_tracks[0].bitrate = first;
+        m.audio_tracks[1].bitrate = second;
+        assert_eq!(plan(&m, &s, &caps()).estimate.audio_bps, [expected]);
+    }
 }
 
 #[test]

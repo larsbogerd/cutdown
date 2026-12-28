@@ -99,7 +99,7 @@ The `.deb` package requires manual updates. For each update, download the new pa
 1. Drop a video onto the window.
 2. Press `I` at the start of the section you want. Press `O` at the end.
 3. To change the frame, select **Crop**. Drag the borders, then select **Apply crop**.
-4. New clips use **Match source**, which keeps the format and stays within the original's size. For a smaller file, pick another **Quality** or enter a limit in MB under **Fit to size**.
+4. New clips use **Match source**, which keeps the format and targets the original's size. For a smaller file, pick another **Quality** or enter a limit in MB under **Fit to size**.
 5. Select **Export** or **Add to queue**.
 
 <details>

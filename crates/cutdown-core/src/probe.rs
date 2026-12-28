@@ -38,6 +38,9 @@ pub struct VideoStream {
     pub is_hdr: bool,
     pub hdr_format: Option<HdrFormat>,
     pub duration_seconds: Option<f64>,
+    /// How long after the start of the file the first frame appears.
+    #[serde(default)]
+    pub start_offset_seconds: f64,
 }
 impl VideoStream {
     pub fn nominal_fps(&self) -> Rational {
@@ -61,6 +64,9 @@ pub struct AudioTrack {
     pub language: Option<String>,
     pub title: Option<String>,
     pub display_label: String,
+    /// How long after the start of the file this track's sound begins.
+    #[serde(default)]
+    pub start_offset_seconds: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +80,19 @@ pub struct MediaInfo {
     pub bitrate: Option<u64>,
     pub video: VideoStream,
     pub audio_tracks: Vec<AudioTrack>,
+}
+impl MediaInfo {
+    /// Where the last frame ends, counted from the start of the file. Video can start
+    /// after the audio, and audio can outlast it. `getClipDuration` in
+    /// `src/lib/format.ts` mirrors this.
+    pub fn clip_end(&self) -> f64 {
+        let video = &self.video;
+        video
+            .duration_seconds
+            .map_or(self.duration_seconds, |length| {
+                (video.start_offset_seconds.max(0.0) + length).min(self.duration_seconds)
+            })
+    }
 }
 
 pub fn probe_media(paths: &FfmpegPaths, path: &Path) -> Result<MediaInfo> {
@@ -153,6 +172,12 @@ fn stream_duration(v: &Value) -> Option<f64> {
         let length = end - field::<f64>(v, "start_time").unwrap_or_default();
         (length.is_finite() && length > 0.0).then_some(length)
     })
+}
+/// Time between the start of the file and the start of this stream. MPEG-TS files
+/// usually start above zero themselves.
+fn start_offset(stream: &Value, format: &Value) -> f64 {
+    let start = |v| field::<f64>(v, "start_time").filter(|t| t.is_finite());
+    start(stream).map_or(0.0, |t| (t - start(format).unwrap_or_default()).max(0.0))
 }
 /// FFmpeg gives MP4 and MOV one format name, and MKV and WebM another. Within such a
 /// family the file extension decides. The brand comes second, because FFmpeg copies
@@ -275,6 +300,7 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
         is_hdr: hdr_format.is_some(),
         hdr_format,
         duration_seconds: stream_duration(v),
+        start_offset_seconds: start_offset(v, format),
     };
     let mut audio_tracks = Vec::new();
     for (i, s) in streams
@@ -312,6 +338,7 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
                 .or_else(|| field(&s["tags"], "BPS"))
                 .filter(|&b| b > 0),
             language: field(&s["tags"], "language"),
+            start_offset_seconds: start_offset(s, format),
         });
     }
     let duration_seconds = duration(format)
@@ -398,6 +425,84 @@ mod tests {
             let m = parse_probe_json(Path::new("v.mov"), json.as_bytes()).unwrap();
             assert_eq!(m.video.profile.as_deref(), expected);
         }
+    }
+    #[test]
+    fn stream_offsets_are_relative_to_the_file_and_bound_the_clip() {
+        let probe = |format: &str, video: &str| {
+            let json = format!(
+                r#"{{"format":{{{format}}},"streams":[
+                    {{"codec_type":"video","width":4,"height":4,{video}}},
+                    {{"codec_type":"audio","start_time":"1.4"}}]}}"#
+            );
+            parse_probe_json(Path::new("v"), json.as_bytes()).unwrap()
+        };
+        for (format, video, offset, end) in [
+            // Late video, in MP4 and with Matroska's end times.
+            (
+                r#""duration":"5""#,
+                r#""start_time":"1","duration":"4""#,
+                1.0,
+                5.0,
+            ),
+            (
+                r#""start_time":"0","duration":"5.021""#,
+                r#""start_time":"1","tags":{"DURATION":"00:00:05.000"}"#,
+                1.0,
+                5.0,
+            ),
+            // Audio that outlasts the video.
+            (
+                r#""duration":"6""#,
+                r#""start_time":"0","duration":"4""#,
+                0.0,
+                4.0,
+            ),
+            // MPEG-TS doesn't start at zero.
+            (
+                r#""start_time":"1.4","duration":"5""#,
+                r#""start_time":"2.4","duration":"3""#,
+                1.0,
+                4.0,
+            ),
+            // Never past the end of the file, or before its start.
+            (
+                r#""duration":"4.5""#,
+                r#""start_time":"1","duration":"4""#,
+                1.0,
+                4.5,
+            ),
+            (
+                r#""duration":"5""#,
+                r#""start_time":"-0.5","duration":"4""#,
+                0.0,
+                4.0,
+            ),
+            (r#""duration":"5""#, r#""start_time":"N/A""#, 0.0, 5.0),
+        ] {
+            let media = probe(format, video);
+            assert!(
+                (media.video.start_offset_seconds - offset).abs() < 1e-9,
+                "{video}"
+            );
+            assert!((media.clip_end() - end).abs() < 1e-9, "{video}");
+        }
+        let media = probe(r#""start_time":"0.4","duration":"5""#, r#""duration":"4""#);
+        assert!((media.audio_tracks[0].start_offset_seconds - 1.0).abs() < 1e-9);
+
+        // Clips probed by older versions have no offsets.
+        let mut json = serde_json::to_value(&media).unwrap();
+        json["video"]
+            .as_object_mut()
+            .unwrap()
+            .remove("startOffsetSeconds")
+            .unwrap();
+        json["audioTracks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("startOffsetSeconds")
+            .unwrap();
+        let old: MediaInfo = serde_json::from_value(json).unwrap();
+        assert_eq!((old.video.start_offset_seconds, old.clip_end()), (0.0, 4.0));
     }
     #[test]
     fn audio_labels_keep_opus_casing_and_codec_ids() {

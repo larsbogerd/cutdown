@@ -396,6 +396,18 @@ describe("C1: getClipDuration with OBS audio tails", () => {
     expect(getClipDuration(obsClip)).toBe(60.0);
   });
 
+  it("counts a late video start, up to the end of the file", () => {
+    const late = (startOffsetSeconds: number, durationSeconds = 5): MediaInfo => ({
+      ...mockMedia,
+      durationSeconds,
+      video: { ...mockMedia.video, durationSeconds: 4, startOffsetSeconds },
+    });
+    expect(getClipDuration(late(1))).toBe(5);
+    expect(getClipDuration(late(0.5))).toBe(4.5);
+    expect(getClipDuration(late(1, 4.8))).toBe(4.8);
+    expect(getClipDuration(late(-0.5))).toBe(4);
+  });
+
   it("falls back to container duration when video duration is null", () => {
     const noVidDur: MediaInfo = {
       ...mockMedia,

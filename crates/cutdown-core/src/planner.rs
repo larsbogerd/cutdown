@@ -12,6 +12,8 @@ struct AudioOutput {
     channels: u32,
     rate: u32,
     bps: u64,
+    /// When the earliest of its tracks starts.
+    start_us: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,9 @@ pub struct ExportPlan {
     full_range: bool,
     start_us: u64,
     duration_us: u64,
+    video_start_us: u64,
+    /// FFmpeg counts time from the first stream it reads, not from the file's start.
+    rebases_time: bool,
     codec: VideoCodec,
     rate_control: RateControl,
     profile: ProResProfile,
@@ -153,6 +158,9 @@ impl ExportPlan {
     }
 }
 
+fn micros(seconds: f64) -> u64 {
+    (seconds * 1e6).round() as u64
+}
 fn geometry(media: &MediaInfo, s: &ExportSettings) -> Result<(Option<CropRect>, Dimensions)> {
     let w = media.video.crop_width & !1;
     let h = media.video.crop_height & !1;
@@ -282,12 +290,24 @@ fn audio_outputs(
             .iter()
             .filter_map(|&i| m.audio_tracks[i].bitrate)
             .max();
-        let auto = match known {
-            // AAC allows no more than six bits per sample.
-            Some(known) if match_source && !opus => known
-                .clamp(usual, 320_000)
-                .min(6 * u64::from(rate) * u64::from(channels)),
-            _ => usual,
+        // All tracks in a mix together. None if any of them is unknown.
+        let combined: Option<u64> = indices.iter().map(|&i| m.audio_tracks[i].bitrate).sum();
+        let auto = if match_source {
+            // More than the source has can't add quality. On tiny clips it adds a lot of size.
+            let least = combined.map_or(usual, |bps| {
+                bps.clamp(lowest_bitrate(channels).min(usual), usual)
+            });
+            if opus {
+                least
+            } else {
+                // AAC allows no more than six bits per sample.
+                known
+                    .unwrap_or(least)
+                    .clamp(least, 320_000)
+                    .min(6 * u64::from(rate) * u64::from(channels))
+            }
+        } else {
+            usual
         };
         let mut bps = bitrate_kbps.map_or(auto, |kbps| u64::from(kbps) * 1000);
         if target.is_some() {
@@ -300,7 +320,9 @@ fn audio_outputs(
             // libopus refuses rates outside these limits.
             bps = bps.clamp(6000, 256_000 * u64::from(channels));
         }
+        let start = |&i: &usize| micros(m.audio_tracks[i].start_offset_seconds);
         outputs.push(AudioOutput {
+            start_us: indices.iter().map(start).min().unwrap_or_default(),
             indices,
             rate,
             channels,
@@ -354,6 +376,14 @@ fn opus_bitrate(channels: u32) -> u64 {
         1 => 64_000,
         2 => 96_000,
         n => 40_000 * u64::from(n),
+    }
+}
+/// Match source follows the source's audio bitrate down to here.
+fn lowest_bitrate(channels: u32) -> u64 {
+    match channels {
+        1 => 48_000,
+        2 => 64_000,
+        n => 32_000 * u64::from(n),
     }
 }
 fn audio_bytes(audio: &[AudioOutput], us: u64) -> u128 {
@@ -503,11 +533,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     if fps.as_f64() <= 0.0 || fps.as_f64() > 1000.0 {
         return Err(CutdownError::new("Choose a valid frame rate."));
     }
-    let clip_end = m
-        .video
-        .duration_seconds
-        .unwrap_or(m.duration_seconds)
-        .min(m.duration_seconds);
+    let clip_end = m.clip_end();
     let end = s.trim_out.unwrap_or(clip_end).min(clip_end);
     if s.trim_out
         .is_some_and(|out| !out.is_finite() || out > m.duration_seconds + 0.000001)
@@ -521,8 +547,8 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             "Choose an in point before the out point within this clip.",
         ));
     }
-    let start_us = (s.trim_in * 1e6).round() as u64;
-    let duration_us = (end * 1e6).round() as u64 - start_us;
+    let start_us = micros(s.trim_in);
+    let duration_us = micros(end) - start_us;
     if duration_us == 0 {
         return Err(CutdownError::new("Select a longer clip."));
     }
@@ -659,6 +685,9 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         video_index: m.video.stream_index,
         start_us,
         duration_us,
+        video_start_us: micros(m.video.start_offset_seconds),
+        // The demuxers with FFmpeg's AVFMT_TS_DISCONT flag.
+        rebases_time: ["mpegts", "mpeg", "ogg"].contains(&m.format.as_str()),
         codec: s.codec,
         rate_control: mode,
         profile: s.pro_res_profile,
