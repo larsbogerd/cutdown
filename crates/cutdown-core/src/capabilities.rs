@@ -1,4 +1,4 @@
-use crate::ffmpeg::{new_std_command, succeeds, version_output};
+use crate::ffmpeg::{new_std_command, succeeds, version_banner};
 use crate::{FfmpegPaths, QualityStop, Result, planner::quality_args};
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -100,11 +100,6 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 fn save(path: &Path, cache: &Cache) -> Result<()> {
     write_json(path, cache)
-}
-
-fn version(binary: &Path) -> Option<String> {
-    let text = version_output(binary, SOFTWARE_TIMEOUT).ok()??;
-    text.lines().next().map(str::to_owned)
 }
 
 const SILENCE: &str = "anullsrc=r=48000:cl=stereo";
@@ -263,7 +258,7 @@ pub fn probe_capabilities(paths: &FfmpegPaths, cache_file: Option<&Path>) -> Har
     static PROBE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = PROBE_LOCK.lock().unwrap();
     let binary = &paths.ffmpeg;
-    let version = version(binary).unwrap_or_default();
+    let version = version_banner(binary).unwrap_or_default();
     let modified = fs::metadata(binary).and_then(|m| m.modified()).ok();
     let mut names = vec![
         "libx264",

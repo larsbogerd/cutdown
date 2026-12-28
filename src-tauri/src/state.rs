@@ -18,7 +18,8 @@ use tokio::sync::watch;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppBootstrap {
-    ffmpeg_status: FfmpegStatus,
+    /// `None` while Cutdown still looks for FFmpeg. The `ffmpeg-ready` event brings it later.
+    ffmpeg_status: Option<FfmpegStatus>,
     capabilities: Option<HardwareCapabilities>,
     capabilities_probing: bool,
     settings: AppSettings,
@@ -48,32 +49,47 @@ impl Installation {
 
 struct Configuration {
     settings: AppSettings,
-    ffmpeg: Discovery,
+    /// `None` until the first search ends.
+    ffmpeg: Option<Discovery>,
+    /// Becomes true together with `ffmpeg`.
+    searched: watch::Sender<bool>,
     /// The folder of a managed install that failed the last check.
     damaged: Option<String>,
     caps: watch::Sender<Option<HardwareCapabilities>>,
 }
 
 impl Configuration {
-    fn new(settings: AppSettings, ffmpeg: Discovery) -> Self {
+    fn new(settings: AppSettings) -> Self {
         Self {
             settings,
-            ffmpeg,
+            ffmpeg: None,
+            searched: watch::Sender::new(false),
             damaged: None,
             caps: watch::Sender::new(None),
         }
     }
 
     fn use_ffmpeg(&mut self, ffmpeg: Discovery) {
-        self.ffmpeg = ffmpeg;
+        self.ffmpeg = Some(ffmpeg);
         self.caps = watch::Sender::new(None);
+        self.searched.send_replace(true);
+    }
+
+    fn paths(&self) -> Option<&FfmpegPaths> {
+        self.ffmpeg.as_ref()?.paths.as_ref().ok()
+    }
+
+    fn ffmpeg_status(&self, store: &Store) -> Option<FfmpegStatus> {
+        let ffmpeg = self.ffmpeg.as_ref()?;
+        Some(store.ffmpeg_status(ffmpeg, self.damaged.as_deref()))
     }
 
     fn bootstrap(&self, store: &Store) -> Result<AppBootstrap> {
         let capabilities = self.caps.borrow().clone();
         Ok(AppBootstrap {
-            ffmpeg_status: store.ffmpeg_status(&self.ffmpeg, self.damaged.as_deref()),
-            capabilities_probing: self.ffmpeg.paths.is_ok() && capabilities.is_none(),
+            ffmpeg_status: self.ffmpeg_status(store),
+            capabilities_probing: capabilities.is_none()
+                && (self.ffmpeg.is_none() || self.paths().is_some()),
             capabilities,
             settings: self.settings.clone(),
             built_in_presets: presets::built_in_presets(),
@@ -83,7 +99,7 @@ impl Configuration {
     }
 
     fn probe(&self, app: &AppHandle, store: &Store, force: bool) {
-        let Ok(paths) = self.ffmpeg.paths.clone() else {
+        let Some(paths) = self.paths().cloned() else {
             return;
         };
         let tx = self.caps.clone();
@@ -209,11 +225,10 @@ impl AppState {
     pub fn new(app: &AppHandle) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let mut store = Store::new(app)?;
         let settings = store.load()?;
-        let ffmpeg = store.start(&settings);
-        let config = Configuration::new(settings, ffmpeg);
+        store.sweep(&settings);
         Ok(Self {
             store,
-            config: Mutex::new(config),
+            config: Mutex::new(Configuration::new(settings)),
             probe_lock: Mutex::default(),
             estimate_lock: Default::default(),
             preview: tauri::async_runtime::block_on(PreviewManager::new(
@@ -224,8 +239,24 @@ impl AppState {
         })
     }
 
-    pub fn probe(&self, app: &AppHandle) {
-        self.config.lock().unwrap().probe(app, &self.store, false);
+    /// Looks for FFmpeg in the background. This starts FFmpeg and ffprobe, which can take
+    /// seconds on Windows, and the window cannot load its page while the main thread waits.
+    pub fn find_ffmpeg(app: &AppHandle) {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<Self>();
+            let settings = state.config.lock().unwrap().settings.clone();
+            let ffmpeg = state.store.discover(&settings);
+            let mut config = state.config.lock().unwrap();
+            // The user can choose or install another FFmpeg during the search.
+            if config.ffmpeg.is_some() {
+                return;
+            }
+            state.store.remove_leftover(&ffmpeg, &config.settings);
+            config.use_ffmpeg(ffmpeg);
+            let _ = app.emit("ffmpeg-ready", config.ffmpeg_status(&state.store));
+            config.probe(&app, &state.store, false);
+        });
     }
 
     pub fn reprobe(&self, app: &AppHandle) -> Result<AppBootstrap> {
@@ -251,8 +282,8 @@ impl AppState {
         let mut config = self.config.lock().unwrap();
         config.damaged = damaged;
         let ffmpeg = self.store.discover(&config.settings);
-        if ffmpeg.paths.as_ref().ok() == config.ffmpeg.paths.as_ref().ok() {
-            config.ffmpeg = ffmpeg;
+        if config.ffmpeg.is_some() && ffmpeg.paths.as_ref().ok() == config.paths() {
+            config.ffmpeg = Some(ffmpeg);
         } else {
             config.use_ffmpeg(ffmpeg);
             config.probe(app, &self.store, false);
@@ -274,10 +305,17 @@ impl AppState {
         });
     }
 
-    pub fn installation(&self) -> Result<Installation> {
+    /// Waits for the first search, so a clip that opens right after the start still works.
+    pub async fn installation(&self) -> Result<Installation> {
+        let mut searched = self.config.lock().unwrap().searched.subscribe();
+        let _ = searched.wait_for(|searched| *searched).await;
         let config = self.config.lock().unwrap();
+        let ffmpeg = config
+            .ffmpeg
+            .as_ref()
+            .ok_or_else(|| CutdownError::new("Could not look for FFmpeg."))?;
         Ok(Installation {
-            paths: config.ffmpeg.paths.clone()?,
+            paths: ffmpeg.paths.clone()?,
             caps: config.caps.subscribe(),
         })
     }
@@ -291,7 +329,7 @@ impl AppState {
         self.store.save(&settings)?;
         if config.settings.custom_ffmpeg_path != settings.custom_ffmpeg_path
             || config.settings.custom_ffprobe_path != settings.custom_ffprobe_path
-            || config.ffmpeg.paths.is_err()
+            || config.ffmpeg.as_ref().is_some_and(|f| f.paths.is_err())
         {
             let ffmpeg = self.store.discover(&settings);
             config.use_ffmpeg(ffmpeg);
@@ -398,6 +436,40 @@ mod tests {
         jobs.runner.as_ref().unwrap().cancel();
         assert!(!jobs.snapshot().running);
         assert!(jobs.ensure_idle().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_window_does_not_wait_for_the_first_ffmpeg_search_but_clips_do() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings: AppSettings = serde_json::from_value(json!({
+            "customFfmpegPath": temp.path().join("gone"),
+            "customFfprobePath": temp.path().join("gone too"),
+        }))
+        .unwrap();
+        let state = AppState {
+            store: crate::settings::tests::store(temp.path()),
+            config: Mutex::new(Configuration::new(settings.clone())),
+            probe_lock: Mutex::default(),
+            estimate_lock: Default::default(),
+            preview: PreviewManager::new(temp.path().join("previews"))
+                .await
+                .unwrap(),
+            jobs: Mutex::default(),
+            idle: Default::default(),
+        };
+        let boot = || serde_json::to_value(state.bootstrap().unwrap()).unwrap();
+        assert_eq!(boot()["ffmpegStatus"], json!(null));
+        assert_eq!(boot()["capabilitiesProbing"], true);
+
+        let mut clip = std::pin::pin!(state.installation());
+        let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut clip).await;
+        assert!(early.is_err());
+        let found = state.store.discover(&settings);
+        state.config.lock().unwrap().use_ffmpeg(found);
+        let error = clip.await.err().unwrap();
+        assert!(error.summary.contains("you chose"));
+        assert_eq!(boot()["ffmpegStatus"]["status"], "custom_invalid");
+        assert_eq!(boot()["capabilitiesProbing"], false);
     }
 
     #[test]

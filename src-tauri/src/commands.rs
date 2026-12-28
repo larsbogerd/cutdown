@@ -61,7 +61,7 @@ async fn inspect(installation: &Installation, path: PathBuf) -> Result<MediaInfo
 
 #[tauri::command]
 pub async fn probe_clip(state: State<'_, AppState>, path: String) -> Result<MediaInfo> {
-    inspect(&state.installation()?, path.into()).await
+    inspect(&state.installation().await?, path.into()).await
 }
 
 /// One small JPEG frame for a queue row, cropped like the export.
@@ -78,7 +78,7 @@ pub async fn clip_thumbnail(
     }
     // Twice the size it is shown at, for high-density displays.
     filter += "scale=144:96:force_original_aspect_ratio=decrease,setsar=1";
-    let mut cmd = new_tokio_command(&state.installation()?.paths.ffmpeg);
+    let mut cmd = new_tokio_command(&state.installation().await?.paths.ffmpeg);
     cmd.kill_on_drop(true)
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .args(["-ss", &format!("{:.3}", at.max(0.0)), "-i"])
@@ -102,7 +102,7 @@ pub async fn prepare_preview(
     force_proxy: Option<bool>,
 ) -> Result<PreviewSession> {
     let token = state.preview.begin();
-    let installation = state.installation()?;
+    let installation = state.installation().await?;
     let media = inspect(&installation, path.into()).await?;
     let force_proxy = force_proxy.unwrap_or(false);
     let caps = if force_proxy || media.video.is_hdr || crate::preview::needs_proxy(&media) {
@@ -131,7 +131,7 @@ pub async fn estimate_export_cmd(
     media: MediaInfo,
     settings: ExportSettings,
 ) -> Result<ExportEstimate> {
-    let caps = state.installation()?.capabilities().await?;
+    let caps = state.installation().await?.capabilities().await?;
     estimate_export(&media, &settings, &caps)
 }
 
@@ -294,7 +294,7 @@ pub async fn start_export(
     destination: String,
     job_id: Option<String>,
 ) -> Result<ExportResult> {
-    let installation = state.installation()?;
+    let installation = state.installation().await?;
     let job = Job {
         id: job_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         queue_item_id: None,
@@ -496,7 +496,7 @@ fn estimate_pending(
             let Some(item) = pending(&state.jobs.lock().unwrap(), id).cloned() else {
                 continue;
             };
-            let Ok(installation) = state.installation() else {
+            let Ok(installation) = state.installation().await else {
                 break;
             };
             let Ok(media) = inspect(&installation, item.source).await else {
@@ -609,11 +609,15 @@ async fn run_item(
     item: QueueItem,
     token: &CancellationToken,
 ) -> Result<ExportResult> {
-    let installation = app.state::<AppState>().installation()?;
-    let media = tokio::select! {
+    let state = app.state::<AppState>();
+    let (installation, media) = tokio::select! {
         biased;
         _ = token.cancelled() => return Err(CutdownError::cancelled()),
-        media = inspect(&installation, item.source) => media?,
+        found = async {
+            let installation = state.installation().await?;
+            let media = inspect(&installation, item.source).await?;
+            Result::Ok((installation, media))
+        } => found?,
     };
     Job {
         id: Uuid::new_v4().to_string(),
@@ -726,7 +730,7 @@ pub async fn preview_quality_sample(
     settings: ExportSettings,
     current_time: f64,
 ) -> Result<crate::preview::QualitySample> {
-    let installation = state.installation()?;
+    let installation = state.installation().await?;
     let token = {
         let jobs = state.jobs.lock().unwrap();
         jobs.ensure_idle()?;

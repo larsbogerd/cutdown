@@ -73,6 +73,7 @@ import {
   isTauriEnvironment,
   normalizeCutdownError,
   onCapabilitiesReady,
+  onFfmpegReady,
   onExportCompleted,
   onExportProgress,
   onMenuAction,
@@ -166,6 +167,7 @@ function hasTextUndo(target: EventTarget | null): boolean {
 // and an FFmpeg install changes the program that exports use.
 const EXPORT_RUNNING = "Finish or cancel the running export first.";
 const FFMPEG_INSTALLING = "Wait for the FFmpeg install to finish or cancel it first.";
+const STARTING = "Wait until Cutdown has started.";
 const APP_UPDATING = "Wait for the Cutdown update to finish first.";
 
 function isAppUpdating(): boolean {
@@ -411,7 +413,10 @@ export default function App() {
     ? EXPORT_RUNNING
     : ffmpegInstall.status === "installing"
       ? FFMPEG_INSTALLING
-      : null;
+      : // Only the status says whether this is a portable copy, which must not run the installer.
+        ffmpegStatus
+        ? null
+        : STARTING;
   const ffmpegBlocked = exportRunning
     ? EXPORT_RUNNING
     : updater.status === "downloading" || updater.status === "restarting"
@@ -472,10 +477,12 @@ export default function App() {
     void playExportSound(appSettings.playExportSound);
   });
 
-  // Subscribe to backend events BEFORE calling getAppBootstrap so capabilities-ready
-  // can never be missed or overwritten by an older bootstrap snapshot (M16, L10).
+  // Subscribe to backend events BEFORE calling getAppBootstrap so ffmpeg-ready and
+  // capabilities-ready can never be missed or overwritten by an older bootstrap
+  // snapshot (M16, L10).
   useEffect(() => {
     let disposed = false;
+    let foundFfmpeg: FfmpegStatus | null = null;
     const unlisteners: Array<() => void> = [];
 
     const register = async (promise: Promise<() => void>) => {
@@ -488,13 +495,22 @@ export default function App() {
     };
 
     void (async () => {
-      await register(
-        onCapabilitiesReady((caps) => {
-          capsUpdatedByEventRef.current = true;
-          setCapabilities(caps);
-          setCapabilitiesProbing(false);
-        })
-      );
+      await Promise.all([
+        register(
+          onFfmpegReady((status) => {
+            foundFfmpeg = status;
+            setFfmpegStatus(status);
+            if (!status.available) setCapabilitiesProbing(false);
+          })
+        ),
+        register(
+          onCapabilitiesReady((caps) => {
+            capsUpdatedByEventRef.current = true;
+            setCapabilities(caps);
+            setCapabilitiesProbing(false);
+          })
+        ),
+      ]);
       if (disposed) return;
 
       await Promise.all([
@@ -557,10 +573,13 @@ export default function App() {
       try {
         const boot = await getAppBootstrap();
         if (disposed) return;
-        setFfmpegStatus(boot.ffmpegStatus);
+        const status = boot.ffmpegStatus ?? foundFfmpeg;
+        setFfmpegStatus(status);
         if (!capsUpdatedByEventRef.current) {
           setCapabilities(boot.capabilities);
-          setCapabilitiesProbing(boot.capabilitiesProbing);
+          setCapabilitiesProbing(
+            boot.capabilitiesProbing && status?.available !== false
+          );
         } else if (boot.capabilities) {
           setCapabilities((prev) => prev ?? boot.capabilities);
         }
@@ -1688,9 +1707,13 @@ export default function App() {
   };
 
   const applyBootstrap = (boot: AppBootstrap) => {
-    setFfmpegStatus(boot.ffmpegStatus);
+    // Without a status, the first search still runs and ffmpeg-ready brings the result.
+    if (boot.ffmpegStatus) setFfmpegStatus(boot.ffmpegStatus);
     // The new encoder list can arrive as an event before the command returns.
-    if (boot.capabilities || !capsUpdatedByEventRef.current) {
+    if (
+      boot.capabilities ||
+      (boot.ffmpegStatus && !capsUpdatedByEventRef.current)
+    ) {
       setCapabilities(boot.capabilities);
       setCapabilitiesProbing(boot.capabilitiesProbing);
     }
