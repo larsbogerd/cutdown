@@ -1,4 +1,5 @@
 import { AlertTriangle, Download, Loader2, RotateCw } from "lucide-react";
+import type { ManualUpdateKind } from "../types/ipc";
 import type { UpdaterState } from "../lib/updater";
 import { Button } from "./controls";
 
@@ -9,8 +10,8 @@ interface UpdateStatusButtonProps {
   updater: UpdaterState;
   /** Why an update has to wait, for example to keep a running export alive. */
   blocked: string | null;
-  /** A portable copy cannot replace itself, so its button opens the download page. */
-  isPortable: boolean;
+  /** Set when this copy cannot replace itself (portable .zip or Linux .deb) and links to the download page. */
+  manualUpdate: ManualUpdateKind | null;
   onInstallAndRestart: () => void;
   onRestart: () => void;
   onOpenUpdates: () => void;
@@ -62,18 +63,19 @@ function DownloadingRing({ percent }: { percent: number | null }) {
 export function UpdateStatusButton({
   updater,
   blocked,
-  isPortable,
+  manualUpdate,
   onInstallAndRestart,
   onRestart,
   onOpenUpdates,
 }: UpdateStatusButtonProps) {
+  const isManual = manualUpdate !== null;
   if (updater.status === "available") {
     return (
       <Button
-        disabled={!isPortable && blocked !== null}
+        disabled={!isManual && blocked !== null}
         onClick={onInstallAndRestart}
         title={
-          isPortable
+          isManual
             ? `Open the download page for Cutdown ${updater.version}`
             : (blocked ?? `Download Cutdown ${updater.version} and restart`)
         }
@@ -91,11 +93,29 @@ export function UpdateStatusButton({
         title={`Cutdown ${updater.version}`}
       >
         <DownloadingRing percent={updater.percent} />
-        {updater.percent === 100
-          ? "Installing update"
-          : updater.percent !== null
-            ? `Updating ${updater.percent}%`
-            : "Updating"}
+        {updater.percent !== null ? `Updating ${updater.percent}%` : "Updating"}
+      </span>
+    );
+  }
+
+  if (updater.status === "downloaded") {
+    return (
+      <Button
+        disabled={blocked !== null}
+        onClick={onInstallAndRestart}
+        title={blocked ?? `Install Cutdown ${updater.version} and restart`}
+      >
+        <Download className="w-4 h-4" />
+        Install {updater.version}
+      </Button>
+    );
+  }
+
+  if (updater.status === "installing") {
+    return (
+      <span className="px-2 flex items-center gap-1.5 text-ink-2 whitespace-nowrap">
+        <Loader2 className="w-4 h-4 animate-spin" />
+        Installing update
       </span>
     );
   }

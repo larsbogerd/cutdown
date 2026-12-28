@@ -121,10 +121,17 @@ impl Session {
 
 impl Sessions {
     pub(super) fn trim(&mut self, budget: u64, keep: usize) -> u64 {
+        let min_keep = usize::from(self.active_session_id.is_some());
+        let keep = keep.max(min_keep);
         let mut total: u64 = self.recent.iter().map(|session| session.bytes()).sum();
         let mut freed = 0;
-        while self.recent.len() > 1 && (self.recent.len() > keep || total > budget) {
-            let old = self.recent.pop_front().unwrap();
+        let mut i = 0;
+        while i < self.recent.len() && (self.recent.len() > keep || total > budget) {
+            if self.active_session_id.as_deref() == Some(self.recent[i].id.as_str()) {
+                i += 1;
+                continue;
+            }
+            let old = self.recent.remove(i).unwrap();
             old.evicted.cancel();
             let size = old.bytes();
             total = total.saturating_sub(size);

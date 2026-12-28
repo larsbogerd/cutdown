@@ -45,7 +45,11 @@ afterEach(() => {
 async function start() {
   mocks.invoke.mockClear();
   const result = ffmpeg.installFfmpeg(null);
-  await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("ffmpeg_install"));
+  await vi.waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith("ffmpeg_install", {
+      attemptId: expect.any(String),
+    })
+  );
   return { result };
 }
 
@@ -93,7 +97,11 @@ describe("installFfmpeg", () => {
       ["missing", "FFmpeg installed."],
     ] as const) {
       const result = ffmpeg.installFfmpeg({ status } as FfmpegStatus);
-      await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("ffmpeg_install"));
+      await vi.waitFor(() =>
+        expect(mocks.invoke).toHaveBeenCalledWith("ffmpeg_install", {
+          attemptId: expect.any(String),
+        })
+      );
       finish.resolve({});
       await result;
       expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "done", message });
@@ -115,12 +123,49 @@ describe("installFfmpeg", () => {
     expect(mocks.invoke).not.toHaveBeenCalled();
 
     const { result } = await start();
+    const attemptId = mocks.invoke.mock.calls[0][1].attemptId;
     await ffmpeg.cancelFfmpegInstall();
-    expect(mocks.invoke).toHaveBeenLastCalledWith("ffmpeg_install_cancel");
+    expect(mocks.invoke).toHaveBeenLastCalledWith("ffmpeg_install_cancel", {
+      attemptId,
+    });
     expect(ffmpeg.getFfmpegInstallState()).toMatchObject({ cancelling: true });
     finish.reject({ kind: "cancelled", summary: "Cancelled." });
     expect(await result).toBeNull();
     expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "idle" });
+  });
+
+  it("aborts before invoking ffmpeg_install when cancelled during listener registration", async () => {
+    let resolveListen!: (unlisten: () => void) => void;
+    mocks.listen.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveListen = resolve;
+        })
+    );
+
+    const pending = ffmpeg.installFfmpeg(null);
+    expect(ffmpeg.getFfmpegInstallState()).toMatchObject({
+      status: "installing",
+      cancelling: false,
+    });
+
+    // User cancels immediately while the progress listener is still registering.
+    await ffmpeg.cancelFfmpegInstall();
+    expect(ffmpeg.getFfmpegInstallState()).toMatchObject({
+      status: "installing",
+      cancelling: true,
+    });
+
+    resolveListen(mocks.unlisten);
+    expect(await pending).toBeNull();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("ffmpeg_install", expect.anything());
+    expect(mocks.unlisten).toHaveBeenCalledOnce();
+    expect(ffmpeg.getFfmpegInstallState()).toEqual({ status: "idle" });
+
+    // A subsequent attempt starts cleanly.
+    const next = await start();
+    finish.resolve({ ffmpegStatus: {} });
+    expect(await next.result).toEqual({ ffmpegStatus: {} });
   });
 
   it("keeps an error until the next attempt", async () => {

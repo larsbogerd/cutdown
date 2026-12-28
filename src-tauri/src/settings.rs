@@ -1,9 +1,15 @@
 use crate::managed::{self, Install, Managed, Manifest};
-use cutdown_core::{CheckedFfmpeg, CutdownError, FfmpegPaths, Result, presets::Preset};
+use cutdown_core::{
+    CheckedFfmpeg, CutdownError, FfmpegPaths, Result,
+    ffmpeg::{FfmpegProgram, identify_program, same_binary},
+    presets::Preset,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::{
-    env, fs, io,
+    env,
+    ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
 };
 use tauri::{AppHandle, Manager};
@@ -103,6 +109,28 @@ enum FfmpegState {
     Portable,
 }
 
+/// Why automatic in-app updates are disabled for this copy of Cutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualUpdateKind {
+    Portable,
+    LinuxPackage,
+}
+
+fn detect_linux_package(target_os: &str, appimage_env: Option<&OsStr>) -> bool {
+    target_os == "linux" && !appimage_env.is_some_and(|v| !v.is_empty())
+}
+
+fn manual_update_kind(is_portable: bool, linux_package: bool) -> Option<ManualUpdateKind> {
+    if is_portable {
+        Some(ManualUpdateKind::Portable)
+    } else if linux_package {
+        Some(ManualUpdateKind::LinuxPackage)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FfmpegStatus {
@@ -120,6 +148,7 @@ pub struct FfmpegStatus {
     ffprobe_path: Option<PathBuf>,
     error: Option<String>,
     is_portable: bool,
+    manual_update: Option<ManualUpdateKind>,
 }
 
 /// The FFmpeg that Cutdown uses, and the managed install even when that is not the active one.
@@ -127,7 +156,7 @@ pub struct Discovery {
     pub source: FfmpegSource,
     pub paths: Result<FfmpegPaths>,
     version: Option<String>,
-    managed: Option<Install>,
+    pub managed: Option<Install>,
 }
 
 pub struct Store {
@@ -136,6 +165,8 @@ pub struct Store {
     pub capabilities: PathBuf,
     /// The FFmpeg folder of a portable copy, which has a `portable.txt` next to the program.
     portable: Option<PathBuf>,
+    /// True on Linux when not running from an AppImage (for example, a `.deb` installation).
+    linux_package: bool,
     pub managed: Managed,
     pub manifest: Manifest,
     /// Comes with a full installer, or stays behind when a slim version replaces an old one.
@@ -153,6 +184,10 @@ impl Store {
             portable: env::current_exe()
                 .ok()
                 .and_then(|exe| portable_binaries(exe.parent()?)),
+            linux_package: detect_linux_package(
+                env::consts::OS,
+                env::var_os("APPIMAGE").as_deref(),
+            ),
             managed: Managed::new(app.path().app_local_data_dir()?.join("ffmpeg")),
             manifest: Manifest::load()?,
             settings: config.join("settings.json"),
@@ -242,22 +277,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn discover(&self, settings: &AppSettings) -> Discovery {
+    pub fn discover(&self, settings: &AppSettings, damaged: Option<&str>) -> Discovery {
         let managed = self.managed.current();
+        let managed_damaged = managed
+            .as_ref()
+            .is_some_and(|install| damaged == Some(install.folder.as_str()));
+        let usable_managed = managed.as_ref().filter(|_| !managed_damaged);
         let custom = settings.custom_ffmpeg();
         let (source, found) = if custom.iter().any(Option::is_some) {
             // Never use something else when the chosen files are broken.
             (
                 FfmpegSource::Custom,
-                self.find_custom(custom, managed.as_ref()),
+                self.find_custom(custom, usable_managed),
             )
         } else {
-            self.find_automatic(managed.as_ref())
+            self.find_automatic(usable_managed)
                 .map_or((FfmpegSource::Missing, None), |(source, found)| {
                     (source, Some(found))
                 })
         };
-        let version = match (source, &managed) {
+        let version = match (source, usable_managed) {
             (FfmpegSource::Managed, Some(install)) => Some(install.version.clone()),
             _ => found
                 .as_ref()
@@ -268,6 +307,8 @@ impl Store {
             paths: found.map(|found| found.paths).ok_or_else(|| {
                 CutdownError::new(if source == FfmpegSource::Custom {
                     "The FFmpeg or ffprobe that you chose does not work. Choose other files or use Cutdown's FFmpeg."
+                } else if managed_damaged {
+                    "Cutdown's FFmpeg files are damaged. Reinstall FFmpeg, or choose an existing one in Settings."
                 } else {
                     "Cutdown needs FFmpeg to open and export video. Download it, or choose an existing one in Settings."
                 })
@@ -282,10 +323,11 @@ impl Store {
         if found.source != FfmpegSource::Custom || found.paths.is_ok() {
             return Ok(());
         }
-        for (name, path) in ["ffmpeg", "ffprobe"]
-            .into_iter()
-            .zip(settings.custom_ffmpeg())
-        {
+        let [ffmpeg, ffprobe] = settings.custom_ffmpeg();
+        for (name, path) in [
+            ("ffmpeg", ffmpeg.as_deref()),
+            ("ffprobe", ffprobe.as_deref()),
+        ] {
             if let Some(path) = path
                 && !path.is_file()
             {
@@ -293,6 +335,33 @@ impl Store {
                     "The {name} path does not point to a file."
                 )));
             }
+        }
+        if let (Some(ffmpeg_path), Some(ffprobe_path)) = (ffmpeg.as_deref(), ffprobe.as_deref())
+            && same_binary(ffmpeg_path, ffprobe_path)
+        {
+            return Err(CutdownError::new(
+                "Choose separate files for ffmpeg and ffprobe. Both paths point to the same file.",
+            ));
+        }
+        let ffmpeg_role = ffmpeg.as_deref().and_then(identify_program);
+        let ffprobe_role = ffprobe.as_deref().and_then(identify_program);
+        match (ffmpeg_role, ffprobe_role) {
+            (Some(FfmpegProgram::Ffprobe), Some(FfmpegProgram::Ffmpeg)) => {
+                return Err(CutdownError::new(
+                    "The ffmpeg and ffprobe paths are swapped. Choose ffmpeg for the ffmpeg path and ffprobe for the ffprobe path.",
+                ));
+            }
+            (Some(FfmpegProgram::Ffprobe), _) => {
+                return Err(CutdownError::new(
+                    "The ffmpeg path points to ffprobe. Choose the ffmpeg program instead.",
+                ));
+            }
+            (_, Some(FfmpegProgram::Ffmpeg)) => {
+                return Err(CutdownError::new(
+                    "The ffprobe path points to ffmpeg. Choose the ffprobe program instead.",
+                ));
+            }
+            _ => {}
         }
         Err(CutdownError::new(
             "That FFmpeg does not work. Choose other ffmpeg and ffprobe files.",
@@ -381,6 +450,7 @@ impl Store {
             ffprobe_path: paths.map(|p| p.ffprobe.clone()),
             error: found.paths.as_ref().err().map(ToString::to_string),
             is_portable: self.portable.is_some(),
+            manual_update: manual_update_kind(self.portable.is_some(), self.linux_package),
         }
     }
 
@@ -414,6 +484,7 @@ pub mod tests {
             presets: root.join("config/presets.json"),
             capabilities: root.join("cache/capabilities.json"),
             portable: None,
+            linux_package: false,
             managed: Managed::new(root.join("ffmpeg")),
             manifest: manifest(),
             bundled: root.join("bundled"),
@@ -456,7 +527,7 @@ pub mod tests {
         store.save(&settings).unwrap();
         assert!(store.load().unwrap().play_export_sound);
         let status = |settings: &AppSettings| {
-            let found = store.discover(settings);
+            let found = store.discover(settings, None);
             serde_json::to_value(store.ffmpeg_status(&found, None)).unwrap()
         };
         let chosen = status(&settings);
@@ -522,6 +593,36 @@ pub mod tests {
         );
     }
 
+    #[test]
+    fn detects_linux_deb_vs_appimage_manual_update_mode() {
+        assert!(detect_linux_package("linux", None));
+        assert!(detect_linux_package("linux", Some(OsStr::new(""))));
+        assert!(!detect_linux_package(
+            "linux",
+            Some(OsStr::new("/tmp/Cutdown.AppImage"))
+        ));
+        assert!(!detect_linux_package("macos", None));
+        assert!(!detect_linux_package("windows", None));
+
+        assert_eq!(
+            manual_update_kind(true, false),
+            Some(ManualUpdateKind::Portable)
+        );
+        assert_eq!(
+            manual_update_kind(false, true),
+            Some(ManualUpdateKind::LinuxPackage)
+        );
+        assert_eq!(manual_update_kind(false, false), None);
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = store(temp.path());
+        store.linux_package = true;
+        let found = store.discover(&AppSettings::default(), None);
+        let status = serde_json::to_value(store.ffmpeg_status(&found, None)).unwrap();
+        assert_eq!(status["isPortable"], false);
+        assert_eq!(status["manualUpdate"], "linux_package");
+    }
+
     #[cfg(unix)]
     mod discovery {
         use super::*;
@@ -529,31 +630,36 @@ pub mod tests {
         use serde_json::Value;
         use std::os::unix::fs::PermissionsExt;
 
-        fn script(version: &str) -> String {
-            format!("#!/bin/sh\necho 'ffmpeg version {version} Copyright'\n")
+        fn script(program: &str, version: &str) -> String {
+            format!("#!/bin/sh\necho '{program} version {version} Copyright'\n")
         }
 
-        fn write_pair(dir: &Path, script: &str) {
+        fn write_pair(dir: &Path, version: &str) {
             fs::create_dir_all(dir).unwrap();
             let pair = FfmpegPaths::in_dir(dir);
-            for path in [pair.ffmpeg, pair.ffprobe] {
-                fs::write(&path, script).unwrap();
+            for (program, path) in [("ffmpeg", pair.ffmpeg), ("ffprobe", pair.ffprobe)] {
+                fs::write(&path, script(program, version)).unwrap();
                 fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
 
         fn managed_install(store: &Store, build: &str, version: &str) -> Install {
-            let script = script(version);
+            let ffmpeg_script = script("ffmpeg", version);
+            let ffprobe_script = script("ffprobe", version);
             let mut manifest = store.manifest.clone();
             manifest.build = build.into();
             manifest.version = version.into();
-            let install = install(store.managed.root(), &manifest, [script.as_bytes(); 2]);
-            write_pair(&store.managed.dir(&install), &script);
+            let install = install(
+                store.managed.root(),
+                &manifest,
+                [ffmpeg_script.as_bytes(), ffprobe_script.as_bytes()],
+            );
+            write_pair(&store.managed.dir(&install), version);
             install
         }
 
         fn status(store: &Store, settings: &AppSettings, damaged: Option<&str>) -> Value {
-            let found = store.discover(settings);
+            let found = store.discover(settings, damaged);
             serde_json::to_value(store.ffmpeg_status(&found, damaged)).unwrap()
         }
 
@@ -574,7 +680,7 @@ pub mod tests {
             assert_eq!(system["managedBuild"], Value::Null);
             assert_eq!(system["downloadSizeBytes"], 1);
 
-            write_pair(&store.bundled, &script("8.0"));
+            write_pair(&store.bundled, "8.0");
             let found = status(&store, &settings, None);
             assert!(is(&found, "bundled", "not_managed", "8.0"));
 
@@ -588,9 +694,12 @@ pub mod tests {
             let current = managed_install(&store, "9.1-1", "9.1");
             let found = status(&store, &settings, Some(&old.folder));
             assert!(is(&found, "managed", "up_to_date", "9.1"));
+            // When the current managed install is damaged, it must NOT be used even if it
+            // still answers `-version`; discovery falls back to the independent bundled copy.
             let found = status(&store, &settings, Some(&current.folder));
-            assert!(is(&found, "managed", "damaged", "9.1"));
+            assert!(is(&found, "bundled", "damaged", "8.0"));
             assert_eq!(found["available"], true);
+            assert_eq!(found["ffmpegPath"], json!(store.bundled.join("ffmpeg")));
 
             // A newer build than this version of Cutdown knows is fine.
             managed_install(&store, "9.2-1", "9.2");
@@ -598,18 +707,19 @@ pub mod tests {
             assert!(is(&found, "managed", "up_to_date", "9.2"));
 
             let portable = temp.path().join("portable");
-            write_pair(&portable, &script("9.1"));
+            write_pair(&portable, "9.1");
             store.portable = Some(portable);
             let found = status(&store, &settings, None);
             assert!(is(&found, "portable", "portable", "9.1"));
             assert_eq!(found["isPortable"], true);
+            assert_eq!(found["manualUpdate"], "portable");
         }
 
         #[test]
         fn a_broken_managed_install_falls_back_and_asks_for_a_reinstall() {
             let temp = tempfile::tempdir().unwrap();
             let store = store(temp.path());
-            write_pair(&store.bundled, &script("8.0"));
+            write_pair(&store.bundled, "8.0");
             let install = managed_install(&store, "9.1-1", "9.1");
             fs::remove_file(store.managed.dir(&install).join("ffprobe")).unwrap();
             let found = status(&store, &AppSettings::default(), None);
@@ -618,12 +728,54 @@ pub mod tests {
         }
 
         #[test]
+        fn damaged_managed_install_that_still_runs_is_excluded_and_unavailable_without_fallback() {
+            let temp = tempfile::tempdir().unwrap();
+            let mut store = store(temp.path());
+            // Prevent system PATH fallback so we exercise the unavailable path deterministically.
+            store.manifest = Manifest::parse(
+                &json!({
+                    "schema": 1, "build": "9.1-1", "version": "9.1", "minimumSystemVersion": "999.0",
+                    "baseUrl": "https://example.com/ffmpeg/",
+                    "platforms": {
+                        format!("{}-{}", env::consts::OS, env::consts::ARCH): {
+                            "file": "ffmpeg.tar.xz", "size": 1, "sha256": "ab".repeat(32),
+                            "files": {
+                                "ffmpeg": { "size": 1, "sha256": "ab".repeat(32) },
+                                "ffprobe": { "size": 1, "sha256": "ab".repeat(32) }
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let install = managed_install(&store, "9.1-1", "9.1");
+            // Tamper with the binary in a way that still prints a valid `-version` banner.
+            let tampered = format!("{}# tampered\n", script("ffmpeg", "9.1"));
+            let ffmpeg_path = store.managed.dir(&install).join("ffmpeg");
+            fs::write(&ffmpeg_path, tampered).unwrap();
+            fs::set_permissions(&ffmpeg_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let damaged = store.find_damage();
+            assert_eq!(damaged.as_deref(), Some(install.folder.as_str()));
+            let found = store.discover(&AppSettings::default(), damaged.as_deref());
+            assert_eq!(found.source, FfmpegSource::Missing);
+            assert!(found.paths.is_err());
+            let status =
+                serde_json::to_value(store.ffmpeg_status(&found, damaged.as_deref())).unwrap();
+            assert_eq!(status["available"], false);
+            assert_eq!(status["status"], "damaged");
+            assert_eq!(status["ffmpegPath"], Value::Null);
+            assert!(status["error"].as_str().unwrap().contains("damaged"));
+        }
+
+        #[test]
         fn a_chosen_ffmpeg_never_falls_back() {
             let temp = tempfile::tempdir().unwrap();
             let store = store(temp.path());
             managed_install(&store, "9.1-1", "9.1");
             let chosen = temp.path().join("chosen");
-            write_pair(&chosen, &script("7.0"));
+            write_pair(&chosen, "7.0");
             let mut settings = AppSettings {
                 custom_ffmpeg_path: Some(chosen.join("ffmpeg").to_string_lossy().into()),
                 ..Default::default()
@@ -645,6 +797,76 @@ pub mod tests {
         }
 
         #[test]
+        fn custom_ffmpeg_validation_rejects_duplicate_swapped_and_wrong_role_paths() {
+            let temp = tempfile::tempdir().unwrap();
+            let store = store(temp.path());
+            let chosen = temp.path().join("chosen");
+            write_pair(&chosen, "7.0");
+            let ffmpeg = chosen.join("ffmpeg").to_string_lossy().into_owned();
+            let ffprobe = chosen.join("ffprobe").to_string_lossy().into_owned();
+
+            // Valid pair succeeds.
+            let valid = AppSettings {
+                custom_ffmpeg_path: Some(ffmpeg.clone()),
+                custom_ffprobe_path: Some(ffprobe.clone()),
+                ..Default::default()
+            };
+            let found = store.discover(&valid, None);
+            assert!(found.paths.is_ok());
+            assert!(store.check_custom(&valid, &found).is_ok());
+
+            // Duplicate path (same ffmpeg binary for both) is rejected with an actionable error.
+            let duplicate = AppSettings {
+                custom_ffmpeg_path: Some(ffmpeg.clone()),
+                custom_ffprobe_path: Some(ffmpeg.clone()),
+                ..Default::default()
+            };
+            let found = store.discover(&duplicate, None);
+            assert!(found.paths.is_err());
+            let err = store.check_custom(&duplicate, &found).unwrap_err();
+            assert!(err.summary.contains("same file"), "{}", err.summary);
+
+            // Swapped pair is rejected with a swapped message.
+            let swapped = AppSettings {
+                custom_ffmpeg_path: Some(ffprobe.clone()),
+                custom_ffprobe_path: Some(ffmpeg.clone()),
+                ..Default::default()
+            };
+            let found = store.discover(&swapped, None);
+            assert!(found.paths.is_err());
+            let err = store.check_custom(&swapped, &found).unwrap_err();
+            assert!(err.summary.contains("swapped"), "{}", err.summary);
+
+            // Choosing ffmpeg in the ffprobe slot alone is rejected clearly.
+            let wrong_ffprobe = AppSettings {
+                custom_ffprobe_path: Some(ffmpeg),
+                ..Default::default()
+            };
+            let found = store.discover(&wrong_ffprobe, None);
+            assert!(found.paths.is_err());
+            let err = store.check_custom(&wrong_ffprobe, &found).unwrap_err();
+            assert!(
+                err.summary.contains("ffprobe path points to ffmpeg"),
+                "{}",
+                err.summary
+            );
+
+            // Choosing ffprobe in the ffmpeg slot alone is rejected clearly.
+            let wrong_ffmpeg = AppSettings {
+                custom_ffmpeg_path: Some(ffprobe),
+                ..Default::default()
+            };
+            let found = store.discover(&wrong_ffmpeg, None);
+            assert!(found.paths.is_err());
+            let err = store.check_custom(&wrong_ffmpeg, &found).unwrap_err();
+            assert!(
+                err.summary.contains("ffmpeg path points to ffprobe"),
+                "{}",
+                err.summary
+            );
+        }
+
+        #[test]
         fn sweep_keeps_an_old_install_that_the_user_chose() {
             let temp = tempfile::tempdir().unwrap();
             let mut store = store(temp.path());
@@ -657,7 +879,7 @@ pub mod tests {
                 ..Default::default()
             };
             store.sweep(&settings);
-            let found = store.discover(&settings);
+            let found = store.discover(&settings, None);
             assert_eq!(found.source, FfmpegSource::Custom);
             assert_eq!(found.paths.unwrap().ffmpeg, program);
             assert!(store.managed.dir(&current).exists());

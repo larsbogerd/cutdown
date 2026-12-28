@@ -16,15 +16,22 @@ vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
 type Updater = typeof import("./updater");
 let updater: Updater;
 
-function fakeUpdate(events: DownloadEvent[] = [], error?: string) {
+function fakeUpdate(
+  events: DownloadEvent[] = [],
+  error?: string,
+  installError?: string
+) {
   return {
     version: "0.2.0",
     date: "2026-12-26T12:00:00Z",
     body: "Faster exports\n",
     close: vi.fn().mockResolvedValue(undefined),
-    downloadAndInstall: vi.fn(async (onEvent: (e: DownloadEvent) => void) => {
-      events.forEach(onEvent);
+    download: vi.fn(async (onEvent?: (e: DownloadEvent) => void) => {
+      events.forEach((e) => onEvent?.(e));
       if (error) throw error;
+    }),
+    install: vi.fn(async () => {
+      if (installError) throw installError;
     }),
   };
 }
@@ -124,8 +131,8 @@ describe("downloadAndInstallUpdate", () => {
     // React subscribes through the hook, so watch the state from inside the download.
     const current = updater.getUpdaterState();
     if (current.status !== "available") throw new Error("expected an update");
-    const run = current.update.downloadAndInstall.bind(current.update);
-    current.update.downloadAndInstall = (onEvent) =>
+    const run = current.update.download.bind(current.update);
+    current.update.download = (onEvent) =>
       run((event) => {
         onEvent?.(event);
         if (seen.at(-1) !== updater.getUpdaterState()) seen.push(updater.getUpdaterState());
@@ -140,6 +147,7 @@ describe("downloadAndInstallUpdate", () => {
       totalBytes: 1000,
       percent: 100,
     });
+    expect(current.update.install).toHaveBeenCalledTimes(1);
     expect(updater.getUpdaterState()).toEqual({ status: "ready", version: "0.2.0" });
 
     // A later check must not discard the installed update.
@@ -158,6 +166,7 @@ describe("downloadAndInstallUpdate", () => {
       phase: "install",
       message: updater.UPDATER_MESSAGES.unverified,
     });
+    expect(update.install).not.toHaveBeenCalled();
     expect(update.close).toHaveBeenCalledTimes(1);
   });
 
@@ -170,6 +179,8 @@ describe("downloadAndInstallUpdate", () => {
       autoRelaunch: true,
       canRelaunch: () => true,
     });
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(update.install).toHaveBeenCalledTimes(1);
     expect(mocks.relaunch).toHaveBeenCalledTimes(1);
     expect(updater.getUpdaterState()).toEqual({
       status: "restarting",
@@ -179,10 +190,79 @@ describe("downloadAndInstallUpdate", () => {
     expect((await updater.checkForUpdates()).status).toBe("restarting");
   });
 
+  it("defers install in downloaded state when beforeInstall declines, then installs without re-downloading", async () => {
+    let resolveDownload!: () => void;
+    let resolveInstall!: () => void;
+    let workCreatedMidDownload = false;
+
+    const update = fakeUpdate();
+    update.download = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDownload = resolve;
+        })
+    );
+    update.install = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveInstall = resolve;
+        })
+    );
+    mocks.check.mockResolvedValue(update);
+    await updater.checkForUpdates();
+
+    const firstAttempt = updater.downloadAndInstallUpdate({
+      autoRelaunch: true,
+      beforeInstall: () => !workCreatedMidDownload,
+      canRelaunch: () => true,
+    });
+    expect(updater.getUpdaterState().status).toBe("downloading");
+
+    // Work is opened/queued while the download is still in flight.
+    workCreatedMidDownload = true;
+    resolveDownload();
+    await firstAttempt;
+
+    expect(update.install).not.toHaveBeenCalled();
+    expect(update.close).not.toHaveBeenCalled();
+    expect(updater.getUpdaterState()).toEqual({
+      status: "downloaded",
+      version: "0.2.0",
+      update,
+    });
+    // Checking again must not discard the downloaded update.
+    expect((await updater.checkForUpdates()).status).toBe("downloaded");
+
+    // Later the user confirms installing: skips download, enters installing state, then finishes.
+    const secondAttempt = updater.downloadAndInstallUpdate({
+      autoRelaunch: true,
+      beforeInstall: () => true,
+      canRelaunch: () => true,
+    });
+    await vi.waitFor(() =>
+      expect(updater.getUpdaterState()).toEqual({
+        status: "installing",
+        version: "0.2.0",
+      })
+    );
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect((await updater.checkForUpdates()).status).toBe("installing");
+
+    resolveInstall();
+    await secondAttempt;
+    expect(update.close).toHaveBeenCalledTimes(1);
+    expect(mocks.relaunch).toHaveBeenCalledTimes(1);
+    expect(updater.getUpdaterState()).toEqual({
+      status: "restarting",
+      version: "0.2.0",
+    });
+  });
+
   it("stops safely in ready state when an export starts mid-download", async () => {
     let exportActive = false;
     const update = fakeUpdate([]);
-    update.downloadAndInstall = vi.fn(async () => {
+    update.download = vi.fn(async () => {
       exportActive = true;
     });
     mocks.check.mockResolvedValue(update);

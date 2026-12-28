@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Loader2 } from "lucide-react";
+import type { ManualUpdateKind } from "../types/ipc";
 import { parseReleaseNotes, type ReleaseSpan } from "../lib/releaseNotes";
 import { formatBytes } from "../lib/format";
 import {
@@ -14,8 +15,8 @@ interface UpdatesSectionProps {
   onCheckOnLaunchChange: (next: boolean) => void;
   /** Why installing or restarting has to wait, for example for a running export. */
   blocked: string | null;
-  /** A portable copy cannot replace itself, so it links to the download page. */
-  isPortable: boolean;
+  /** Set when this copy cannot replace itself (portable .zip or Linux .deb) and links to the download page. */
+  manualUpdate: ManualUpdateKind | null;
   /** Changes each time the user asks to see this section. 0 means no request. */
   focusRequest: number;
   onInstallAndRestart: () => void;
@@ -80,7 +81,7 @@ export function UpdatesSection({
   checkOnLaunch,
   onCheckOnLaunchChange,
   blocked,
-  isPortable,
+  manualUpdate,
   focusRequest,
   onInstallAndRestart,
   onRestart,
@@ -129,6 +130,8 @@ export function UpdatesSection({
           disabled={
             checking ||
             updater.status === "downloading" ||
+            updater.status === "downloaded" ||
+            updater.status === "installing" ||
             updater.status === "ready" ||
             updater.status === "restarting"
           }
@@ -169,7 +172,7 @@ export function UpdatesSection({
                   </span>
                 )}
               </span>
-              {isPortable ? (
+              {manualUpdate !== null ? (
                 <Button onClick={onInstallAndRestart}>Open download page</Button>
               ) : (
                 <Button disabled={blocked !== null} onClick={onInstallAndRestart}>
@@ -177,15 +180,36 @@ export function UpdatesSection({
                 </Button>
               )}
             </div>
-            {isPortable && (
+            {manualUpdate === "portable" && (
               <p className="text-note text-ink-2">
                 Download the new portable .zip and use it instead of this folder.
+              </p>
+            )}
+            {manualUpdate === "linux_package" && (
+              <p className="text-note text-ink-2">
+                Download the new .deb package and install it to update.
               </p>
             )}
             {updater.notes && (
               <ReleaseNotes notes={updater.notes} version={updater.version} />
             )}
           </>
+        )}
+
+        {updater.status === "downloaded" && (
+          <div className="flex items-center justify-between gap-2">
+            <span>Cutdown {updater.version} is ready to install.</span>
+            <Button disabled={blocked !== null} onClick={onInstallAndRestart}>
+              Install and restart
+            </Button>
+          </div>
+        )}
+
+        {updater.status === "installing" && (
+          <p className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Installing {updater.version}…
+          </p>
         )}
 
         {updater.status === "ready" && (
@@ -205,7 +229,8 @@ export function UpdatesSection({
         )}
 
         {blocked &&
-          ((updater.status === "available" && !isPortable) ||
+          ((updater.status === "available" && manualUpdate === null) ||
+            updater.status === "downloaded" ||
             updater.status === "ready") && (
             <p className="text-note text-ink-2">{blocked}</p>
           )}
@@ -214,11 +239,7 @@ export function UpdatesSection({
       {updater.status === "downloading" && (
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <span>
-              {updater.percent === 100
-                ? `Installing ${updater.version}…`
-                : `Downloading ${updater.version}…`}
-            </span>
+            <span>Downloading {updater.version}…</span>
             <span className="text-ink-2">
               {formatBytes(updater.downloadedBytes)}
               {updater.totalBytes !== null &&

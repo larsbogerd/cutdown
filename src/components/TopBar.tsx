@@ -114,7 +114,10 @@ export function TopBar({
           <UpdateStatusButton
             updater={updater}
             blocked={updateBlocked}
-            isPortable={ffmpegStatus?.isPortable ?? false}
+            manualUpdate={
+              ffmpegStatus?.manualUpdate ??
+              (ffmpegStatus?.isPortable ? "portable" : null)
+            }
             onInstallAndRestart={onInstallUpdate}
             onRestart={onRestartToUpdate}
             onOpenUpdates={onOpenUpdates}

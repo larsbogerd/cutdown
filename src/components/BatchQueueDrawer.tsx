@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -77,6 +78,7 @@ export function BatchQueuePanel({
   onRevealOutput,
   onInspectLog,
 }: BatchQueuePanelProps) {
+  const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
   const pendingCount = items.filter((v) => v.item.status === "pending").length;
   const finishedCount = items.filter(
     (v) =>
@@ -133,6 +135,7 @@ export function BatchQueuePanel({
       </div>
 
       <div
+        ref={setScrollRoot}
         className={`flex-1 min-h-0 overflow-y-auto border-t-2 border-stage ${
           isDragOverQueue ? "bg-control" : ""
         }`}
@@ -149,6 +152,7 @@ export function BatchQueuePanel({
               <QueueRow
                 key={view.item.id}
                 view={view}
+                scrollRoot={scrollRoot}
                 selected={editingItemId === view.item.id}
                 unsaved={editingItemUnsaved && editingItemId === view.item.id}
                 onSelect={() => onSelectItem(view)}
@@ -199,6 +203,7 @@ export function BatchQueuePanel({
 
 function QueueRow({
   view,
+  scrollRoot,
   selected,
   unsaved,
   onSelect,
@@ -212,6 +217,7 @@ function QueueRow({
   onInspectLog,
 }: {
   view: QueueItemView;
+  scrollRoot: HTMLElement | null;
   selected: boolean;
   unsaved: boolean;
   onSelect: () => void;
@@ -267,6 +273,7 @@ function QueueRow({
           source={item.source}
           at={settings.trimIn}
           crop={settings.crop}
+          scrollRoot={scrollRoot}
         />
         <span className="min-w-0 flex-1">
           <FileName name={name} className="font-medium" />
