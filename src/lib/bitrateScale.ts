@@ -1,3 +1,19 @@
+import type { ExportEstimate } from "../types/ipc";
+
+/** Keep the same unit and precision as the editable video bitrate. */
+export function formatVideoBitrate(kbps: number): string {
+  return `${kbps / 1000} Mbps`;
+}
+
+/** The planner estimates at its codec and pixel-rate floor below the usable range. */
+export function customBitrateWarning(kbps: number, estimate: ExportEstimate): string | null {
+  if (estimate.estimatedVideoBps > kbps * 1000) {
+    const floor = formatVideoBitrate(Math.ceil(estimate.estimatedVideoBps / 1000));
+    return `Below the encoder’s reliable range. Size estimated at ${floor}.`;
+  }
+  return estimate.viability === "amber" ? "May look soft." : null;
+}
+
 /** How close to the middle, in pixels, a drag catches on the automatic bitrate. */
 export const SNAP_PX = 4.5;
 

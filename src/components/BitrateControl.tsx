@@ -4,6 +4,7 @@ import {
   bitrateForKey,
   bitrateScale,
   FALLBACK_BASE_MBPS,
+  formatVideoBitrate,
   mbpsToPosition,
   positionToMbps,
   SNAP_PX,
@@ -123,11 +124,11 @@ export function BitrateControl({
           role="slider"
           tabIndex={0}
           aria-label="Video bitrate slider"
-          aria-valuemin={scale.min}
+          aria-valuemin={Math.min(scale.min, value)}
           aria-valuemax={Math.max(scale.max, value)}
           aria-valuenow={value}
           aria-valuetext={
-            custom || baselineMbps !== null ? `${value} Mbps` : "Not known yet"
+            custom || baselineMbps !== null ? formatVideoBitrate(Math.round(value * 1000)) : "Not known yet"
           }
           data-custom={custom || undefined}
           data-dragging={dragging || undefined}

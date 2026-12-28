@@ -14,10 +14,9 @@ import {
   describeQueueAudio,
   describeQueueItem,
   fileNameFromPath,
-  formatBytes,
-  formatClipLength,
-  formatDurationCompactClock,
+  formatEstimatedSize,
   formatSizeUnderLimit,
+  formatTimecode,
   formatTimeLeft,
 } from "../lib/format";
 import { Button, FileName, IconButton, ProgressBar, SectionTitle } from "./controls";
@@ -236,19 +235,20 @@ function QueueRow({
   const failed =
     typeof status === "object" && "failed" in status ? status.failed : null;
   const percent = Math.round(progress?.percent ?? 0);
-  const fitsLimit = "fitToSize" in settings.rateControl;
-  const size = (bytes: number) =>
-    fitsLimit ? formatSizeUnderLimit(bytes) : formatBytes(bytes);
+  const fitsLimit = settings.codec !== "proRes" && "fitToSize" in settings.rateControl;
 
   const isWholeClip = settings.trimIn === 0 && settings.trimOut === null;
   const end =
     settings.trimOut ??
     (durationSeconds !== null ? settings.trimIn + durationSeconds : null);
+  const timing = view.sourceTiming;
+  const timecode = (seconds: number) =>
+    timing && formatTimecode(seconds, timing.fps, timing.duration);
   const range = isWholeClip
     ? "Whole clip"
-    : `${formatDurationCompactClock(settings.trimIn)} to ${
-        end === null ? "the end" : formatDurationCompactClock(end)
-      }`;
+    : timing
+      ? `${timecode(settings.trimIn)} to ${end === null ? "the end" : timecode(end)}`
+      : "Trimmed clip";
 
   return (
     <li
@@ -273,7 +273,7 @@ function QueueRow({
           <span className="flex gap-2 text-note text-ink-2">
             <span>{range}</span>
             {durationSeconds !== null && (
-              <span>{formatClipLength(durationSeconds)}</span>
+              <span>{timecode(durationSeconds)}</span>
             )}
           </span>
           <span className="flex gap-2 text-note text-ink-2 whitespace-nowrap overflow-hidden">
@@ -301,7 +301,7 @@ function QueueRow({
         <div className={`min-w-0 ${failed ? "basis-full" : "flex-1"}`}>
           {status === "pending" && (
             <span className="text-ink-2">
-              {view.estimatedBytes ? `Waiting, ~${size(view.estimatedBytes)}` : "Waiting"}
+              {view.estimatedBytes ? `Waiting, ${formatEstimatedSize(view.estimatedBytes, fitsLimit)}` : "Waiting"}
             </span>
           )}
           {status === "cancelled" && <span className="text-ink-2">Cancelled</span>}
@@ -311,7 +311,7 @@ function QueueRow({
                 <span className="font-medium">Exporting {percent}%</span>
                 {progress?.etaSeconds != null && (
                   <span className="text-ink-2">
-                    {formatTimeLeft(progress.etaSeconds)}
+                    {formatTimeLeft(progress.etaSeconds, progress.percent)}
                   </span>
                 )}
               </div>
@@ -321,7 +321,7 @@ function QueueRow({
           {completed && (
             <span className="flex items-center gap-1.5 whitespace-nowrap">
               <Check aria-hidden="true" className="w-4 h-4 text-ok shrink-0" />
-              Saved, {size(completed.sizeBytes)}
+              Saved {formatSizeUnderLimit(completed.sizeBytes)}
             </span>
           )}
           {failed && (

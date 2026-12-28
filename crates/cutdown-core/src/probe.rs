@@ -293,11 +293,12 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
             2 => "stereo".into(),
             n => format!("{n} channels"),
         };
-        let display_label = format!(
-            "Track {}{name} ({}, {layout})",
-            audio_index + 1,
-            codec.to_uppercase(),
-        );
+        let label = if codec.eq_ignore_ascii_case("opus") {
+            "Opus".to_owned()
+        } else {
+            codec.to_uppercase()
+        };
+        let display_label = format!("Track {}{name} ({label}, {layout})", audio_index + 1);
         audio_tracks.push(AudioTrack {
             stream_index: field(s, "index").unwrap_or(i),
             audio_index,
@@ -397,6 +398,21 @@ mod tests {
             let m = parse_probe_json(Path::new("v.mov"), json.as_bytes()).unwrap();
             assert_eq!(m.video.profile.as_deref(), expected);
         }
+    }
+    #[test]
+    fn audio_labels_keep_opus_casing_and_codec_ids() {
+        let m = parse_probe_json(
+            Path::new("clip.webm"),
+            br#"{"streams":[
+                {"codec_type":"video","width":4,"height":4,"duration":"1"},
+                {"codec_type":"audio","codec_name":"opus","channels":2},
+                {"codec_type":"audio","codec_name":"aac","channels":1}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.audio_tracks[0].codec, "opus");
+        assert_eq!(m.audio_tracks[0].display_label, "Track 1 (Opus, stereo)");
+        assert_eq!(m.audio_tracks[1].display_label, "Track 2 (AAC, mono)");
     }
     #[test]
     fn rotated_hdr_with_interleaved_streams() {

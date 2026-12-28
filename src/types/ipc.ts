@@ -96,7 +96,10 @@ export interface ExportEstimate {
   fps: Rational;
   durationSeconds: number;
   encoder: string;
+  cpuReason?: string | null;
   videoBps: number | null;
+  /** Video rate used to estimate size, including the floor on custom rates. */
+  estimatedVideoBps: number;
   /** Highest likely rate, when a quality level sets the size instead of a bitrate. */
   maxVideoBps?: number | null;
   audioBps: number[];
@@ -112,6 +115,8 @@ export interface ExportEstimate {
   /** These two are only set when no fix makes the export fit. */
   longestFittingSeconds: number | null;
   smallestLimitMb: number | null;
+  /** A verified higher limit without any changes to the picture or sound. */
+  sameSettingsLimitMb?: number | null;
   notes: string[];
 }
 
@@ -362,6 +367,8 @@ export interface QueueItem {
 }
 
 export interface QueueItemView {
+  /** Added by the editor for source-frame timecodes. */
+  sourceTiming?: { fps: number; duration: number };
   item: QueueItem;
   fileName: string;
   durationSeconds: number | null;

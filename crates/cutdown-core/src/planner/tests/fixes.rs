@@ -104,6 +104,13 @@ fn verify(
         Red if e.fixes.is_empty() => {
             let seconds = e.longest_fitting_seconds;
             let limit = e.smallest_limit_mb.expect(name);
+            let unchanged = e.same_settings_limit_mb.expect(name);
+            assert!(unchanged >= limit);
+            let mut raised = s.clone();
+            if let RateControl::FitToSize { target_mb, .. } = &mut raised.rate_control {
+                *target_mb = unchanged as f64;
+            }
+            plan_export(m, &raised, c).expect(name);
             let fits = |seconds: Option<f64>, mb: Option<u64>| {
                 let mut s = s.clone();
                 if let Some(seconds) = seconds {
@@ -131,6 +138,22 @@ fn verify(
         }
     }
     e
+}
+
+#[test]
+fn ten_mb_preset_offers_verified_fixes_for_ninety_seconds_at_1080p60() {
+    let mut m = clip(1920, 1080, 60);
+    m.duration_seconds = 90.0;
+    m.bitrate = Some(12_180_000);
+    let preset = presets::built_in_presets()
+        .into_iter()
+        .find(|p| p.name == "Fit under 10 MB")
+        .unwrap();
+    for c in [caps(), without_hardware(), without_hevc()] {
+        let e = verify(&preset.name, &m, &preset.settings, &c);
+        assert_eq!(e.viability, Red);
+        assert!(!e.fixes.is_empty());
+    }
 }
 
 #[test]

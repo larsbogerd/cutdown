@@ -86,6 +86,9 @@ pub(super) fn advise(
         estimate.longest_fitting_seconds =
             longest_fitting_seconds(m, &settings, caps, estimate.duration_seconds);
         estimate.smallest_limit_mb = smallest_limit_mb(m, &settings, caps);
+        // The smallest possible limit can require several other changes.
+        // A button that changes only the limit must work on its own.
+        estimate.same_settings_limit_mb = smallest_limit_mb(m, std::slice::from_ref(s), caps);
     }
     estimate.fixes = fixes;
     estimate

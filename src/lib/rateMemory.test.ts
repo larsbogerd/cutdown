@@ -67,6 +67,12 @@ describe("the automatic bitrate behind a custom one", () => {
     expect(automaticSettings(after(fit(100)), automatic)).toBe(automatic);
   });
 
+  it("centres the Quality slider on the typical rate, not its ceiling", () => {
+    expect(estimatedMbps(estimate({
+      videoBps: null, estimatedVideoBps: 8_864_640, maxVideoBps: 11_681_000,
+    }))).toBe(8.9);
+  });
+
   it("rounds the estimate to a readable number", () => {
     expect(estimatedMbps(estimate({ videoBps: 10_540_000 }))).toBe(10.5);
     expect(estimatedMbps(estimate({ videoBps: null, maxVideoBps: 9_215_000 }))).toBe(9.2);

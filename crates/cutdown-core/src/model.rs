@@ -306,7 +306,10 @@ pub struct ExportEstimate {
     pub fps: Rational,
     pub duration_seconds: f64,
     pub encoder: String,
+    pub cpu_reason: Option<String>,
     pub video_bps: Option<u64>,
+    /// Expected video rate behind estimated_bytes. May exceed a very low request.
+    pub estimated_video_bps: u64,
     /// Highest likely video bitrate. Only set when quality drives the export.
     pub max_video_bps: Option<u64>,
     pub audio_bps: Vec<u64>,
@@ -324,6 +327,8 @@ pub struct ExportEstimate {
     /// in whole seconds, and the smallest limit. Both count on a fix as well.
     pub longest_fitting_seconds: Option<f64>,
     pub smallest_limit_mb: Option<u64>,
+    /// A verified higher limit that needs no other settings changes.
+    pub same_settings_limit_mb: Option<u64>,
     pub notes: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

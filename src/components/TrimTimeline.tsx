@@ -12,7 +12,6 @@ import {
   ZoomIn,
 } from "lucide-react";
 import {
-  formatClipLength,
   formatTimecode,
   parseTimecode,
   slideTrimRange,
@@ -103,7 +102,7 @@ export function TrimTimeline({
 }: TrimTimelineProps) {
   const fps = frameDuration > 0 ? 1 / frameDuration : 60;
   const timelineTimecode = useCallback(
-    (time: number) => disabled || duration <= 0 ? "00:00:00" : formatTimecode(time, fps),
+    (time: number) => disabled || duration <= 0 ? "00:00:00" : formatTimecode(time, fps, duration),
     [disabled, duration, fps]
   );
   const [inDraft, setInDraft] = useState(timelineTimecode(trimIn));
@@ -527,8 +526,8 @@ export function TrimTimeline({
   };
 
   const ticks = useMemo(
-    () => rulerTicks(duration, zoom, viewportWidth, scrollLeft),
-    [duration, zoom, viewportWidth, scrollLeft]
+    () => rulerTicks(duration, zoom, viewportWidth, scrollLeft, fps),
+    [duration, zoom, viewportWidth, scrollLeft, fps]
   );
 
   const trimDuration = Math.max(0, trimOut - trimIn);
@@ -544,7 +543,7 @@ export function TrimTimeline({
 
   const keptWidthPx =
     ((pct(trimOut) - pct(trimIn)) / 100) * viewportWidth * zoom;
-  const labelFits = keptWidthPx >= MIN_LABEL_WIDTH_PX;
+  const labelFits = keptWidthPx >= (isLongClip ? 92 : MIN_LABEL_WIDTH_PX);
   // Beside a narrow range, put the length on whichever side has more room.
   const labelOnLeft = pct(trimOut) > 80;
 
@@ -849,7 +848,7 @@ export function TrimTimeline({
                           }`
                     }
                   >
-                    {formatClipLength(trimDuration)}
+                    {timelineTimecode(trimDuration)}
                   </span>
                 </div>
               )}

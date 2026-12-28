@@ -26,9 +26,8 @@ import {
   folderFromPath,
   formatBitrate,
   formatBytes,
-  formatBytesMax,
+  formatEstimatedSize,
   formatBytesRange,
-  formatClipLength,
   formatFps,
   formatSizeUnderLimit,
   formatTimeLeft,
@@ -41,6 +40,7 @@ import {
   isOverSizeLimit,
   joinPath,
   KNOWN_VIDEO_EXTENSIONS,
+  largeExportWarning,
   matchSourceFormat,
   normalizeTemplateAudio,
   parseTimecode,
@@ -116,6 +116,19 @@ describe("timeline frame timecodes", () => {
       }
     }
   );
+
+  it("reserves hours throughout the source, even for a short selection", () => {
+    expect(formatTimecode(0, 60, 3600)).toBe("00:00:00:00");
+    expect(formatTimecode(26.55, 60, 3599)).toBe("00:26:33");
+    expect(formatTimecode(26.55, 60, 3600)).toBe("00:00:26:33");
+    expect(formatTimecode(3595 + 29 / 30, 30, 3700)).toBe("00:59:55:29");
+    expect(formatTimecode(3600, 30, 3700)).toBe("01:00:00:00");
+    const fps = 60000 / 1001;
+    const time = 1700 / fps;
+    const code = formatTimecode(time, fps, 3600);
+    expect(code).toBe("00:00:28:20");
+    expect(parseTimecode(code, fps)).toBe(time);
+  });
 
   it("pads the frame field according to the nominal rate", () => {
     expect(formatTimecode(7.25, 60)).toBe("00:07:15");
@@ -337,9 +350,9 @@ describe("Fit to size warnings", () => {
     const soft = fixOf([to720p], { resultingViability: "amber" });
     expect(red(soft, soft)).toEqual({
       message: "This clip won't fit in 10 MB at 1080p, 60 fps.",
-      hint: "Fits, but will look soft.",
+      hint: "These fixes may look soft.",
     });
-    expect(red(soft).hint).toBe("Fits, but will look soft.");
+    expect(red(soft).hint).toBe("These fixes may look soft.");
     expect(red(fixOf([to720p])).hint).toBeNull();
     expect(red(fixOf([to720p]), fixOf([to30fps])).hint).toBeNull();
   });
@@ -359,10 +372,10 @@ describe("Fit to size warnings", () => {
       );
     expect(deadEnd({})).toEqual({
       message: "This clip is too long for 10 MB.",
-      hint: "Keep 7:27 or less, or raise the limit to 14 MB.",
+      hint: "With other changes, trim to 07:27:00 or use 14 MB.",
     });
     expect(deadEnd({ longestFittingSeconds: null }).hint).toBe(
-      "Raise the limit to 14 MB."
+      "With other changes, use 14 MB."
     );
     expect(deadEnd({ durationSeconds: 900 }).message).toBe(
       "This clip is too long for 10 MB. Audio takes up most of that."
@@ -681,34 +694,6 @@ describe("export presets", () => {
   });
 });
 
-describe("formatBytesMax", () => {
-  it.each([
-    [0, "0 B"],
-    [42.1, "43 B"],
-    [999, "999 B"],
-    [1_000, "1.0 KB"],
-    [4_101, "4.2 KB"],
-    [9_999, "10 KB"],
-    [449_001, "450 KB"],
-    [999_950, "1.0 MB"],
-    [1_000_000, "1.0 MB"],
-    [7_300_001, "7.4 MB"],
-    [9_990_000, "10 MB"],
-    [10_000_000, "10 MB"],
-    [71_000_001, "72 MB"],
-    [999_900_000, "1.00 GB"],
-    [1_000_000_000, "1.00 GB"],
-    [1_070_000_000, "1.07 GB"],
-    [1_440_000_001, "1.45 GB"],
-  ])("rounds %s bytes up to %s", (bytes, expected) => {
-    expect(formatBytesMax(bytes)).toBe(`Up to ${expected}`);
-  });
-
-  it.each([-1, NaN, Infinity, -Infinity])("treats %s as zero", (bytes) => {
-    expect(formatBytesMax(bytes)).toBe("Up to 0 B");
-  });
-});
-
 describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
   it("formats honest Quality-mode byte ranges cleanly (Issue #1)", () => {
     expect(formatBytesRange(45_000_000, 95_000_000)).toBe("~45–95 MB");
@@ -886,12 +871,40 @@ describe("labels in the export panel and queue", () => {
     expect(formatSizeUnderLimit(500_000)).toBe(formatBytes(500_000));
   });
 
-  it("shows how long a clip and an export take", () => {
-    expect(formatClipLength(12.05)).toBe("12.05 s");
-    expect(formatClipLength(159.68)).toBe("2:39.68");
-    expect(formatTimeLeft(0.4)).toBe("Almost done");
-    expect(formatTimeLeft(12.4)).toBe("12 s left");
-    expect(formatTimeLeft(150)).toBe("3 min left");
+  it("shows the typical size with the same precision in both views", () => {
+    expect(formatEstimatedSize(44_310_000, false)).toBe("~44.3 MB");
+    expect(formatEstimatedSize(9_979_999, true)).toBe("~9.97 MB");
+    expect(formatEstimatedSize(3_360_000_000, false)).toBe("~3.36 GB");
+  });
+
+  it("shows video rates in Mbps at the precision the user entered", () => {
+    for (const [videoKbps, expected] of [[100, "0.1 Mbps"], [12345, "12.345 Mbps"]] as const) {
+      const view = { item: { settings: {
+        ...createDefaultSettings(), rateControl: { targetBitrate: { videoKbps } },
+      } } } as QueueItemView;
+      expect(describeQueueItem(view)).toContain(expected);
+    }
+  });
+
+  it("warns about large increases relative to the selected length", () => {
+    const warning = (estimatedBytes: number, durationSeconds = 300) =>
+      largeExportWarning(mockMedia, { estimatedBytes, durationSeconds } as ExportEstimate);
+    expect(warning(1_250_000_000)).toBeNull();
+    expect(warning(600_000_000, 20)).toBe("About 7× the source size.");
+    expect(warning(3_360_000_000)).toBe("About 3× the source size.");
+    expect(largeExportWarning(
+      { ...mockMedia, sizeBytes: 0, bitrate: null },
+      { estimatedBytes: 2_000_000_000, durationSeconds: 100 } as ExportEstimate
+    )).toContain("Large export");
+  });
+
+  it("only calls a sub-second ETA almost done near completion", () => {
+    expect(formatTimeLeft(0.4, 37)).toBe("");
+    expect(formatTimeLeft(0, 89.99)).toBe("");
+    expect(formatTimeLeft(0.4, 90)).toBe("Almost done");
+    expect(formatTimeLeft(NaN, 99)).toBe("");
+    expect(formatTimeLeft(12.4, 37)).toBe("12 s left");
+    expect(formatTimeLeft(150, 37)).toBe("3 min left");
   });
 
   it("blocks only a size limit that can't be reached", () => {
