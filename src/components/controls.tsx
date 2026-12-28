@@ -3,10 +3,12 @@ import {
   useRef,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
+  type KeyboardEvent,
   type ReactNode,
   type SelectHTMLAttributes,
 } from "react";
 import { AlertTriangle, ChevronDown, CircleAlert, X } from "lucide-react";
+import { hasModifier, isMenuKey } from "../lib/shortcuts";
 
 type ButtonVariant = "default" | "quiet" | "primary" | "confirm" | "danger";
 
@@ -65,16 +67,57 @@ export function IconButton({
   );
 }
 
+function isMenuOpen(select: HTMLSelectElement): boolean {
+  try {
+    return select.matches(":open");
+  } catch {
+    // Older webviews don't know the selector. Their open menus take all keys.
+    return false;
+  }
+}
+
 /**
  * Dropdown that opens the operating system's own menu. With `fit`, the label of
  * the chosen option, it is exactly as wide as that label needs.
+ *
+ * After use with the mouse or Esc it gives up focus, so that shortcuts don't
+ * change the setting. It keeps focus for people who reach it with Tab.
  */
 export function Select({
   className = "",
   fit,
   children,
+  onPointerDown,
+  onKeyDown,
+  onChange,
+  onBlur,
   ...props
 }: SelectHTMLAttributes<HTMLSelectElement> & { fit?: string }) {
+  const clickedRef = useRef(false);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLSelectElement>) => {
+    const select = e.currentTarget;
+    onKeyDown?.(e);
+    if (e.defaultPrevented) return;
+    if (e.key === "Escape") {
+      // This Esc is for the menu, not for Crop mode.
+      e.preventDefault();
+      e.stopPropagation();
+      select.blur();
+      return;
+    }
+    if (isMenuKey(e.key)) {
+      clickedRef.current = false;
+    } else if (clickedRef.current && !hasModifier(e) && !isMenuOpen(select)) {
+      // The system menu can close without any event, which leaves focus here.
+      // Pass the key on as if the menu had already lost it.
+      e.preventDefault();
+      e.stopPropagation();
+      select.blur();
+      document.body.dispatchEvent(new window.KeyboardEvent("keydown", e.nativeEvent));
+    }
+  };
+
   return (
     <span className={`relative block min-w-0 ${className}`}>
       {fit !== undefined && (
@@ -90,6 +133,24 @@ export function Select({
           fit === undefined ? "truncate" : "absolute inset-0"
         }`}
         {...props}
+        onPointerDown={(e) => {
+          clickedRef.current = true;
+          onPointerDown?.(e);
+        }}
+        onKeyDown={handleKeyDown}
+        onKeyUp={(e) => {
+          // The macOS menu keeps the key press to itself.
+          if (e.key === "Escape") e.currentTarget.blur();
+        }}
+        onChange={(e) => {
+          const select = e.currentTarget;
+          onChange?.(e);
+          if (clickedRef.current) select.blur();
+        }}
+        onBlur={(e) => {
+          clickedRef.current = false;
+          onBlur?.(e);
+        }}
       >
         {children}
       </select>

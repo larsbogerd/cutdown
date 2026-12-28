@@ -3,6 +3,7 @@ mod ffmpeg_install;
 mod managed;
 mod menu;
 mod preview;
+mod quit;
 mod settings;
 mod state;
 
@@ -64,6 +65,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(quit::QuitGuard::default())
         .setup(|app| {
             menu::install(app.handle())?;
             app.manage(AppState::new(app.handle())?);
@@ -84,9 +86,17 @@ pub fn run() {
                 eprintln!("Could not read the window size. {e}");
             }
         })
-        .on_menu_event(|app, event| menu::forward(app, event.id().as_ref()))
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            menu::QUIT => {
+                if quit::may_quit(app) {
+                    app.exit(0);
+                }
+            }
+            id => menu::forward(app, id),
+        })
         .invoke_handler(tauri::generate_handler![
             menu::set_menu_state,
+            quit::set_unsaved_edits,
             commands::get_app_bootstrap,
             commands::reprobe_capabilities,
             commands::clear_preview_cache,
@@ -121,11 +131,21 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("could not initialize Cutdown")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            // The close button, Alt+F4 and File > Close Window. Without a window, Cutdown exits.
+            RunEvent::WindowEvent {
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                if !quit::may_quit(app) {
+                    api.prevent_close();
+                }
+            }
+            RunEvent::Exit => {
                 let state = app.state::<AppState>();
                 state.save_window_size();
                 state.shutdown();
             }
+            _ => {}
         });
 }

@@ -118,6 +118,7 @@ On macOS, use `Cmd` instead of `Ctrl` and `Option` instead of `Alt`.
 | `Q` | Hold to compare source in Preview quality |
 | `S` | Split at the playhead |
 | `+` / `-` | Zoom in or out on the timeline |
+| `C` | Crop |
 | `Enter` / `Esc` | Apply or cancel the crop |
 | `Alt` or `Ctrl` + drag | Scale the crop from its center |
 | `Shift` + drag | Keep the shape of the crop, or move it in a straight line |

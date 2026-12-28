@@ -26,6 +26,8 @@ export interface BatchQueuePanelProps {
   items: QueueItemView[];
   running: boolean;
   editingItemId: number | null;
+  /** The item in the editor differs from what is in the queue. */
+  editingItemUnsaved: boolean;
   hasActiveClip: boolean;
   isDragOverQueue: boolean;
   panelRef: React.RefObject<HTMLElement | null>;
@@ -51,6 +53,7 @@ export function BatchQueuePanel({
   items,
   running,
   editingItemId,
+  editingItemUnsaved,
   hasActiveClip,
   isDragOverQueue,
   panelRef,
@@ -136,6 +139,7 @@ export function BatchQueuePanel({
                 key={view.item.id}
                 view={view}
                 selected={editingItemId === view.item.id}
+                unsaved={editingItemUnsaved && editingItemId === view.item.id}
                 onSelect={() => onSelectItem(view)}
                 onMoveUp={
                   idx > 0 ? () => onReorderItem(view.item.id, idx - 1) : undefined
@@ -183,6 +187,7 @@ export function BatchQueuePanel({
 function QueueRow({
   view,
   selected,
+  unsaved,
   onSelect,
   onMoveUp,
   onMoveDown,
@@ -193,6 +198,7 @@ function QueueRow({
 }: {
   view: QueueItemView;
   selected: boolean;
+  unsaved: boolean;
   onSelect: () => void;
   onMoveUp?: () => void;
   onMoveDown?: () => void;
@@ -256,6 +262,12 @@ function QueueRow({
               <span key={part}>{part}</span>
             ))}
           </span>
+          {unsaved && (
+            <span className="flex items-center gap-1.5 text-note">
+              <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-ink" />
+              Unsaved changes
+            </span>
+          )}
         </span>
       </button>
 

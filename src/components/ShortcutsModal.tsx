@@ -17,6 +17,7 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
       ["Split at playhead to queue", "S"],
       ["Zoom timeline", `+ / − or ${mac ? "⌘" : "Alt+"}Scroll`],
       ["Slide trimmed range", "Hold yellow bar"],
+      ["Crop", "C"],
       ["Apply / cancel crop", "Enter / Esc"],
       ["Scale crop from center", mac ? "⌥ or ⌘+drag" : "Alt or Ctrl+drag"],
       ["Keep shape / straight move", "Shift+drag"],

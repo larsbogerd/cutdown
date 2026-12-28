@@ -3,6 +3,7 @@ import type { ExportSettings, MediaInfo } from "../types/ipc";
 import {
   allowsMenuAction,
   hasUnsavedClipEdits,
+  hasUnsavedItemEdits,
   MATCH_SOURCE_PRESET,
   newClipSettings,
   opensShortcuts,
@@ -31,6 +32,34 @@ describe("hasUnsavedClipEdits", () => {
     expect(hasUnsavedClipEdits(cropped, saved, 10)).toBe(true);
     expect(hasUnsavedClipEdits({ ...saved, crop: null }, saved, 10)).toBe(true);
     expect(hasUnsavedClipEdits({ ...saved, crop: { ...saved.crop, x: 2 } }, saved, 10)).toBe(true);
+  });
+});
+
+describe("hasUnsavedItemEdits", () => {
+  const media = {
+    container: "mov", bitrate: 9_000_000, audioTracks: [], video: { codec: "hevc" },
+  } as unknown as MediaInfo;
+  const stored: ExportSettings = { ...createDefaultSettings(), trimIn: 20, trimOut: 30 };
+  const unsaved = (current: ExportSettings, item = stored) =>
+    hasUnsavedItemEdits(current, item, media, null, 60);
+
+  it("ignores an untouched item and the key order of the backend", () => {
+    const reversed = Object.fromEntries(Object.entries(stored).reverse());
+    expect(unsaved(structuredClone(stored))).toBe(false);
+    expect(unsaved(reversed as unknown as ExportSettings)).toBe(false);
+  });
+
+  it("ignores the format that opening an item matched to its clip", () => {
+    const item = createMatchSourceSettings();
+    expect(unsaved({ ...item, container: "mov", codec: "hevc" }, item)).toBe(false);
+  });
+
+  it("detects trims and every other setting", () => {
+    expect(unsaved({ ...stored, trimOut: 28 })).toBe(true);
+    expect(unsaved({ ...stored, codec: "hevc" })).toBe(true);
+    expect(unsaved({ ...stored, audio: "mute" })).toBe(true);
+    expect(unsaved({ ...stored, rateControl: { targetBitrate: { videoKbps: 8000 } } })).toBe(true);
+    expect(unsaved({ ...stored, resolution: { custom: { width: 1280, height: 720 } } })).toBe(true);
   });
 });
 
