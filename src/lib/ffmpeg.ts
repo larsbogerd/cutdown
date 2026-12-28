@@ -16,6 +16,7 @@ export type FfmpegInstallState =
       totalBytes: number | null;
       cancelling: boolean;
     }
+  | { status: "done"; message: string }
   | { status: "error"; message: string };
 
 const IDLE: FfmpegInstallState = { status: "idle" };
@@ -50,11 +51,26 @@ function handleProgress({ stage, downloadedBytes, totalBytes }: FfmpegInstallPro
   setState({ ...state, stage, downloadedBytes, totalBytes });
 }
 
+/** What to say after an install, from what there was before it. */
+function installedMessage(before: FfmpegStatus | null): string {
+  switch (before?.status) {
+    case "update_available":
+      return "FFmpeg updated.";
+    case "up_to_date":
+    case "damaged":
+      return "FFmpeg reinstalled.";
+    default:
+      return "FFmpeg installed.";
+  }
+}
+
 /**
  * Downloads and installs FFmpeg. Returns the new app state, or null when the user cancelled it or
  * when it failed. A failure stays in the state until the next attempt.
  */
-export async function installFfmpeg(): Promise<AppBootstrap | null> {
+export async function installFfmpeg(
+  before: FfmpegStatus | null
+): Promise<AppBootstrap | null> {
   if (state.status === "installing") return null;
   setState({
     status: "installing",
@@ -67,7 +83,7 @@ export async function installFfmpeg(): Promise<AppBootstrap | null> {
   try {
     unlisten = await onFfmpegInstallProgress(handleProgress);
     const bootstrap = await ffmpegInstall();
-    setState(IDLE);
+    setState({ status: "done", message: installedMessage(before) });
     return bootstrap;
   } catch (err) {
     const error = normalizeCutdownError(err);
@@ -86,8 +102,14 @@ export async function cancelFfmpegInstall(): Promise<void> {
   await ffmpegInstallCancel();
 }
 
-export function clearFfmpegInstallError(): void {
-  if (state.status === "error") setState(IDLE);
+/** Forgets how the last install ended, whether it worked or not. */
+export function clearFfmpegInstallResult(): void {
+  if (state.status === "error" || state.status === "done") setState(IDLE);
+}
+
+/** Forgets the confirmation of an install. A failure stays. */
+export function clearFfmpegInstallDone(): void {
+  if (state.status === "done") setState(IDLE);
 }
 
 /** Whole megabytes, for a button or a download that is under way. */
@@ -124,6 +146,9 @@ const SOURCE_LABELS: Record<FfmpegStatus["source"], string> = {
   system: "From your system",
   missing: "",
 };
+
+/** Forgets the chosen FFmpeg files. The same words everywhere that offers it. */
+export const USE_AUTOMATIC_LABEL = "Use Cutdown's FFmpeg";
 
 export interface FfmpegDescription {
   /** Version and source of the active FFmpeg. */
@@ -179,7 +204,7 @@ export function describeFfmpeg(status: FfmpegStatus): FfmpegDescription {
         tone: null,
         action:
           status.source === "custom"
-            ? { kind: "automatic", label: "Use automatic" }
+            ? { kind: "automatic", label: USE_AUTOMATIC_LABEL }
             : install("Download FFmpeg"),
       };
   }

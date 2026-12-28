@@ -46,8 +46,13 @@ export function FfmpegSection({
   const [showPaths, setShowPaths] = useState(false);
   const sectionRef = useRef<HTMLElement>(null);
   const installing = install.status === "installing";
+  // The chosen files cannot change while something uses or replaces FFmpeg.
+  const locked = blocked !== null || installing;
+  const done = install.status === "done" ? install.message : null;
   const about = status && describeFfmpeg(status);
   const action = about?.action;
+  const message = done ?? about?.message;
+  const tone = done ? "ok" : about?.tone;
 
   useEffect(() => {
     if (focusRequest === 0) return;
@@ -115,22 +120,24 @@ export function FfmpegSection({
               </Button>
             )}
             {action?.kind === "automatic" && (
-              <Button onClick={onUseAutomatic}>{action.label}</Button>
+              <Button disabled={locked} onClick={onUseAutomatic}>
+                {action.label}
+              </Button>
             )}
           </div>
-          {about.message &&
+          {message &&
             !installing &&
-            (about.tone === "warn" ? (
-              <Notice tone="warn">{about.message}</Notice>
+            (tone === "warn" ? (
+              <Notice tone="warn">{message}</Notice>
             ) : (
               <p className="flex items-center gap-2">
-                {about.tone === "ok" && (
+                {tone === "ok" && (
                   <Check
                     aria-hidden="true"
                     className="w-4 h-4 text-ok shrink-0"
                   />
                 )}
-                {about.message}
+                {message}
               </p>
             ))}
           {install.status === "error" && (
@@ -141,7 +148,7 @@ export function FfmpegSection({
       {installing && (
         <FfmpegProgress install={install} onCancel={onCancelInstall} />
       )}
-      {blocked && !installing && action?.kind === "install" && (
+      {blocked && !installing && (
         <p className="text-note text-ink-2">{blocked}</p>
       )}
 
@@ -159,12 +166,14 @@ export function FfmpegSection({
             name="ffmpeg"
             value={ffmpegPath}
             detected={status?.ffmpegPath ?? null}
+            disabled={locked}
             onChange={onFfmpegPathChange}
           />
           <BinaryPath
             name="ffprobe"
             value={ffprobePath}
             detected={status?.ffprobePath ?? null}
+            disabled={locked}
             onChange={onFfprobePathChange}
           />
         </div>
@@ -177,11 +186,13 @@ function BinaryPath({
   name,
   value,
   detected,
+  disabled,
   onChange,
 }: {
   name: string;
   value: string;
   detected: string | null;
+  disabled: boolean;
   onChange: (path: string) => void;
 }) {
   return (
@@ -190,12 +201,14 @@ function BinaryPath({
         type="text"
         aria-label={`Path to ${name}`}
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
         placeholder={detected ?? "Not found"}
         title={value || detected || undefined}
-        className="well flex-1 min-w-0 px-2"
+        className="well flex-1 min-w-0 px-2 disabled:opacity-40"
       />
       <Button
+        disabled={disabled}
         onClick={async () => {
           const picked = await pickBinaryFile(`Choose ${name}`);
           if (picked) onChange(picked);

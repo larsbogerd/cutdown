@@ -51,6 +51,7 @@ import {
   sourceFormat,
   sourceVideoBitrate,
   stripKnownVideoExtension,
+  videoEncoderEntries,
 } from "./format";
 import { getAppBootstrap } from "./ipc";
 import type {
@@ -1188,5 +1189,18 @@ describe("Match source size", () => {
     expect(sourceVideoBitrate(media)).toBe(9_800_000);
     expect(sourceVideoBitrate({ ...media, bitrate: null })).toBeNull();
     expect(sourceVideoBitrate({ ...media, bitrate: 150_000 })).toBeNull();
+  });
+});
+
+describe("videoEncoderEntries", () => {
+  it("leaves out the audio encoder and lists hardware first", () => {
+    const support = { quality: true, main10: false, cbr: true, device: null };
+    const encoders = { libopus: support, libx264: support, h264_videotoolbox: support };
+    expect(videoEncoderEntries(encoders).map(([name]) => name)).toEqual([
+      "h264_videotoolbox",
+      "libx264",
+    ]);
+    // The availability checks still see it.
+    expect(encoders.libopus).toBeDefined();
   });
 });

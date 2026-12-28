@@ -27,6 +27,26 @@ pub struct AppSettings {
     /// Unsigned builds never make network requests regardless of this setting.
     #[serde(default = "default_true")]
     pub check_updates_on_launch: bool,
+    /// The window size of the last run. Only the backend changes this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<WindowSize>,
+}
+
+/// Inner size of the main window in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowSize {
+    /// Fits the size on a screen. The minimum wins when the screen is smaller than that.
+    pub fn clamped(self, min: Self, max: Self) -> Self {
+        Self {
+            width: self.width.min(max.width).max(min.width),
+            height: self.height.min(max.height).max(min.height),
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -39,12 +59,13 @@ impl Default for AppSettings {
             skip_split_confirmation: false,
             play_export_sound: true,
             check_updates_on_launch: true,
+            window_size: None,
         }
     }
 }
 
 impl AppSettings {
-    fn custom_ffmpeg(&self) -> [Option<PathBuf>; 2] {
+    pub fn custom_ffmpeg(&self) -> [Option<PathBuf>; 2] {
         [&self.custom_ffmpeg_path, &self.custom_ffprobe_path].map(|path| {
             path.as_deref()
                 .filter(|path| !path.trim().is_empty())
@@ -256,6 +277,28 @@ impl Store {
         }
     }
 
+    /// Says why the chosen files cannot be used. `found` is the result of `discover` for them.
+    pub fn check_custom(&self, settings: &AppSettings, found: &Discovery) -> Result<()> {
+        if found.source != FfmpegSource::Custom || found.paths.is_ok() {
+            return Ok(());
+        }
+        for (name, path) in ["ffmpeg", "ffprobe"]
+            .into_iter()
+            .zip(settings.custom_ffmpeg())
+        {
+            if let Some(path) = path
+                && !path.is_file()
+            {
+                return Err(CutdownError::new(format!(
+                    "The {name} path does not point to a file."
+                )));
+            }
+        }
+        Err(CutdownError::new(
+            "That FFmpeg does not work. Choose other ffmpeg and ffprobe files.",
+        ))
+    }
+
     /// The places where Cutdown keeps an FFmpeg of its own, best first.
     fn own_folders(&self, managed: Option<&Install>) -> Vec<(FfmpegSource, PathBuf)> {
         let portable = self.portable.clone();
@@ -397,6 +440,7 @@ pub mod tests {
         assert!(old.remember_last_output_folder && !old.skip_split_confirmation);
         assert!(old.check_updates_on_launch);
         assert!(old.play_export_sound);
+        assert_eq!(old.window_size, None);
         assert!(store.warning().is_none());
         json["skipSplitConfirmation"] = true.into();
         json["checkUpdatesOnLaunch"] = false.into();
@@ -453,6 +497,17 @@ pub mod tests {
             b"{bad"
         );
         assert_eq!(fs::read_dir(config).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_saved_window_size_fits_on_the_screen() {
+        let size = |width, height| WindowSize { width, height };
+        let (min, max) = (size(1024.0, 680.0), size(1440.0, 847.0));
+        assert_eq!(size(1200.0, 800.0).clamped(min, max), size(1200.0, 800.0));
+        assert_eq!(size(2560.0, 1400.0).clamped(min, max), max);
+        assert_eq!(size(200.0, 100.0).clamped(min, max), min);
+        let tiny = size(800.0, 600.0);
+        assert_eq!(size(1200.0, 800.0).clamped(min, tiny), min);
     }
 
     #[test]

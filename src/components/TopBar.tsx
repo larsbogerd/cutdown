@@ -1,7 +1,11 @@
 import { CircleAlert, Keyboard, Layers, Loader2, Settings, X } from "lucide-react";
 import type { FfmpegStatus, MediaInfo } from "../types/ipc";
 import type { UpdaterState } from "../lib/updater";
-import { describeInstall, type FfmpegInstallState } from "../lib/ffmpeg";
+import {
+  describeInstall,
+  type FfmpegInstallState,
+  USE_AUTOMATIC_LABEL,
+} from "../lib/ffmpeg";
 import {
   fileNameFromPath,
   formatBytes,
@@ -164,8 +168,12 @@ export function TopBar({
               action={
                 <>
                   {ffmpegStatus.status === "custom_invalid" ? (
-                    <Button onClick={onUseAutomaticFfmpeg}>
-                      Use Cutdown's FFmpeg
+                    <Button
+                      disabled={ffmpegBlocked !== null}
+                      title={ffmpegBlocked ?? undefined}
+                      onClick={onUseAutomaticFfmpeg}
+                    >
+                      {USE_AUTOMATIC_LABEL}
                     </Button>
                   ) : (
                     ffmpegStatus.downloadSizeBytes !== null && (
