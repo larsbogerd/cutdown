@@ -6,7 +6,7 @@ import type {
   Resolution,
 } from "../types/ipc";
 import type { PresetSelection } from "./history";
-import { createMatchSourceSettings, matchSourceFormat } from "./format";
+import { createMatchSourceSettings, matchSourceFormat, normalizeSavedFormat } from "./format";
 
 export const MATCH_SOURCE_PRESET: PresetSelection = { name: "Match source", builtIn: true };
 
@@ -64,6 +64,36 @@ export function hasUnsavedClipEdits(current: ClipEdits, saved: ClipEdits, durati
   return Math.abs(current.trimIn - saved.trimIn) > 0.005 ||
     Math.abs((current.trimOut ?? duration) - (saved.trimOut ?? duration)) > 0.005 ||
     a?.x !== b?.x || a?.y !== b?.y || a?.width !== b?.width || a?.height !== b?.height;
+}
+
+/** Compares plain JSON values. The backend can return keys in another order. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => key in right && sameJson(left[key], right[key]))
+  );
+}
+
+/** Whether the editor differs from the settings of the queue item that is open in it. */
+export function hasUnsavedItemEdits(
+  current: ExportSettings,
+  stored: ExportSettings,
+  media: MediaInfo,
+  capabilities: HardwareCapabilities | null,
+  duration: number
+): boolean {
+  // Opening an item can already change its format to one that fits the clip.
+  const opened = matchSourceFormat(normalizeSavedFormat(stored), media, capabilities).settings;
+  const rest = (settings: ExportSettings) =>
+    ({ ...settings, trimIn: 0, trimOut: null, crop: null });
+  return (
+    hasUnsavedClipEdits(current, opened, duration) || !sameJson(rest(current), rest(opened))
+  );
 }
 
 export function opensShortcuts(event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey">,

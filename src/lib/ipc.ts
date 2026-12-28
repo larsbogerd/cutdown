@@ -567,6 +567,12 @@ export function cancelQualitySample(requestId: string) {
   return invoke<void>("cancel_quality_sample", { requestId });
 }
 
+/** Lets the app ask before quitting while the open clip has unsaved edits. */
+export async function setUnsavedEdits(unsaved: boolean) {
+  if (!isTauriEnvironment()) return;
+  await invoke("set_unsaved_edits", { unsaved });
+}
+
 export async function setMenuState(hasClip: boolean, canExport: boolean, canStartQueue: boolean) {
   if (!isTauriEnvironment()) return;
   await invoke("set_menu_state", { hasClip, canExport, canStartQueue });

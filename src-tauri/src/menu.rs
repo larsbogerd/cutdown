@@ -19,6 +19,9 @@ const ACTIONS: [&str; 12] = [
     "check-updates",
 ];
 
+/// Handled in Rust, so it also works while the page is busy.
+pub const QUIT: &str = "quit";
+
 pub fn forward(app: &AppHandle, id: &str) {
     if ACTIONS.contains(&id)
         && let Err(e) = app.emit("menu-action", id)
@@ -112,7 +115,8 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             .hide_others()
             .show_all()
             .separator()
-            .quit()
+            // The predefined item ends the process at once, without any event to stop it.
+            .item(&item(QUIT, "Quit Cutdown", Some("CmdOrCtrl+Q"))?)
             .build()?;
         menu = menu.item(&cutdown);
     }
