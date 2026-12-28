@@ -297,16 +297,18 @@ export function snapToFrameStart(t: number, fps: number): number {
 }
 
 /**
- * Effective clip duration bounded by the video stream duration so clips whose
- * audio tail outlasts video (e.g. OBS recordings) never overshoot video end.
+ * Where the last video frame ends, counted from the start of the file, so clips
+ * whose audio outlasts the video (e.g. OBS recordings) never overshoot video end.
+ * Video can also start later than the audio. Mirrors `MediaInfo::clip_end` in Rust.
  */
 export function getClipDuration(
   media: MediaInfo | null,
   preview?: Pick<PreviewSession, "durationSeconds"> | null
 ): number {
   if (media) {
-    const vidDur = media.video.durationSeconds;
-    return Math.min(media.durationSeconds, vidDur ?? media.durationSeconds);
+    const { durationSeconds: vidDur, startOffsetSeconds: offset = 0 } = media.video;
+    if (vidDur == null) return media.durationSeconds;
+    return Math.min(media.durationSeconds, Math.max(0, offset) + vidDur);
   }
   return preview?.durationSeconds ?? 0;
 }

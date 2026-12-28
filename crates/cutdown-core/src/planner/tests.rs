@@ -155,6 +155,49 @@ fn backoff_and_fresh_cpu_budget() {
     assert!(args(&p, 2).contains("-pass:v 2 -passlogfile:v job"));
 }
 #[test]
+fn late_video_extends_the_clip_and_keeps_its_place_in_transport_streams() {
+    let mut m = media();
+    m.duration_seconds = 5.0;
+    m.video.duration_seconds = Some(4.0);
+    m.video.start_offset_seconds = 1.0;
+    let mut s = ExportSettings::default();
+    let p = plan_export(&m, &s, &caps()).unwrap();
+    assert_eq!(p.estimate.duration_seconds, 5.0);
+    assert!(!args(&p, 1).contains("-itsoffset"));
+
+    m.format = "mpegts".into();
+    let command = |s: &ExportSettings, pass| args(&plan_export(&m, s, &caps()).unwrap(), pass);
+    // The audio starts first, so FFmpeg already counts from there.
+    assert!(!command(&s, 1).contains("-itsoffset"));
+    s.rate_control = fit(10.0, true);
+    assert!(command(&s, 1).contains("-itsoffset 1.000000 -ss 0.000000 -i"));
+    assert!(!command(&s, 2).contains("-itsoffset"));
+    s.audio = AudioSelection::Mute;
+    s.trim_in = 0.25;
+    for pass in [1, 2] {
+        assert!(command(&s, pass).contains("-itsoffset 0.750000 -ss 0.250000 -i"));
+    }
+    s.trim_in = 1.0;
+    assert!(!command(&s, 2).contains("-itsoffset"));
+}
+#[test]
+fn full_range_hdr_is_converted_before_it_is_tagged() {
+    let mut m = media();
+    m.video.is_hdr = true;
+    m.video.hdr_format = Some(HdrFormat::Pq);
+    let s = ExportSettings {
+        codec: VideoCodec::Hevc,
+        hdr_handling: HdrHandling::PreserveHdr,
+        ..Default::default()
+    };
+    let convert = "scale=in_range=pc:out_range=tv,setparams=range=tv:colorspace=bt2020nc";
+    for (range, converted) in [(Some("pc"), true), (Some("tv"), false), (None, false)] {
+        m.video.color_range = range.map(Into::into);
+        let p = plan_export(&m, &s, &caps()).unwrap();
+        assert_eq!(args(&p, 1).contains(convert), converted);
+    }
+}
+#[test]
 fn hevc_no_cbr_switches_to_cpu() {
     let mut c = caps();
     c.encoders.get_mut("hevc_videotoolbox").unwrap().cbr = false;

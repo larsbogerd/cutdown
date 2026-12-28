@@ -716,10 +716,7 @@ impl Session {
     }
 
     fn duration(&self) -> f64 {
-        self.media
-            .video
-            .duration_seconds
-            .unwrap_or(self.media.duration_seconds)
+        self.media.clip_end()
     }
 
     /// Evenly spaced tiles from `[start, end)`, which must lie within the clip.

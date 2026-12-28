@@ -1,4 +1,4 @@
-use cutdown_core::{naming::output_path, *};
+use cutdown_core::{naming::output_path, probe::HdrFormat, *};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, process::Command, sync::OnceLock};
@@ -501,6 +501,106 @@ async fn audio_routing_and_levels() {
         }
     }
 }
+/// Loudness of the left and right channel in dB, in steps of 10 ms.
+fn levels(path: &Path) -> Vec<[f64; 2]> {
+    let raw = checked(ffmpeg().arg("-i").arg(path).args([
+        "-map", "0:a:0", "-ar", "48000", "-ac", "2", "-f", "f32le", "-",
+    ]));
+    let samples: Vec<f64> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|s| f64::from(f32::from_le_bytes(*s)))
+        .collect();
+    samples
+        .as_chunks::<960>()
+        .0
+        .iter()
+        .map(|step| {
+            [0, 1].map(|channel| {
+                let side = step.iter().skip(channel).step_by(2);
+                let power = side.map(|s| s * s).sum::<f64>() / 480.0;
+                10.0 * power.max(1e-12).log10()
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn mixing_keeps_a_delayed_track_in_place() {
+    let dir = tempdir().unwrap();
+    for extension in ["mkv", "mp4"] {
+        let path = dir.path().join(format!("delayed.{extension}"));
+        checked(
+            ffmpeg()
+                .args(["-f", "lavfi", "-i", "color=s=320x180:r=30:d=4"])
+                .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4"])
+                .args(["-itsoffset", "2", "-f", "lavfi", "-i"])
+                .arg("sine=f=1000:r=48000:d=1")
+                .args(["-map", "0", "-map", "1", "-map", "2"])
+                .args(["-c:v", "libx264", "-c:a", "aac"])
+                .arg(&path),
+        );
+        let delay = probe_media(paths(), &path).unwrap().audio_tracks[1].start_offset_seconds;
+        assert!((delay - 2.0).abs() < 0.03, "{extension}: {delay}");
+        for (start, from, to) in [(0.0, 2.0, 3.0), (1.5, 0.5, 1.5), (2.5, 0.0, 0.5)] {
+            let settings = ExportSettings {
+                audio: tracks(true),
+                trim_in: start,
+                ..Default::default()
+            };
+            let result = export(&path, settings).await;
+            let levels = levels(&result.output_path);
+            let heard = |&[left, _]: &[f64; 2]| left > -40.0;
+            let first = levels.iter().position(heard).unwrap() as f64 / 100.0;
+            let last = levels.iter().rposition(heard).unwrap() as f64 / 100.0 + 0.01;
+            let what = format!("{extension} from {start}: {first} to {last}");
+            assert!(
+                (first - from).abs() < 0.04 && (last - to).abs() < 0.04,
+                "{what}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixing_keeps_stereo_in_either_track_order() {
+    let dir = tempdir().unwrap();
+    let mut sides = vec![];
+    for mono_first in [true, false] {
+        let path = dir.path().join(format!("{mono_first}.mkv"));
+        let order = if mono_first { ["1", "2"] } else { ["2", "1"] };
+        checked(
+            ffmpeg()
+                .args(["-f", "lavfi", "-i", "color=s=320x180:r=30:d=2"])
+                .args(["-f", "lavfi", "-i", "sine=f=440:r=44100:d=2,volume=0.1"])
+                .args(["-f", "lavfi", "-i"])
+                .arg("sine=f=1000:r=48000:d=2,pan=stereo|c0=c0|c1=0*c0")
+                .args(["-map", "0", "-map", order[0], "-map", order[1]])
+                .args(["-c:v", "libx264", "-c:a", "pcm_s16le"])
+                .arg(&path),
+        );
+        let media = probe_media(paths(), &path).unwrap();
+        let channels: Vec<_> = media.audio_tracks.iter().map(|t| t.channels).collect();
+        assert_eq!(channels, if mono_first { [1, 2] } else { [2, 1] });
+        let settings = ExportSettings {
+            audio: tracks(true),
+            ..Default::default()
+        };
+        let [left, right] = levels(&export(&path, settings).await.output_path)[100];
+        // The quiet mono track is on both sides, the loud one only on the left.
+        assert!(
+            left - right > 15.0,
+            "mono first: {mono_first}, {left} and {right} dB"
+        );
+        assert!(right > -60.0, "{right} dB");
+        sides.push([left, right]);
+    }
+    for (a, b) in sides[0].iter().zip(sides[1]) {
+        assert!((a - b).abs() < 0.5, "{sides:?}");
+    }
+}
+
 #[tokio::test]
 async fn codecs_and_containers() {
     let dir = tempdir().unwrap();
@@ -596,6 +696,81 @@ async fn hdr_preserve_and_tonemap() {
         assert_eq!(v.bit_depth, Some(8));
     }
 }
+/// Lowest, average and highest luma of the first frame.
+fn luma(path: &Path) -> [f64; 3] {
+    let stats = checked(ffmpeg().arg("-i").arg(path).args([
+        "-vf",
+        "signalstats,metadata=print:file=-",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]));
+    let stats = String::from_utf8(stats).unwrap();
+    ["YMIN=", "YAVG=", "YMAX="].map(|key| {
+        let value = stats.split(&format!("signalstats.{key}")).nth(1).unwrap();
+        value.lines().next().unwrap().parse().unwrap()
+    })
+}
+
+#[tokio::test]
+async fn full_range_hdr_keeps_its_levels() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("full.mkv");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i"])
+            .arg("nullsrc=s=640x360:r=24:d=0.5,format=yuv420p10le,geq=lum='16+990*X/639':cb=512:cr=512,setparams=range=pc:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084")
+            .args(["-c:v", "libx265", "-preset", "ultrafast", "-color_range", "pc"])
+            .args(["-colorspace", "bt2020nc", "-color_primaries", "bt2020"])
+            .args(["-color_trc", "smpte2084", "-x265-params"])
+            .arg("log-level=error:lossless=1")
+            .arg(&path),
+    );
+    let source = probe_media(paths(), &path).unwrap().video;
+    assert_eq!(source.color_range.as_deref(), Some("pc"));
+    assert_eq!(source.hdr_format, Some(HdrFormat::Pq));
+    let [low, average, high] = luma(&path);
+    assert_eq!((low, high), (16.0, 1006.0));
+    for (codec, container, hardware) in [
+        (VideoCodec::Hevc, ContainerFormat::Mp4, false),
+        (VideoCodec::Hevc, ContainerFormat::Mp4, true),
+        (VideoCodec::Av1, ContainerFormat::Mkv, false),
+        (VideoCodec::ProRes, ContainerFormat::Mov, false),
+        (VideoCodec::ProRes, ContainerFormat::Mov, true),
+    ] {
+        let result = export(
+            &path,
+            ExportSettings {
+                codec,
+                container,
+                hardware_acceleration: hardware,
+                hdr_handling: HdrHandling::PreserveHdr,
+                rate_control: RateControl::Quality(QualityStop::High),
+                ..Default::default()
+            },
+        )
+        .await;
+        let v = probe_media(paths(), &result.output_path).unwrap().video;
+        assert_eq!(v.color_range.as_deref(), Some("tv"), "{}", result.encoder);
+        assert_eq!(v.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(v.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(v.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(v.bit_depth, Some(10));
+        // The same light levels on the limited scale, from 64 to 940.
+        let output = luma(&result.output_path);
+        for (value, full) in output.into_iter().zip([low, average, high]) {
+            let expected = 64.0 + full * 876.0 / 1023.0;
+            assert!(
+                (value - expected).abs() < 5.0,
+                "{}: {value} instead of {expected}",
+                result.encoder
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn paths_collisions_and_cancellation() {
     let dir = tempdir().unwrap();
@@ -756,6 +931,109 @@ async fn obs_container_out_point_clamps_to_video_end() {
     )
     .await;
     verify_sdr(&result.output_path, video_end, 60.0);
+}
+
+/// Red video with a blue final second, next to a longer tone.
+fn late_video(path: &Path, offset: &str) {
+    let dir = tempdir().unwrap();
+    let video = dir.path().join("video.mkv");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i"])
+            .arg("color=red:s=320x180:r=30:d=3[a];color=blue:s=320x180:r=30:d=1[b];[a][b]concat")
+            .args(["-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p"])
+            .arg(&video),
+    );
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i", "sine=r=48000:d=5"])
+            .args(["-itsoffset", offset, "-i"])
+            .arg(&video)
+            .args(["-map", "1:v", "-map", "0:a", "-c:v", "copy", "-c:a", "aac"])
+            .arg(path),
+    );
+}
+/// The average blue-difference value of every frame.
+fn blueness(path: &Path) -> Vec<u8> {
+    let raw = checked(ffmpeg().arg("-i").arg(path).args([
+        "-map",
+        "0:v:0",
+        "-vf",
+        "scale=2:2:flags=area,format=yuv420p",
+        "-f",
+        "rawvideo",
+        "-",
+    ]));
+    raw.as_chunks::<6>()
+        .0
+        .iter()
+        .map(|frame| frame[4])
+        .collect()
+}
+
+#[tokio::test]
+async fn late_video_keeps_its_last_second() {
+    let dir = tempdir().unwrap();
+    let mut jobs = tokio::task::JoinSet::new();
+    for extension in ["mp4", "mkv", "ts"] {
+        let path = dir.path().join(format!("late.{extension}"));
+        late_video(&path, "1");
+        let media = probe_media(paths(), &path).unwrap();
+        let offset = media.video.start_offset_seconds;
+        assert!((offset - 1.0).abs() < 0.03, "{extension}: {offset}");
+        let end = media.clip_end();
+        assert!((end - 5.0).abs() < 0.03, "{extension}: {end}");
+        // Two passes read the video without the audio first.
+        for (settings, muted, start) in [
+            (ExportSettings::default(), false, 0.0),
+            (ExportSettings::default(), true, 0.0),
+            (fit(10, true), false, 0.0),
+            (fit(10, true), true, 0.5),
+        ] {
+            let path = path.clone();
+            let mut settings = ExportSettings {
+                trim_in: start,
+                hardware_acceleration: false,
+                ..settings
+            };
+            if muted {
+                settings.audio = AudioSelection::Mute;
+            }
+            jobs.spawn(async move {
+                let result = export(&path, settings).await;
+                verify_sdr(&result.output_path, end - start, 30.0);
+                let frames = blueness(&result.output_path);
+                let blue = frames.iter().rev().take_while(|&&u| u > 200).count();
+                let red = frames.iter().take_while(|&&u| u < 120).count();
+                let what = format!("{extension}, muted: {muted}, from {start}");
+                assert!((29..=31).contains(&blue), "{what}: {blue} blue frames");
+                assert_eq!(red + blue, frames.len(), "{what}");
+            });
+        }
+    }
+    while let Some(done) = jobs.join_next().await {
+        done.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn long_audio_tails_still_end_with_the_video() {
+    let dir = tempdir().unwrap();
+    for extension in ["mp4", "mkv"] {
+        let path = dir.path().join(format!("tail.{extension}"));
+        checked(
+            ffmpeg()
+                .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4"])
+                .args(["-f", "lavfi", "-i", "sine=r=48000:d=6"])
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                .arg(&path),
+        );
+        let media = probe_media(paths(), &path).unwrap();
+        assert!((media.duration_seconds - 6.0).abs() < 0.05);
+        assert!((media.clip_end() - 4.0).abs() < 0.03);
+        let result = export(&path, ExportSettings::default()).await;
+        verify_sdr(&result.output_path, 4.0, 30.0);
+    }
 }
 
 #[tokio::test]
@@ -1262,6 +1540,38 @@ async fn match_source_never_outgrows_a_compressed_source() {
     }
     while let Some(done) = jobs.join_next().await {
         done.unwrap();
+    }
+}
+
+/// Audio is most of a file like this, so raising its bitrate made exports a lot larger.
+#[tokio::test]
+async fn match_source_doesnt_inflate_tiny_clips() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tiny.mp4");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i", "color=gray:s=1280x720:r=30:d=10"])
+            .args(["-f", "lavfi", "-i", "sine=r=48000:d=10"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .args(["-c:a", "aac", "-ac", "1", "-b:a", "48k"])
+            .arg(&path),
+    );
+    let source = probe_media(paths(), &path).unwrap();
+    let audio = source.audio_tracks[0].bitrate.unwrap();
+    assert!((40_000..56_000).contains(&audio) && source.size_bytes < 100_000);
+    for hardware_acceleration in [true, false] {
+        let settings = ExportSettings {
+            hardware_acceleration,
+            ..match_source()
+        };
+        let estimate = estimate_export(&source, &settings, caps()).unwrap();
+        assert_eq!(estimate.audio_bps, [audio.max(48_000)]);
+        let result = export(&path, settings).await;
+        eprintln!("{} -> {} bytes", source.size_bytes, result.size_bytes);
+        assert_eq!(result.encoder, "libx264");
+        // The encoders have a minimum size, so allow a few percent.
+        assert!(result.size_bytes <= source.size_bytes * 103 / 100);
+        verify_sdr(&result.output_path, 10.0, 30.0);
     }
 }
 

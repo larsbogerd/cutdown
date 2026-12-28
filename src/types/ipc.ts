@@ -180,6 +180,8 @@ export interface VideoStream {
   isHdr: boolean;
   hdrFormat: HdrFormat | null;
   durationSeconds: number | null;
+  /** How long after the start of the file the first frame appears. */
+  startOffsetSeconds?: number;
 }
 
 export interface AudioTrack {
@@ -193,6 +195,8 @@ export interface AudioTrack {
   language: string | null;
   title: string | null;
   displayLabel: string;
+  /** How long after the start of the file this track's sound begins. */
+  startOffsetSeconds?: number;
 }
 
 export interface MediaInfo {

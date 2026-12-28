@@ -73,13 +73,29 @@ impl ExportPlan {
         Ok((self, offset_us))
     }
 
+    fn input_args(&self, a: &mut Vec<OsString>, with_audio: bool) {
+        if self.rebases_time {
+            // Put back the time before the first stream that this command reads, or a late
+            // video track without audio would move to the start and come out too short.
+            let audio = self.audio.iter().filter(|_| with_audio);
+            let first = audio
+                .map(|o| o.start_us)
+                .fold(self.video_start_us, u64::min);
+            let lost = first.saturating_sub(self.start_us);
+            if lost > 0 {
+                add(a, &["-itsoffset", &seconds(lost)]);
+            }
+        }
+        add(a, &["-ss", &seconds(self.start_us), "-i"]);
+        a.push(self.input.as_os_str().into());
+    }
+
     /// Repeat the encoder's input seek and spatial/color transforms at the
     /// actual input PTS reported by stats_enc_pre, before CFR drops/duplicates.
     pub fn reference_args(&self, pts: i64, display: &str) -> Vec<OsString> {
         let filters = self.video_filters(&mut vec![], false);
         let mut args = vec![];
-        add(&mut args, &["-ss", &seconds(self.start_us), "-i"]);
-        args.push(self.input.as_os_str().into());
+        self.input_args(&mut args, false);
         let stream = if self.video_index == 0 {
             "0:v:0".to_string()
         } else {
@@ -120,8 +136,7 @@ impl ExportPlan {
             a.push("-vaapi_device".into());
             a.push(device.into());
         }
-        add(&mut a, &["-ss", &seconds(self.start_us), "-i"]);
-        a.push(self.input.as_os_str().into());
+        self.input_args(&mut a, pass == self.passes);
         let video = if self.video_index == 0 {
             "0:v:0".to_string()
         } else {
@@ -260,6 +275,11 @@ impl ExportPlan {
         }
         filters.push("setsar=1".into());
         let (space, primaries, trc) = if self.preserve_hdr {
+            if self.full_range {
+                // Convert instead of keeping full range: HDR10 and HLG video is normally
+                // limited, and ProRes has no way to signal anything else.
+                filters.push("scale=in_range=pc:out_range=tv".into());
+            }
             (
                 "bt2020nc",
                 "bt2020",
@@ -351,13 +371,18 @@ impl ExportPlan {
             if output.indices.len() == 1 {
                 add(a, &["-map", &format!("0:a:{}", output.indices[0])]);
             } else {
-                let inputs: String = output
-                    .indices
-                    .iter()
-                    .map(|i| format!("[0:a:{i}]"))
-                    .collect();
+                // amix takes the layout of its first input and ignores when each one starts,
+                // so make every track stereo like the mix and fill the silence before it first.
+                let mut graph = String::new();
+                let mut inputs = String::new();
+                for i in &output.indices {
+                    graph.push_str(&format!(
+                        "[0:a:{i}]aresample=async=1:first_pts=0,aformat=channel_layouts=stereo[a{i}];"
+                    ));
+                    inputs.push_str(&format!("[a{i}]"));
+                }
                 let graph = format!(
-                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.80:level=0:latency=1[a]",
+                    "{graph}{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.80:level=0:latency=1[a]",
                     output.indices.len()
                 );
                 // The latency-compensated limiter can flush a partial audio block past -t.
