@@ -10,12 +10,16 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
       ["Step 1 frame", "← / → or , / ."],
       ["Jump 1 second", "Shift+← / →"],
       ["Mute preview audio", "M"],
+      ["Hold to compare (Preview quality)", "Q"],
     ],
-    "Trim & Timeline": [
+    "Trim & Crop": [
       ["Set in / set out", "I / O"],
       ["Split at playhead to queue", "S"],
       ["Zoom timeline", `+ / − or ${mac ? "⌘" : "Alt+"}Scroll`],
       ["Slide trimmed range", "Hold yellow bar"],
+      ["Apply / cancel crop", "Enter / Esc"],
+      ["Scale crop from center", `${mac ? "⌥" : "Alt+"}drag`],
+      ["Keep shape / straight move", "Shift+drag"],
     ],
     "Editing & App": [
       ["Undo / redo", `${mod}Z / ${mod}Shift+Z`],

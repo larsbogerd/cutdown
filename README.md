@@ -17,8 +17,6 @@ Trim, crop, and compress video clips locally.
 - Set a file size limit in MB or choose a quality level.
 - Queue multiple exports and keep the original files intact.
 
-FFmpeg is included.
-
 ## Install
 
 | System | File |
@@ -116,17 +114,21 @@ On macOS, use `Cmd` instead of `Ctrl` and `Option` instead of `Alt`.
 | `←` / `→` or `,` / `.` | Move one frame backward or forward |
 | `Shift` + `←` / `→` | Move one second backward or forward |
 | `J` / `K` / `L` | Play backward, pause or play forward |
+| `M` | Mute or unmute preview audio |
+| `Q` | Hold to compare source in Preview quality |
 | `S` | Split at the playhead |
 | `+` / `-` | Zoom in or out on the timeline |
 | `Enter` / `Esc` | Apply or cancel the crop |
 | `Alt` or `Ctrl` + drag | Scale the crop from its center |
 | `Shift` + drag | Keep the shape of the crop, or move it in a straight line |
+| `Ctrl` + `Z` / `Ctrl` + `Shift` + `Z` | Undo or redo |
 | `Ctrl` + `O` / `Ctrl` + `N` | Open or close a clip |
 | `Ctrl` + `E` | Export |
 | `Ctrl` + `Shift` + `O` | Queue the current clip or choose files if no clip is open |
 | `Ctrl` + `B` | Show or hide the queue |
 | `Ctrl` + `L` | Show or hide the FFmpeg log |
 | `Ctrl` + `,` | Open Settings |
+| `?` | Keyboard shortcuts |
 
 </details>
 
