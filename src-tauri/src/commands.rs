@@ -241,6 +241,7 @@ impl Job {
             let (matched, _) = match_source_format(&media, &settings, &caps);
             jobs.queue.set_matched_format(id, &matched);
             jobs.estimates.insert(id, plan.estimate.clone());
+            jobs.audio_tracks.insert(id, media.audio_tracks.len());
             jobs.publish(app);
         }
         let destination = match &self.destination {
@@ -456,6 +457,32 @@ fn duplicate_item(jobs: &mut Jobs, id: u64, folder: Option<&Path>) -> Result<u64
     jobs.queue.duplicate(id, destination)
 }
 
+fn retry_item(jobs: &mut Jobs, id: u64) -> Result<()> {
+    let mut destination = jobs
+        .queue
+        .items()
+        .iter()
+        .find(|item| item.id == id)
+        .and_then(|item| item.destination.clone());
+    // Another job can have claimed the name since this one ended.
+    if let Some(path) = &mut destination {
+        let reserved = reserved_destinations(jobs);
+        if reserved.contains(path) {
+            *path = available_path(path, &reserved)?;
+        }
+    }
+    jobs.queue.retry(id, destination)
+}
+
+/// Cancels one running export. The runner then goes on with the next item.
+fn cancel_item(jobs: &mut Jobs, id: u64) -> Result<()> {
+    if let Some((_, token)) = jobs.running_item.take_if(|(running, _)| *running == id) {
+        token.cancel();
+    }
+    // Otherwise it already ended or is being cancelled.
+    Ok(())
+}
+
 fn pending(jobs: &Jobs, id: u64) -> Option<&QueueItem> {
     jobs.queue
         .items()
@@ -476,6 +503,12 @@ fn apply_estimate(
     jobs.queue.set_matched_format(id, matched);
     jobs.estimates.insert(id, estimate);
     true
+}
+
+/// Returns whether this changed the row. The item can be gone after the probe.
+fn set_audio_tracks(jobs: &mut Jobs, id: u64, count: usize) -> bool {
+    jobs.queue.items().iter().any(|item| item.id == id)
+        && jobs.audio_tracks.insert(id, count) != Some(count)
 }
 
 fn estimate_pending(
@@ -502,6 +535,13 @@ fn estimate_pending(
             let Ok(media) = inspect(&installation, item.source).await else {
                 continue;
             };
+            {
+                // Shown even when this file has no estimate.
+                let mut jobs = state.jobs.lock().unwrap();
+                if set_audio_tracks(&mut jobs, id, media.audio_tracks.len()) {
+                    jobs.publish(&app);
+                }
+            }
             let Ok(caps) = installation.capabilities().await else {
                 continue;
             };
@@ -568,10 +608,24 @@ pub fn queue_duplicate(app: AppHandle, id: u64) -> Result<DuplicatedItem> {
 }
 
 #[tauri::command]
+pub fn queue_retry(app: AppHandle, id: u64) -> Result<QueueStateEvent> {
+    estimate_pending(&app, |jobs| {
+        retry_item(jobs, id)?;
+        Ok(vec![id])
+    })
+}
+
+#[tauri::command]
+pub fn queue_cancel_item(app: AppHandle, id: u64) -> Result<QueueStateEvent> {
+    modify(&app, |jobs| cancel_item(jobs, id))
+}
+
+#[tauri::command]
 pub fn queue_remove(app: AppHandle, id: u64) -> Result<QueueStateEvent> {
     modify(&app, |jobs| {
         jobs.queue.remove(id)?;
         jobs.estimates.remove(&id);
+        jobs.audio_tracks.remove(&id);
         Ok(())
     })
 }
@@ -599,6 +653,7 @@ pub fn queue_clear_finished(app: AppHandle) -> Result<QueueStateEvent> {
         for id in finished {
             jobs.queue.remove(id)?;
             jobs.estimates.remove(&id);
+            jobs.audio_tracks.remove(&id);
         }
         Ok(())
     })
@@ -651,10 +706,31 @@ impl QueueRun {
     }
 }
 
+fn finish_item(jobs: &mut Jobs, run: &mut QueueRun, id: u64, outcome: Result<ExportResult>) {
+    jobs.progress = None;
+    // `cancel_item` takes this. After Stop queue it is still here.
+    let stopped_with_queue = jobs.running_item.take().is_some();
+    let cancelled = outcome
+        .as_ref()
+        .is_err_and(|e| e.kind == cutdown_core::ErrorKind::Cancelled);
+    // Cancelling one item is a choice, not a failure of the run.
+    if !cancelled {
+        run.record(outcome.is_ok());
+    }
+    // BatchQueue disallows editing or removing a claimed item.
+    if cancelled && stopped_with_queue {
+        jobs.queue.requeue(id)
+    } else {
+        jobs.queue.finish(id, outcome)
+    }
+    .expect("queue runner owns the claimed item");
+}
+
 async fn run_queue(app: AppHandle, token: CancellationToken) {
     let state = app.state::<AppState>();
     let mut run = QueueRun::default();
     loop {
+        let item_token = token.child_token();
         let item = {
             let mut jobs = state.jobs.lock().unwrap();
             let next = if token.is_cancelled() {
@@ -668,25 +744,14 @@ async fn run_queue(app: AppHandle, token: CancellationToken) {
                 state.idle.notify_one();
                 break;
             };
+            jobs.running_item = Some((item.id, item_token.clone()));
             jobs.publish(&app);
             item
         };
         let id = item.id;
-        let outcome = run_item(&app, item, &token).await;
-        run.record(outcome.is_ok());
+        let outcome = run_item(&app, item, &item_token).await;
         let mut jobs = state.jobs.lock().unwrap();
-        jobs.progress = None;
-        // BatchQueue disallows editing or removing a claimed item.
-        if token.is_cancelled()
-            && outcome
-                .as_ref()
-                .is_err_and(|e| e.kind == cutdown_core::ErrorKind::Cancelled)
-        {
-            jobs.queue.requeue(id)
-        } else {
-            jobs.queue.finish(id, outcome)
-        }
-        .expect("queue runner owns the claimed item");
+        finish_item(&mut jobs, &mut run, id, outcome);
         jobs.publish(&app);
     }
     if run.succeeded(&token) {
@@ -768,6 +833,92 @@ mod tests {
         assert!(next.succeeded(&token));
         token.cancel();
         assert!(!next.succeeded(&token));
+    }
+
+    #[test]
+    fn retry_keeps_the_name_unless_another_job_took_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("game_cutdown.mp4");
+        let mut jobs = Jobs::default();
+        let add = |jobs: &mut Jobs| {
+            let source = dir.path().join("game.mkv");
+            add_item(jobs, source, Default::default(), Some(first.clone())).unwrap()
+        };
+        let id = add(&mut jobs);
+        let fail = |jobs: &mut Jobs| {
+            assert_eq!(jobs.queue.start_next().unwrap().id, id);
+            let error = CutdownError::new("Disk full");
+            jobs.queue.finish(id, Err(error)).unwrap();
+        };
+        assert!(retry_item(&mut jobs, id).is_err());
+        fail(&mut jobs);
+        retry_item(&mut jobs, id).unwrap();
+        assert_eq!(pending(&jobs, id).unwrap().destination, Some(first.clone()));
+
+        fail(&mut jobs);
+        add(&mut jobs);
+        retry_item(&mut jobs, id).unwrap();
+        assert_eq!(
+            pending(&jobs, id).unwrap().destination,
+            Some(dir.path().join("game_cutdown_2.mp4"))
+        );
+    }
+
+    #[test]
+    fn cancelling_one_item_leaves_the_queue_running() {
+        let runner = CancellationToken::new();
+        let mut jobs = Jobs {
+            runner: Some(runner.clone()),
+            ..Default::default()
+        };
+        let ids = jobs.queue.bulk_add(
+            ["a".into(), "b".into(), "c".into()],
+            &ExportSettings::default(),
+        );
+        let start = |jobs: &mut Jobs| {
+            let id = jobs.queue.start_next().unwrap().id;
+            let token = runner.child_token();
+            jobs.running_item = Some((id, token.clone()));
+            token
+        };
+        let mut run = QueueRun::default();
+
+        let token = start(&mut jobs);
+        // A row that no longer runs can't cancel the current export.
+        cancel_item(&mut jobs, ids[1]).unwrap();
+        assert!(!token.is_cancelled());
+        cancel_item(&mut jobs, ids[0]).unwrap();
+        cancel_item(&mut jobs, ids[0]).unwrap();
+        assert!(token.is_cancelled() && !runner.is_cancelled());
+        finish_item(&mut jobs, &mut run, ids[0], Err(CutdownError::cancelled()));
+        assert!(matches!(
+            jobs.queue.items()[0].status,
+            QueueItemStatus::Cancelled
+        ));
+
+        // The next export is not affected, and stopping the queue keeps it pending.
+        let token = start(&mut jobs);
+        assert!(!token.is_cancelled());
+        runner.cancel();
+        assert!(token.is_cancelled());
+        finish_item(&mut jobs, &mut run, ids[1], Err(CutdownError::cancelled()));
+        assert_eq!(jobs.queue.next_pending().unwrap().id, ids[1]);
+        assert!(!run.had_error);
+    }
+
+    #[test]
+    fn rows_know_how_many_audio_tracks_the_source_has() {
+        let mut jobs = Jobs::default();
+        let id = jobs.queue.add("a.mkv".into(), Default::default());
+        let count = |jobs: &Jobs| {
+            serde_json::to_value(jobs.snapshot()).unwrap()["items"][0]["audioTrackCount"].clone()
+        };
+        assert!(count(&jobs).is_null());
+        assert!(set_audio_tracks(&mut jobs, id, 3));
+        assert!(!set_audio_tracks(&mut jobs, id, 3));
+        assert_eq!(count(&jobs), 3);
+        jobs.queue.remove(id).unwrap();
+        assert!(!set_audio_tracks(&mut jobs, id, 2));
     }
 
     #[test]

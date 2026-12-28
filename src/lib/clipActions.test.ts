@@ -2,13 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { ExportSettings, MediaInfo } from "../types/ipc";
 import {
   allowsMenuAction,
+  findMatchingPreset,
   hasUnsavedClipEdits,
   hasUnsavedItemEdits,
   MATCH_SOURCE_PRESET,
   newClipSettings,
   opensShortcuts,
 } from "./clipActions";
-import { createDefaultSettings, createMatchSourceSettings } from "./format";
+import { applyPreset, createDefaultSettings, createMatchSourceSettings } from "./format";
 import { getAppBootstrap } from "./ipc";
 
 describe("hasUnsavedClipEdits", () => {
@@ -60,6 +61,48 @@ describe("hasUnsavedItemEdits", () => {
     expect(unsaved({ ...stored, audio: "mute" })).toBe(true);
     expect(unsaved({ ...stored, rateControl: { targetBitrate: { videoKbps: 8000 } } })).toBe(true);
     expect(unsaved({ ...stored, resolution: { custom: { width: 1280, height: 720 } } })).toBe(true);
+  });
+});
+
+describe("findMatchingPreset", () => {
+  const media = {
+    container: "mov", bitrate: 9_000_000, audioTracks: [],
+    video: {
+      codec: "hevc", displayWidth: 1920, displayHeight: 1080, cropWidth: 1920, cropHeight: 1080,
+    },
+  } as unknown as MediaInfo;
+  const { audio } = createDefaultSettings();
+  if (audio === "mute") throw new Error();
+  const custom = {
+    name: "Small", settings: {
+      ...createDefaultSettings(),
+      resolution: { custom: { width: 1280, height: 720 } },
+      audio: { tracks: { ...audio.tracks, trackMode: "all" as const } },
+    },
+  };
+  const edits = { trimIn: 3, trimOut: 9, crop: { x: 0, y: 0, width: 608, height: 1080 } };
+
+  it("finds every preset again after trimming and cropping", async () => {
+    const { builtInPresets } = await getAppBootstrap();
+    for (const [preset, builtIn] of [
+      ...builtInPresets.map((p) => [p, true] as const),
+      [custom, false] as const,
+    ]) {
+      const item = applyPreset(
+        { ...createDefaultSettings(), ...edits }, preset.settings, builtIn, media
+      );
+      expect(findMatchingPreset(item, builtInPresets, [custom], media, null)).toEqual({
+        preset, builtIn,
+      });
+    }
+  });
+
+  it("finds nothing after a change that also deselects the preset", async () => {
+    const { builtInPresets } = await getAppBootstrap();
+    const find = (settings: ExportSettings) =>
+      findMatchingPreset(settings, builtInPresets, [custom], media, null);
+    expect(find({ ...createDefaultSettings(), audio: "mute" })).toBeNull();
+    expect(find({ ...createDefaultSettings(), hardwareAcceleration: false })).toBeNull();
   });
 });
 

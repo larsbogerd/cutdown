@@ -34,6 +34,7 @@ import type {
   Preset,
   PreviewSession,
   QueueItemView,
+  QueueStateEvent,
   Resolution,
   ViabilityFix,
 } from "./types/ipc";
@@ -91,11 +92,13 @@ import {
   probeClip,
   queueAdd,
   queueBulkAdd,
+  queueCancelItem,
   queueClearFinished,
   queueDuplicate,
   queueList,
   queueRemove,
   queueReorder,
+  queueRetry,
   queueStart,
   queueStop,
   queueUpdate,
@@ -124,10 +127,12 @@ import {
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import {
   allowsMenuAction,
+  findMatchingPreset,
   hasUnsavedClipEdits,
   hasUnsavedItemEdits,
   newClipSettings,
   opensShortcuts,
+  sameJson,
   withoutClipEdits,
 } from "./lib/clipActions";
 import { pressableControl, spacePressesControl } from "./lib/shortcuts";
@@ -171,6 +176,7 @@ function hasTextUndo(target: EventTarget | null): boolean {
 // Exports, app updates and FFmpeg installs exclude each other. An app update restarts Cutdown,
 // and an FFmpeg install changes the program that exports use.
 const EXPORT_RUNNING = "Finish or cancel the running export first.";
+const QUEUE_RUNNING = "Wait for the queue to finish or stop it first.";
 const FFMPEG_INSTALLING = "Wait for the FFmpeg install to finish or cancel it first.";
 const STARTING = "Wait until Cutdown has started.";
 const APP_UPDATING = "Wait for the Cutdown update to finish first.";
@@ -247,6 +253,8 @@ export default function App() {
   activePresetRef.current = activePreset;
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
+  const presetsRef = useRef({ builtIn: builtInPresets, custom: customPresets });
+  presetsRef.current = { builtIn: builtInPresets, custom: customPresets };
   const mediaRef = useRef(media);
   mediaRef.current = media;
   // Derived while rendering, so that it also follows Undo, presets and queue items.
@@ -399,6 +407,8 @@ export default function App() {
   const [lastExportError, setLastExportError] = useState<CutdownError | null>(
     null
   );
+  // The log drawer can show a queue item instead, so keep the log of this export.
+  const exportLogRef = useRef<LogContext | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
 
   // Batch queue state
@@ -417,7 +427,10 @@ export default function App() {
   const [ffmpegFocusRequest, setFfmpegFocusRequest] = useState(0);
   const updater = useUpdaterState();
   const ffmpegInstall = useFfmpegInstallState();
-  const exportRunning = exporting || queueRunning;
+  // After Stop queue, the last item still takes a moment to end.
+  const queueBusy =
+    queueRunning || queueItems.some(({ item }) => item.status === "running");
+  const exportRunning = exporting || queueBusy;
   const updateBlocked = exportRunning
     ? EXPORT_RUNNING
     : ffmpegInstall.status === "installing"
@@ -451,6 +464,9 @@ export default function App() {
 
   const queuePanelRef = useRef<HTMLElement | null>(null);
   const previewSessionRef = useRef<string | null>(null);
+  // The file whose preview is shown or being prepared. Null after an error.
+  const previewPathRef = useRef<string | null>(null);
+  const previewSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const proxyFallbackAttemptedRef = useRef(false);
   const capsUpdatedByEventRef = useRef(false);
@@ -533,6 +549,7 @@ export default function App() {
               return;
             }
             if (ev.error) {
+              previewPathRef.current = null;
               setPreviewError(ev.error);
             }
             setPreview((prev) => {
@@ -628,6 +645,13 @@ export default function App() {
     };
   }, []);
 
+  // An error from before the queue ran is old news once it finishes.
+  const queueWasBusyRef = useRef(false);
+  useEffect(() => {
+    if (queueWasBusyRef.current && !queueBusy) setLastExportError(null);
+    queueWasBusyRef.current = queueBusy;
+  }, [queueBusy]);
+
   // Clear editingQueueItemId if the item is removed or cleared from the queue (M5)
   useEffect(() => {
     if (
@@ -687,6 +711,30 @@ export default function App() {
     }
   }, [modalOpen, hasUnsavedEdits]);
 
+  const dropPreview = useCallback(() => {
+    previewSeqRef.current += 1;
+    previewSessionRef.current = null;
+    previewPathRef.current = null;
+    proxyFallbackAttemptedRef.current = false;
+    setPreview(null);
+    setPreviewError(null);
+  }, []);
+
+  const loadPreview = useCallback(async (path: string, forceProxy = false) => {
+    const seq = ++previewSeqRef.current;
+    previewPathRef.current = path;
+    try {
+      const session = await preparePreview(path, forceProxy);
+      if (seq !== previewSeqRef.current) return;
+      previewSessionRef.current = session.sessionId;
+      setPreview(session);
+    } catch (err) {
+      if (seq !== previewSeqRef.current) return;
+      previewPathRef.current = null;
+      setPreviewError(normalizeCutdownError(err).summary);
+    }
+  }, []);
+
   // Load a clip into the workbench
   const loadClip = useCallback(
     async (
@@ -696,8 +744,6 @@ export default function App() {
       overrideDestination?: string | null
     ) => {
       const seq = ++loadSeqRef.current;
-      previewSessionRef.current = null;
-      proxyFallbackAttemptedRef.current = false;
 
       setClipLoadError(null);
       setPlaying(false);
@@ -708,16 +754,23 @@ export default function App() {
         const probed = await probeClip(path);
         if (seq !== loadSeqRef.current) return;
 
+        // Another queue item of the same, unchanged file keeps the preview and playhead.
+        const keepPreview =
+          queueItemId !== null &&
+          previewPathRef.current === path &&
+          sameJson(mediaRef.current, probed);
+
         // Until here the open clip stays as it is, in case the new one fails.
         cancelCropSession();
-        setTimelineZoom(1);
-        setSoloAudioTrackIndex(null);
+        if (!keepPreview) {
+          dropPreview();
+          setTimelineZoom(1);
+          setSoloAudioTrackIndex(null);
+        }
         setLastExportResult(null);
         setLastExportError(null);
         setEstimate(null);
         setEstimateError(null);
-        setPreview(null);
-        setPreviewError(null);
         setEditDragging(false);
         setCropAspect("free");
         setCustomCropAspectRatio(null);
@@ -727,17 +780,26 @@ export default function App() {
 
         let nextSettings: ExportSettings;
         if (overrideSettings) {
-          setActivePreset(null);
-          baseResolutionRef.current = deriveBaseResolutionFromCropped(
-            overrideSettings.resolution,
-            overrideSettings.crop,
-            probed
-          );
           nextSettings = matchSourceFormat(
             normalizeSavedFormat(overrideSettings),
             probed,
             capabilitiesRef.current
           ).settings;
+          const match = findMatchingPreset(
+            nextSettings,
+            presetsRef.current.builtIn,
+            presetsRef.current.custom,
+            probed,
+            capabilitiesRef.current
+          );
+          setActivePreset(match && { name: match.preset.name, builtIn: match.builtIn });
+          baseResolutionRef.current = match
+            ? match.preset.settings.resolution
+            : deriveBaseResolutionFromCropped(
+                overrideSettings.resolution,
+                overrideSettings.crop,
+                probed
+              );
         } else {
           const next = newClipSettings(
             settingsRef.current,
@@ -753,8 +815,10 @@ export default function App() {
 
         savedEdits.current = nextSettings;
         setSettings(nextSettings);
-        setCurrentTime(nextSettings.trimIn);
-        setSeekVersion((v) => v + 1);
+        if (!keepPreview) {
+          setCurrentTime(nextSettings.trimIn);
+          setSeekVersion((v) => v + 1);
+        }
 
         const showOutput = (folder: string, stem: string) => {
           setOutputFolder(folder);
@@ -791,72 +855,40 @@ export default function App() {
           }
         }
 
-        // Start preview preparation
-        try {
-          const session = await preparePreview(path);
-          if (seq !== loadSeqRef.current) return;
-          previewSessionRef.current = session.sessionId;
-          setPreview(session);
-        } catch (err) {
-          if (seq !== loadSeqRef.current) return;
-          setPreviewError(normalizeCutdownError(err).summary);
-        }
+        if (!keepPreview) await loadPreview(path);
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         const norm = normalizeCutdownError(err);
         setClipLoadError(norm.summary);
       }
     },
-    [appSettings, cancelCropSession]
+    [appSettings, cancelCropSession, dropPreview, loadPreview]
   );
 
   // Automatic proxy fallback when WebView fails to decode a non-proxy stream
   const handleRequestProxyFallback = useCallback(async () => {
     if (!media || proxyFallbackAttemptedRef.current) return;
     proxyFallbackAttemptedRef.current = true;
-    const seq = loadSeqRef.current;
     setPreviewError(null);
-    try {
-      const session = await preparePreview(media.path, true);
-      if (seq !== loadSeqRef.current) return;
-      previewSessionRef.current = session.sessionId;
-      setPreview(session);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setPreviewError(normalizeCutdownError(err).summary);
-    }
-  }, [media]);
+    await loadPreview(media.path, true);
+  }, [media, loadPreview]);
 
   // Retry preview generation when initial preparePreview failed (M18)
   const handleRetryPreview = useCallback(async () => {
     if (!media) return;
-    const seq = loadSeqRef.current;
-    proxyFallbackAttemptedRef.current = false;
-    setPreview(null);
-    setPreviewError(null);
-    try {
-      const session = await preparePreview(media.path, false);
-      if (seq !== loadSeqRef.current) return;
-      previewSessionRef.current = session.sessionId;
-      setPreview(session);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setPreviewError(normalizeCutdownError(err).summary);
-    }
-  }, [media]);
+    dropPreview();
+    await loadPreview(media.path);
+  }, [media, dropPreview, loadPreview]);
 
   // Close current clip & reset workbench to clean dropzone state
   const closeClip = useCallback(() => {
     if (exporting) return;
     loadSeqRef.current += 1;
-    previewSessionRef.current = null;
-    proxyFallbackAttemptedRef.current = false;
 
     cancelCropSession();
     setEditDragging(false);
     setMedia(null);
-    setPreview(null);
-    setPreviewError(null);
+    dropPreview();
     setClipLoadError(null);
     setEstimate(null);
     setEstimateError(null);
@@ -875,7 +907,7 @@ export default function App() {
     setOutputFolder("");
     setSplitModalOpen(false);
     setSettings((prev) => withoutClipEdits(prev, baseResolutionRef.current));
-  }, [exporting, cancelCropSession]);
+  }, [exporting, cancelCropSession, dropPreview]);
 
   const handleCloseClip = useCallback(() => {
     if (hasClip) requestChange(closeClip);
@@ -1262,7 +1294,8 @@ export default function App() {
 
   const handleStartExport = useCallback(async () => {
     const fullFileName = buildOutputFileName(outputFileStem, settings.container);
-    if (!media || exporting || !fullFileName || formatError) return;
+    // The button and the menu item are disabled and say why. This is for the shortcut.
+    if (!media || exportRunningRef.current || !fullFileName || formatError) return;
     const blocker = getExportBlocker();
     if (blocker) {
       setAppError(blocker);
@@ -1298,11 +1331,12 @@ export default function App() {
       const result = await startExport(media, settings, destination, jobId);
       if (mediaRef.current === media) savedEdits.current = settings;
       setLastExportResult(result);
-      setLogContext({
+      exportLogRef.current = {
         title: fileNameFromPath(media.path),
         result,
         error: null,
-      });
+      };
+      setLogContext(exportLogRef.current);
 
       // The backend already saved the folder. Preserve settings changed during export.
       const usedFolder = folderFromPath(result.outputPath);
@@ -1315,11 +1349,12 @@ export default function App() {
       const norm = normalizeCutdownError(err);
       if (norm.kind !== "cancelled") {
         setLastExportError(norm);
-        setLogContext({
+        exportLogRef.current = {
           title: fileNameFromPath(media.path),
           result: null,
           error: norm,
-        });
+        };
+        setLogContext(exportLogRef.current);
       }
     } finally {
       setExporting(false);
@@ -1328,7 +1363,6 @@ export default function App() {
     }
   }, [
     media,
-    exporting,
     formatError,
     outputFileStem,
     outputFolder,
@@ -1918,6 +1952,17 @@ export default function App() {
     }
   };
 
+  const applyQueueChange = async (change: Promise<QueueStateEvent | null>) => {
+    try {
+      const res = await change;
+      if (!res) return;
+      setQueueItems(res.items);
+      setQueueRunning(res.running);
+    } catch (err) {
+      setAppError(normalizeCutdownError(err).summary);
+    }
+  };
+
   // The copy opens in the editor, so that its settings can be changed at once.
   const handleDuplicateQueueItem = async (id: number) => {
     try {
@@ -2229,7 +2274,10 @@ export default function App() {
       ? `${settings.resolution.custom.width}×${settings.resolution.custom.height}`
       : null;
 
-  const hasLogError = Boolean(lastExportError || logContext?.error);
+  const openExportLog = () => {
+    setLogContext(exportLogRef.current);
+    setLogOpen(true);
+  };
 
   const switchToAutomaticFfmpeg = () =>
     void handleUseAutomaticFfmpeg().catch((err) =>
@@ -2247,7 +2295,7 @@ export default function App() {
         ffmpegStatus={ffmpegStatus}
         ffmpegInstall={ffmpegInstall}
         ffmpegBlocked={ffmpegBlocked}
-        hasLogError={hasLogError}
+        hasLogError={lastExportError !== null}
         exporting={exporting}
         queueExpanded={queueExpanded}
         queueCount={queueItems.length}
@@ -2257,7 +2305,7 @@ export default function App() {
         onToggleQueue={() => setQueueExpanded((v) => !v)}
         onCloseClip={handleCloseClip}
         onOpenShortcuts={() => setShortcutsOpen(true)}
-        onOpenLog={() => setLogOpen(true)}
+        onOpenLog={openExportLog}
         onOpenSettings={openSettings}
         onOpenUpdates={openUpdates}
         onOpenFfmpegSettings={openFfmpegSettings}
@@ -2298,6 +2346,7 @@ export default function App() {
                 editingItemId={editingQueueItemId}
                 editingItemUnsaved={itemUnsaved}
                 hasActiveClip={Boolean(media)}
+                activePresetName={activePreset?.name ?? null}
                 isDragOverQueue={dragOverTarget === "queue"}
                 panelRef={queuePanelRef}
                 onClose={() => setQueueExpanded(false)}
@@ -2350,6 +2399,8 @@ export default function App() {
                     )
                 }
                 onDuplicateItem={(id) => void handleDuplicateQueueItem(id)}
+                onRetryItem={(id) => void applyQueueChange(queueRetry(id))}
+                onCancelItem={(id) => void applyQueueChange(queueCancelItem(id))}
                 onRemoveItem={(id) => {
                   if (editingQueueItemId === id) setEditingQueueItemId(null);
                   void queueRemove(id)
@@ -2483,6 +2534,7 @@ export default function App() {
           aspectRatioLocked={aspectRatioLocked}
           soloAudioTrackIndex={soloAudioTrackIndex}
           exporting={exporting}
+          exportBlocked={queueBusy ? QUEUE_RUNNING : null}
           exportProgress={exportProgress}
           lastExportResult={lastExportResult}
           lastExportError={lastExportError}
@@ -2505,7 +2557,7 @@ export default function App() {
           onAddToQueue={() => void handleAddCurrentToQueue()}
           onUpdateQueueItem={() => void handleUpdateQueueItem()}
           onRevealOutput={(p) => void revealInFolder(p)}
-          onOpenLog={() => setLogOpen(true)}
+          onOpenLog={openExportLog}
         />
       </main>
 

@@ -2,8 +2,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExportSettings, MediaInfo, QueueItemStatus, QueueItemView } from "./types/ipc";
-import { createDefaultSettings } from "./lib/format";
+import type {
+  ExportSettings,
+  MediaInfo,
+  PreviewSession,
+  QueueItemStatus,
+  QueueItemView,
+  QueueStateEvent,
+} from "./types/ipc";
+import { createDefaultSettings, createMatchSourceSettings } from "./lib/format";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -12,6 +19,11 @@ const backend = vi.hoisted(() => ({
   queueAdd: vi.fn(),
   queueUpdate: vi.fn(),
   queueStart: vi.fn(),
+  queueRetry: vi.fn(),
+  queueCancelItem: vi.fn(),
+  queueDuplicate: vi.fn(),
+  onQueueUpdated: vi.fn(),
+  startExport: vi.fn(),
   setUnsavedEdits: vi.fn(),
   probeClip: vi.fn(),
   preparePreview: vi.fn(),
@@ -52,8 +64,13 @@ const queued = (id: number, status: QueueItemStatus = "pending"): QueueItemView 
     settings: { ...createDefaultSettings(), trimIn: 20, trimOut: 30 },
   },
   fileName: "clip.mp4", durationSeconds: 10, resolutionLabel: null,
-  estimatedBytes: null, progress: null,
+  estimatedBytes: null, audioTrackCount: null, progress: null,
 });
+const withStatus = (id: number, status: QueueItemStatus) => {
+  items = items.map((v) => (v.item.id === id ? { ...v, item: { ...v.item, status } } : v));
+};
+const failure = { kind: "other", summary: "Disk full", ffmpegCommand: "ffmpeg -i", ffmpegStderr: "" } as const;
+let publish: (event: QueueStateEvent) => void;
 
 let root: Root;
 let host: HTMLElement;
@@ -95,6 +112,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   backend.queueList.mockImplementation(async () => state());
   backend.queueStart.mockResolvedValue(undefined);
+  backend.onQueueUpdated.mockImplementation(async (handler: typeof publish) => {
+    publish = handler;
+    return () => {};
+  });
   backend.setUnsavedEdits.mockResolvedValue(undefined);
   backend.probeClip.mockImplementation(async () => ({ ...media }));
   backend.preparePreview.mockRejectedValue("No preview");
@@ -224,5 +245,199 @@ describe("shortcuts", () => {
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab" })));
     expect(space(target)).toBe(false);
     expect(space(document.body)).toBe(true);
+  });
+});
+
+const presetName = () => {
+  const select = document.querySelector<HTMLSelectElement>("[aria-label='Preset']")!;
+  return select.selectedOptions[0].textContent;
+};
+
+describe("export while the queue runs", () => {
+  const setRunning = async (running: boolean) => {
+    withStatus(2, running ? "running" : "cancelled");
+    act(() => publish({ items, running }));
+    await settle();
+  };
+
+  it("disables Export with a reason, also for the shortcut", async () => {
+    await open(queued(1), queued(2));
+    expect(button("Export").disabled).toBe(false);
+    await setRunning(true);
+    expect(button("Export").disabled).toBe(true);
+    expect(button("Export").title).toBe("Wait for the queue to finish or stop it first.");
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "e", ctrlKey: true })));
+    await settle();
+    expect(backend.startExport).not.toHaveBeenCalled();
+    expect(host.querySelector("[aria-label='Dismiss']")).toBeNull();
+
+    // Stop queue ends the run before its last item has stopped.
+    act(() => publish({ items, running: false }));
+    expect(button("Export").disabled).toBe(true);
+    await setRunning(false);
+    expect(button("Export").disabled).toBe(false);
+    expect(button("Export").title).toBe("");
+  });
+
+  const failExport = async () => {
+    backend.startExport.mockRejectedValueOnce(failure);
+    await click("Export");
+    expect(host.textContent).toContain("View error log");
+  };
+
+  it("clears an old export error when the queue finishes", async () => {
+    await open(queued(1), queued(2));
+    await failExport();
+    await setRunning(true);
+    expect(host.textContent).toContain("View error log");
+    await setRunning(false);
+    expect(host.textContent).not.toContain("View error log");
+    expect(host.textContent).not.toContain("Disk full");
+  });
+
+  it.each(["Edit part2.mp4", "Close clip"])("clears an old export error on %s", async (action) => {
+    await open(queued(1), queued(2));
+    await failExport();
+    await click(action);
+    expect(host.textContent).not.toContain("View error log");
+  });
+
+  it("does not report the log of a queue item as an export error", async () => {
+    await open(queued(1), queued(2, { failed: failure }));
+    await click("Log");
+    expect(dialog()!.textContent).toContain("part2.mp4");
+    expect(host.textContent).not.toContain("View error log");
+  });
+});
+
+describe("queue rows", () => {
+  it("shows the saved file name in the row and its log", async () => {
+    const result = {
+      outputPath: "/out/part2_2.mp4", sizeBytes: 5_000_000, encoder: "libx264",
+      attempts: 1, elapsedSeconds: 3, ffmpegCommand: "", ffmpegStderr: "",
+    };
+    await open(queued(1), queued(2, { completed: result }));
+    const row = host.querySelectorAll("li")[1];
+    expect(row.textContent).toContain("part2_2.mp4");
+    expect(row.textContent).not.toContain("part2.mp4");
+    await click("Log");
+    expect(dialog()!.querySelector("p")!.textContent).toBe("part2_2.mp4");
+  });
+
+  it.each<[string, QueueItemStatus]>([
+    ["failed", { failed: failure }],
+    ["cancelled", "cancelled"],
+  ])("retries a %s item in place", async (_, status) => {
+    await open(queued(1), queued(2, status));
+    backend.queueRetry.mockImplementationOnce(async (id: number) => {
+      withStatus(id, "pending");
+      return state();
+    });
+    expect(() => button("Retry part1.mp4")).toThrow();
+    await click("Retry part2.mp4");
+    expect(backend.queueRetry).toHaveBeenCalledExactlyOnceWith(2);
+    expect(backend.queueUpdate).not.toHaveBeenCalled();
+    expect(host.querySelectorAll("li")[1].textContent).toContain("Waiting");
+    expect(() => button("Retry part2.mp4")).toThrow();
+    button("Export 2 items");
+  });
+
+  it("cancels only the running item from its row", async () => {
+    await open(queued(1), queued(2, "running"));
+    backend.queueCancelItem.mockImplementationOnce(async () => state());
+    expect(() => button("Cancel part1.mp4")).toThrow();
+    await click("Cancel part2.mp4");
+    expect(backend.queueCancelItem).toHaveBeenCalledExactlyOnceWith(2);
+  });
+
+  it("shows audio choices and which settings Add files uses", async () => {
+    await open(queued(1), { ...queued(2), audioTrackCount: 3 });
+    const rows = host.querySelectorAll("li");
+    expect(rows[0].textContent).not.toContain("track");
+    expect(rows[1].textContent).toContain("1 of 3 tracks");
+    expect(button("Add files").title).toBe('Add other clips with the preset "Everyday sharing"');
+  });
+
+  it("keeps the queue count readable on the pressed button", async () => {
+    await open(queued(1));
+    const count = () => button("Queue1").querySelector("span")!.className;
+    expect(count()).toBe("text-ink");
+    await click("Queue1");
+    expect(count()).toBe("text-ink-2");
+  });
+});
+
+describe("opening a queue item", () => {
+  it("keeps Match source, also for a clip in another format", async () => {
+    backend.probeClip.mockImplementation(async () => ({
+      ...media, container: "mov", video: { ...media.video, codec: "hevc" },
+    }));
+    const settings = { ...createMatchSourceSettings(), trimIn: 5 };
+    const view = queued(1);
+    await open({ ...view, item: { ...view.item, settings } });
+    expect(presetName()).toBe("Match source");
+    expect(unsavedRows()).toHaveLength(0);
+  });
+
+  it("still shows custom settings when no preset fits", async () => {
+    const view = queued(1);
+    const settings: ExportSettings = { ...view.item.settings, fps: { custom: { num: 24, den: 1 } } };
+    await open({ ...view, item: { ...view.item, settings } });
+    expect(presetName()).toBe("Custom settings");
+  });
+
+  const at = (id: number, trimIn: number) => {
+    const view = queued(id);
+    return { ...view, item: { ...view.item, settings: { ...view.item.settings, trimIn } } };
+  };
+  const session = (id: string) =>
+    ({
+      sessionId: id, strategy: "direct", ready: true, videoUrl: `http://preview/${id}`,
+      frameBaseUrl: "", filmstripUrl: "", audioTracks: [], durationSeconds: 60,
+    }) as unknown as PreviewSession;
+  const playhead = () => host.querySelector("[aria-label='Playhead position']")!.textContent;
+
+  it("reuses the preview and playhead for the same source", async () => {
+    backend.preparePreview.mockImplementation(async () => session("a"));
+    await open(at(1, 20), at(2, 25));
+    const video = host.querySelector("video");
+    expect(video).not.toBeNull();
+    const before = playhead();
+    await click("Edit part2.mp4");
+    expect(document.querySelector<HTMLInputElement>("[aria-label='Start time']")!.value).toContain("25");
+    expect(playhead()).toBe(before);
+
+    backend.queueDuplicate.mockImplementationOnce(async () => {
+      items = [...items, at(3, 25)];
+      return { state: state(), duplicatedItemId: 3 };
+    });
+    await click("Duplicate part2.mp4");
+    expect(host.querySelector("[aria-current]")!.textContent).toContain("part3.mp4");
+    expect(host.querySelector("video")).toBe(video);
+    expect(backend.preparePreview).toHaveBeenCalledOnce();
+  });
+
+  it("lets a preview that is still being prepared finish", async () => {
+    let finish!: (value: PreviewSession) => void;
+    backend.preparePreview.mockImplementation(() => new Promise((done) => { finish = done; }));
+    await open(at(1, 20), at(2, 25));
+    await click("Edit part2.mp4");
+    expect(backend.preparePreview).toHaveBeenCalledOnce();
+    await act(async () => finish(session("a")));
+    expect(host.querySelector("video")).not.toBeNull();
+  });
+
+  it.each<[string, () => void]>([
+    ["the file changed", () =>
+      backend.probeClip.mockImplementation(async () => ({ ...media, sizeBytes: 1 }))],
+    ["the preview failed", () => backend.preparePreview.mockResolvedValue(session("b"))],
+  ])("loads the preview again when %s", async (reason, change) => {
+    if (reason !== "the preview failed") {
+      backend.preparePreview.mockImplementation(async () => session("a"));
+    }
+    await open(at(1, 20), at(2, 25));
+    change();
+    await click("Edit part2.mp4");
+    expect(backend.preparePreview).toHaveBeenCalledTimes(2);
   });
 });

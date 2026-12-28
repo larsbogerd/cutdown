@@ -3,10 +3,16 @@ import type {
   HardwareCapabilities,
   MediaInfo,
   MenuAction,
+  Preset,
   Resolution,
 } from "../types/ipc";
 import type { PresetSelection } from "./history";
-import { createMatchSourceSettings, matchSourceFormat, normalizeSavedFormat } from "./format";
+import {
+  applyPreset,
+  createMatchSourceSettings,
+  matchSourceFormat,
+  normalizeSavedFormat,
+} from "./format";
 
 export const MATCH_SOURCE_PRESET: PresetSelection = { name: "Match source", builtIn: true };
 
@@ -67,7 +73,7 @@ export function hasUnsavedClipEdits(current: ClipEdits, saved: ClipEdits, durati
 }
 
 /** Compares plain JSON values. The backend can return keys in another order. */
-function sameJson(a: unknown, b: unknown): boolean {
+export function sameJson(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
   const left = a as Record<string, unknown>;
@@ -77,6 +83,33 @@ function sameJson(a: unknown, b: unknown): boolean {
     keys.length === Object.keys(right).length &&
     keys.every((key) => key in right && sameJson(left[key], right[key]))
   );
+}
+
+/**
+ * The preset that gives exactly these settings for this clip, so that a queue item
+ * opens with the preset it was made with. Trim and crop don't count.
+ */
+export function findMatchingPreset(
+  settings: ExportSettings,
+  builtInPresets: Preset[],
+  customPresets: Preset[],
+  media: MediaInfo,
+  capabilities: HardwareCapabilities | null
+): { preset: Preset; builtIn: boolean } | null {
+  const matches = (preset: Preset, builtIn: boolean) =>
+    sameJson(settings.audio, preset.settings.audio) &&
+    sameJson(
+      settings,
+      applyPreset(settings, preset.settings, builtIn, media, capabilities)
+    );
+  for (const [presets, builtIn] of [
+    [builtInPresets, true],
+    [customPresets, false],
+  ] as const) {
+    const preset = presets.find((candidate) => matches(candidate, builtIn));
+    if (preset) return { preset, builtIn };
+  }
+  return null;
 }
 
 /** Whether the editor differs from the settings of the queue item that is open in it. */

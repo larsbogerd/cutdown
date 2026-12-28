@@ -368,6 +368,18 @@ export async function queueDuplicate(
   };
 }
 
+/** Puts a failed or cancelled item back in line. */
+export async function queueRetry(id: number): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  return normalizeQueueState(await invoke<unknown>("queue_retry", { id }));
+}
+
+/** Cancels one running item. The queue goes on with the next. */
+export async function queueCancelItem(id: number): Promise<QueueStateEvent | null> {
+  if (!isTauriEnvironment()) return null;
+  return normalizeQueueState(await invoke<unknown>("queue_cancel_item", { id }));
+}
+
 export async function queueRemove(id: number): Promise<QueueStateEvent | null> {
   if (!isTauriEnvironment()) return null;
   const raw = await invoke<unknown>("queue_remove", { id });

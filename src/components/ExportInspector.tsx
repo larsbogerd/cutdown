@@ -92,6 +92,8 @@ interface ExportInspectorProps {
   aspectRatioLocked: boolean;
   soloAudioTrackIndex: number | null;
   exporting: boolean;
+  /** Why an export cannot start right now. */
+  exportBlocked: string | null;
   exportProgress: ExportProgress | null;
   lastExportResult: ExportResult | null;
   lastExportError: CutdownError | null;
@@ -194,6 +196,7 @@ export function ExportInspector({
   aspectRatioLocked,
   soloAudioTrackIndex,
   exporting,
+  exportBlocked,
   exportProgress,
   lastExportResult,
   lastExportError,
@@ -330,6 +333,7 @@ export function ExportInspector({
     Boolean(media) &&
     ffmpegAvailable &&
     !exporting &&
+    !exportBlocked &&
     !isRedBlocked &&
     !formatUnavailable &&
     Boolean(buildOutputFileName(outputFileStem, settings.container));
@@ -1247,6 +1251,7 @@ export function ExportInspector({
               variant="primary"
               className="flex-1 h-9!"
               disabled={!canExport}
+              title={exportBlocked ?? undefined}
               onClick={onStartExport}
             >
               Export
@@ -1275,8 +1280,15 @@ function ExportingBar({
     progress && progress.attempt > 1 && `Attempt ${progress.attempt} of 3`,
   ].filter((detail): detail is string => Boolean(detail));
 
+  // The details go above the bar, so that Cancel is level with the buttons that
+  // replace it. Below it, Change would end up under the pointer.
   return (
     <div className="space-y-1.5">
+      <div className="min-h-4.5 flex gap-3 text-ink-2">
+        {details.map((detail) => (
+          <span key={detail}>{detail}</span>
+        ))}
+      </div>
       <div className="flex items-center gap-2">
         <div
           role="progressbar"
@@ -1300,11 +1312,6 @@ function ExportingBar({
         <Button className="h-9!" onClick={onCancel}>
           Cancel
         </Button>
-      </div>
-      <div className="min-h-4.5 flex gap-3 text-ink-2">
-        {details.map((detail) => (
-          <span key={detail}>{detail}</span>
-        ))}
       </div>
     </div>
   );
