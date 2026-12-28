@@ -79,7 +79,7 @@ export function BatchQueuePanel({
     <aside
       ref={panelRef}
       aria-label="Queue"
-      className="w-76 shrink-0 mr-0.5 flex flex-col min-h-0 bg-panel max-xl:absolute max-xl:inset-y-0 max-xl:left-0 max-xl:z-30 max-xl:shadow-2xl"
+      className="w-64 xl:w-76 shrink-0 mr-0.5 flex flex-col min-h-0 bg-panel"
     >
       <div className="shrink-0 px-3 pt-1.5 pb-3 space-y-2">
         <SectionTitle

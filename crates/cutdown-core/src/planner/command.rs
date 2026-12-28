@@ -50,11 +50,14 @@ impl ExportPlan {
         let start = self.start_us;
         let end = start + self.duration_us;
         let at = (time * 1e6).round() as u64;
-        if !time.is_finite() || time < 0. || at < start || at >= end {
+        if !time.is_finite() || time < 0. || at < start || at > end {
             return Err(CutdownError::new(
                 "Move the playhead inside the export range.",
             ));
         }
+        // The sampler picks the last encoded source timestamp at or before
+        // this offset. At Out, include the final frame even for variable FPS.
+        let at = at.min(end - 1);
         let lead = if self.follows_bitrate() {
             1_750_000
         } else {

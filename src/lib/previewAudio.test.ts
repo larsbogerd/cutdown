@@ -19,6 +19,17 @@ describe("preview audio", () => {
     expect(changePreviewVolume(muted, 12)).toEqual({ level: 12, muted: false });
   });
 
+  it("restores the volume from before a drag through near-silence", () => {
+    const muted = [25, 10, 2, 1, 0].reduce(
+      (audio, level) => changePreviewVolume(audio, level, audible.level),
+      audible
+    );
+    expect(togglePreviewMute(muted)).toEqual(audible);
+    expect(togglePreviewMute(changePreviewVolume(audible, 0, 0))).toEqual({
+      level: 100, muted: false,
+    });
+  });
+
   it("restores the previous level after restarting at zero", () => {
     const data = new Map<string, string>();
     vi.stubGlobal("localStorage", {

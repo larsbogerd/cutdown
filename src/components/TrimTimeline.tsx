@@ -13,12 +13,12 @@ import {
 } from "lucide-react";
 import {
   formatClipLength,
-  formatDurationCompactClock,
   formatTimecode,
   parseTimecode,
   slideTrimRange,
   snapToFrameStart,
 } from "../lib/format";
+import { maxTimelineZoom, rulerTicks, zoomAtPosition } from "../lib/timeline";
 import { createStripLoader, type LoadedStrip, type StripWindow } from "../lib/zoomStrip";
 import { Button, IconButton } from "./controls";
 import { PreviewVolume } from "./PreviewVolume";
@@ -26,7 +26,7 @@ import { PreviewVolume } from "./PreviewVolume";
 interface TrimTimelineProps {
   previewAudio: PreviewAudio;
   onTogglePreviewMute: () => void;
-  onPreviewVolumeChange: (level: number) => void;
+  onPreviewVolumeChange: (level: number, dragStart?: number) => void;
   duration: number;
   frameDuration: number;
   currentTime: number;
@@ -60,12 +60,8 @@ const TRACK_PADDING_PX = 16;
 /** Narrower than this, the kept length no longer fits inside its bar. */
 const MIN_LABEL_WIDTH_PX = 64;
 
-/**
- * Budget for both 64px sliders, compact trim buttons, MM:SS:FFF and -4× speed.
- * Hours add 32px to the playhead and 16px to each trim field.
- */
+/** Compact spacing and speed label leave room for hours at the default width. */
 const ONE_ROW_MIN_PX = 984;
-const ONE_ROW_LONG_CLIP_MIN_PX = ONE_ROW_MIN_PX + 32 + 2 * 16;
 /** Narrower than this, two rows need shorter labels to keep the trim controls centred. */
 const FULL_LABELS_MIN_PX = 700;
 
@@ -116,6 +112,8 @@ export function TrimTimeline({
   const [zoomedStrip, setZoomedStrip] = useState<LoadedStrip | null>(null);
   const [loadingStrip, setLoadingStrip] = useState<StripWindow | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const [scrollLeft, setScrollLeft] = useState(0);
+  const maxZoom = maxTimelineZoom(duration, frameDuration);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -145,7 +143,7 @@ export function TrimTimeline({
 
   useLayoutEffect(() => finishSlide, [finishSlide, disabled, duration]);
 
-  const dragRef = useRef<DragTarget | null>(null);
+  const dragRef = useRef<{ target: DragTarget; offsetPx: number } | null>(null);
   useEffect(() => () => {
     if (dragRef.current) onEditDrag(false);
   }, [onEditDrag]);
@@ -274,6 +272,7 @@ export function TrimTimeline({
         const desiredScrollLeft = playheadX - scrollEl.clientWidth / 2;
         scrollEl.scrollLeft = Math.max(0, desiredScrollLeft);
       }
+      setScrollLeft(scrollEl.scrollLeft);
     }
     scheduleZoomedStripUpdate();
   }, [zoom, duration, scheduleZoomedStripUpdate]);
@@ -338,7 +337,7 @@ export function TrimTimeline({
             : e.deltaY;
       const clampedDelta = Math.max(-160, Math.min(160, deltaPx));
       const factor = Math.exp(-clampedDelta * 0.0045);
-      const exactNext = Math.max(1, Math.min(20, zoomRef.current * factor));
+      const exactNext = Math.max(1, Math.min(maxZoom, zoomRef.current * factor));
       const snappedExact = exactNext < 1.005 && clampedDelta > 0 ? 1 : exactNext;
       zoomRef.current = snappedExact;
 
@@ -353,12 +352,13 @@ export function TrimTimeline({
     return () => {
       scrollEl.removeEventListener("wheel", handleWheel);
     };
-  }, [disabled, duration, timeFromClientX]);
+  }, [disabled, duration, maxZoom, timeFromClientX]);
 
   const applyDragAt = (clientX: number) => {
-    const target = dragRef.current;
-    if (!target || disabled || duration <= 0) return;
-    const t = timeFromClientX(clientX);
+    const drag = dragRef.current;
+    if (!drag || disabled || duration <= 0) return;
+    const { target, offsetPx } = drag;
+    const t = timeFromClientX(clientX + offsetPx);
 
     if (target === "playhead") {
       onSeek(t);
@@ -454,9 +454,18 @@ export function TrimTimeline({
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    if (target !== "playhead") onEditDrag(true);
-    dragRef.current = target;
-    applyDragAt(e.clientX);
+    if (target === "playhead") {
+      dragRef.current = { target, offsetPx: 0 };
+      applyDragAt(e.clientX);
+    } else {
+      // The grip sits outside the trim boundary. Grabbing its centre must
+      // not move the boundary by several frames before the first drag.
+      const grip = e.currentTarget.getBoundingClientRect();
+      const edge = target === "in" ? grip.right : grip.left;
+      dragRef.current = { target, offsetPx: edge - e.clientX };
+      onEditDrag(true);
+      onSeek(target === "in" ? trimIn : trimOut);
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
@@ -471,7 +480,7 @@ export function TrimTimeline({
     } catch {
       // ignore
     }
-    if (dragRef.current !== "playhead") onEditDrag(false);
+    if (dragRef.current.target !== "playhead") onEditDrag(false);
     dragRef.current = null;
   };
 
@@ -517,40 +526,18 @@ export function TrimTimeline({
     setOutDraft(timelineTimecode(clamped));
   };
 
-  // Compute crisp time ruler ticks
-  const ticks = useMemo(() => {
-    if (duration <= 0) return [];
-    const targetTickCount = Math.max(6, Math.min(60, Math.round(10 * zoom)));
-    const rawInterval = duration / targetTickCount;
-    const niceSteps = [
-      0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800,
-    ];
-    const step =
-      niceSteps.find((s) => s >= rawInterval) ??
-      Math.ceil(rawInterval / 600) * 600;
-    const list: Array<{ time: number; leftPct: number; label: string }> = [];
-    for (let t = 0; t <= duration + 0.0001; t += step) {
-      const clampedT = Math.min(t, duration);
-      list.push({
-        time: clampedT,
-        leftPct: (clampedT / duration) * 100,
-        label:
-          step < 1
-            ? `${clampedT.toFixed(1)}s`
-            : formatDurationCompactClock(clampedT),
-      });
-    }
-    return list;
-  }, [duration, zoom]);
+  const ticks = useMemo(
+    () => rulerTicks(duration, zoom, viewportWidth, scrollLeft),
+    [duration, zoom, viewportWidth, scrollLeft]
+  );
 
   const trimDuration = Math.max(0, trimOut - trimIn);
 
-  // Measured on the timeline, because the queue and export panel take their own room.
+  // The timeline spans both the monitor and the queue.
   const isLongClip = duration >= 3600;
   const timelineWidth = viewportWidth + TRACK_PADDING_PX * 2;
-  const oneRow =
-    timelineWidth >= (isLongClip ? ONE_ROW_LONG_CLIP_MIN_PX : ONE_ROW_MIN_PX);
-  const shortLabels = oneRow || timelineWidth < FULL_LABELS_MIN_PX;
+  const oneRow = timelineWidth >= ONE_ROW_MIN_PX;
+  const shortLabels = oneRow || isLongClip || timelineWidth < FULL_LABELS_MIN_PX;
   // Equal outer columns keep the middle one on the centre line of the timeline.
   const centredRow =
     "grid grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] items-center gap-x-2";
@@ -613,7 +600,7 @@ export function TrimTimeline({
         onPointerCancel={handlePointerUp}
         onLostPointerCapture={handlePointerUp}
         style={{ left: `${pct(time)}%` }}
-        className={`absolute inset-y-0 w-3 bg-marker hover:bg-marker-hover flex items-center justify-center cursor-ew-resize z-10 ${
+        className={`absolute inset-y-0 w-3 bg-marker hover:bg-marker-hover flex items-center justify-center cursor-ew-resize z-30 ${
           which === "in" ? "-translate-x-full rounded-l" : "rounded-r"
         }`}
         title={which === "in" ? "Drag to set the start" : "Drag to set the end"}
@@ -631,7 +618,7 @@ export function TrimTimeline({
           oneRow ? "flex items-center justify-between" : "grid gap-y-2"
         }`}
       >
-        <div className={oneRow ? "flex items-center gap-3" : centredRow}>
+        <div className={oneRow ? "flex items-center gap-2" : centredRow}>
           <span
             className={`${isLongClip ? "min-w-32" : "min-w-24"} text-readout font-medium ${
               disabled ? "text-ink-3" : "text-ink"
@@ -703,7 +690,7 @@ export function TrimTimeline({
 
           <div
             className={`flex items-center gap-1 ${
-              oneRow ? "-ml-2" : "flex-row-reverse"
+              oneRow ? "-ml-1" : "flex-row-reverse"
             }`}
           >
             <PreviewVolume
@@ -714,13 +701,13 @@ export function TrimTimeline({
             />
             {shuttleRate !== 0 && (
               <span className="text-note text-ink-2 whitespace-nowrap">
-                {shuttleRate}× speed
+                {shuttleRate}×{!oneRow && " speed"}
               </span>
             )}
           </div>
         </div>
 
-        <div className={oneRow ? "flex items-center gap-3" : centredRow}>
+        <div className={oneRow ? "flex items-center gap-2" : centredRow}>
           <div
             className={`col-start-2 flex items-center gap-1.5 ${
               oneRow ? "[&_button]:px-1.5" : ""
@@ -774,12 +761,14 @@ export function TrimTimeline({
             <ZoomIn aria-hidden="true" className="w-4 h-4 text-ink-2" />
             <input
               type="range"
-              min={1}
-              max={20}
-              step={0.5}
+              min={0}
+              max={100}
               disabled={disabled}
-              value={zoom}
-              onChange={(e) => onZoomChange(Number(e.target.value))}
+              value={Math.log(zoom) / Math.log(maxZoom) * 100}
+              onChange={(e) => onZoomChange(zoomAtPosition(e.target.valueAsNumber, maxZoom))}
+              onKeyDown={(e) => {
+                if (e.key.startsWith("Arrow")) e.stopPropagation();
+              }}
               className="slider w-16"
               aria-label="Timeline zoom"
               aria-valuetext={`${zoom}×`}
@@ -790,8 +779,11 @@ export function TrimTimeline({
 
       <div
         ref={scrollRef}
-        onScroll={scheduleZoomedStripUpdate}
-        className="overflow-x-auto pt-1 pb-3 bg-stage"
+        onScroll={(e) => {
+          setScrollLeft(e.currentTarget.scrollLeft);
+          scheduleZoomedStripUpdate();
+        }}
+        className="relative overflow-x-auto pt-1 pb-3 bg-stage"
         style={{ paddingInline: TRACK_PADDING_PX }}
       >
         <div
@@ -810,13 +802,13 @@ export function TrimTimeline({
               <div
                 key={tick.time}
                 className="absolute bottom-0 h-1 w-px bg-ink-3 pointer-events-none"
-                style={{ left: `${tick.leftPct}%` }}
+                style={{ left: tick.left }}
               >
                 <span
                   className={`absolute bottom-1 text-note text-ink-3 whitespace-nowrap ${
-                    tick.leftPct <= 2
+                    tick.time === 0
                       ? "left-0"
-                      : tick.leftPct >= 98
+                      : tick.alignEnd
                         ? "right-0"
                         : "left-0 -translate-x-1/2"
                   }`}

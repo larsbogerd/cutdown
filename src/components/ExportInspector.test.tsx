@@ -330,3 +330,42 @@ describe("Preset menu", () => {
     expect(onSelectPreset).toHaveBeenLastCalledWith(preset("Mine"), false);
   });
 });
+
+describe("Remove audio", () => {
+  const clip = {
+    ...media,
+    audioTracks: [0, 1, 2].map((audioIndex) => ({
+      audioIndex, streamIndex: audioIndex + 1, displayLabel: `Track ${audioIndex + 1}`,
+      codec: "aac", channels: 2, sampleRate: 48000, bitrate: null,
+      channelLayout: null, language: null, title: null,
+    })),
+  };
+  const tracks = {
+    trackMode: "explicit" as const, audioIndices: [0, 1, 2], mixDown: false,
+    sampleRate: { custom: 44100 }, channels: { custom: 1 }, bitrateKbps: 192,
+  };
+
+  it.each([false, true])("restores tracks and format with mixDown=%s and clears Solo", (mixDown) => {
+    const onToggleSoloAudio = vi.fn();
+    mount(fit100, { media: clip, soloAudioTrackIndex: 1, onToggleSoloAudio });
+    const audio = { tracks: { ...tracks, mixDown, audioIndices: mixDown ? [0, 2] : [0, 1, 2] } };
+    act(() => update({ ...seen.settings, audio }));
+    click(button("Remove audio"));
+    expect(seen.settings.audio).toBe("mute");
+    expect(onToggleSoloAudio).toHaveBeenCalledExactlyOnceWith(1);
+    act(() => update({ ...seen.settings, trimIn: 4 }));
+    click(button("Include audio"));
+    expect(seen.settings.audio).toEqual(audio);
+    expect(seen.settings.trimIn).toBe(4);
+    expect(onToggleSoloAudio).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not restore track indices into a newly loaded clip", () => {
+    mount(fit100, { media: clip, soloAudioTrackIndex: null });
+    act(() => update({ ...seen.settings, audio: { tracks } }));
+    click(button("Remove audio"));
+    mount(fit100, { media: { ...clip, audioTracks: clip.audioTracks.slice(0, 1) } });
+    click(button("Include audio"));
+    expect(seen.settings.audio).toEqual(createDefaultSettings().audio);
+  });
+});
