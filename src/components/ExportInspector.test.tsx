@@ -3,7 +3,7 @@ import { act, useLayoutEffect, useState, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDefaultSettings } from "../lib/format";
-import { syncClipHistory, type ClipHistory } from "../lib/history";
+import { stepClipHistory, syncClipHistory, type ClipHistory } from "../lib/history";
 import { estimatedMbps, INITIAL_RATE_MEMORY, rememberRate } from "../lib/rateMemory";
 import type { ExportEstimate, ExportSettings, MediaInfo, Preset, RateControl } from "../types/ipc";
 import { ExportInspector } from "./ExportInspector";
@@ -28,6 +28,7 @@ const media = {
 const autoEstimate = {
   dimensions: { width: 1920, height: 1080 },
   fps: { num: 60, den: 1 },
+  speed: 1,
   durationSeconds: 73.7,
   encoder: "h264_videotoolbox",
   videoBps: BASE * 1e6,
@@ -401,6 +402,65 @@ describe("Saving and deleting presets", () => {
     expect(find("form [role=alert]")?.textContent).toBe("File locked.");
     await submit("Delete");
     expect(find("form")).toBeNull();
+  });
+});
+
+describe("Speed", () => {
+  const select = () => labelled<HTMLSelectElement>("Speed");
+  const custom = () => find<HTMLInputElement>("[aria-label='Custom speed']");
+  const pick = (value: string) => setValue(select(), value, "change");
+
+  it("sits below Frame rate and offers the presets", () => {
+    mount({ quality: "balanced" });
+    const labels = [...host.querySelectorAll("select")].map((s) => s.getAttribute("aria-label"));
+    expect(labels[labels.indexOf("Frame rate") + 1]).toBe("Speed");
+    expect([...select().options].map((o) => o.textContent)).toEqual([
+      "0.25×", "0.5×", "0.75×", "1× (normal)", "1.25×", "1.5×", "2×", "4×", "Custom",
+    ]);
+    expect(select().value).toBe("1");
+    expect(custom()).toBeNull();
+    pick("0.5");
+    expect(seen.settings.speed).toBe(0.5);
+    pick("1");
+    expect(seen.settings.speed).toBe(1);
+  });
+
+  it("takes a custom speed between 0.25 and 8", () => {
+    mount({ quality: "balanced" });
+    pick("custom");
+    expect(custom()!.value).toBe("1");
+    expect(seen.settings.speed).toBe(1);
+    for (const [typed, speed] of [["1,75", 1.75], ["0.1", 0.25], ["20", 8], ["2", 2]] as const) {
+      type(custom()!, typed);
+      expect(seen.settings.speed).toBe(speed);
+      expect(custom()!.value).toBe(String(speed));
+      expect(select().value).toBe("custom");
+    }
+    pick("4");
+    expect(custom()).toBeNull();
+  });
+
+  it("follows Undo, Redo and presets away from a custom speed", () => {
+    mount({ quality: "balanced" });
+    pick("custom");
+    type(custom()!, "3");
+    const history = seen.history!;
+    const undone = stepClipHistory(history, "undo")!;
+    act(() => update(undone.present.settings));
+    expect(select().value).toBe("1");
+    expect(custom()).toBeNull();
+    act(() => update(stepClipHistory(undone.history, "redo")!.present.settings));
+    expect(custom()!.value).toBe("3");
+  });
+
+  it("is named in the export details unless it is normal", () => {
+    const details = () => [...labelled("Export").querySelectorAll("span")].map((s) => s.textContent);
+    mount({ quality: "balanced" });
+    expect(details().some((text) => text?.endsWith("×"))).toBe(false);
+    pick("2");
+    const texts = details();
+    const at = texts.indexOf("2×");
+    expect(texts.slice(at - 2, at + 2)).toEqual(["1920×1080", "60 fps", "2×", "H.264"]);
   });
 });
 

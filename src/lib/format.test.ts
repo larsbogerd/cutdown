@@ -40,6 +40,7 @@ import {
   isOverSizeLimit,
   joinPath,
   KNOWN_VIDEO_EXTENSIONS,
+  effectiveSpeed,
   largeExportWarning,
   matchSourceFormat,
   normalizeTemplateAudio,
@@ -285,6 +286,7 @@ describe("Fit to size warnings", () => {
       viability: "amber",
       dimensions: { width: 1920, height: 1080 },
       fps: { num: 60, den: 1 },
+      speed: 1,
       durationSeconds: 160,
       audioBps: [128_000],
       fixes: [],
@@ -904,15 +906,35 @@ describe("labels in the export panel and queue", () => {
     }
   });
 
+  it("shows a queued speed only when it isn't normal", () => {
+    const parts = (speed: number) => describeQueueItem({
+      item: { settings: { ...createDefaultSettings(), speed } }, resolutionLabel: "1920 × 1080",
+    } as QueueItemView);
+    expect(parts(1)).toEqual(["1920×1080", "H.264", "Balanced quality"]);
+    expect(parts(2)).toEqual(["1920×1080", "2×", "H.264", "Balanced quality"]);
+    expect(parts(1 / 3)[1]).toBe("0.333×");
+  });
+
+  it("limits speeds like the planner does", () => {
+    for (const [speed, expected] of [
+      [NaN, 1], [Infinity, 1], [0, 1], [-2, 1], [1.00001, 1], [0.1, 0.25], [20, 8], [1.75, 1.75],
+    ]) {
+      expect(effectiveSpeed(speed)).toBe(expected);
+    }
+  });
+
   it("warns about large increases relative to the selected length", () => {
-    const warning = (estimatedBytes: number, durationSeconds = 300) =>
-      largeExportWarning(mockMedia, { estimatedBytes, durationSeconds } as ExportEstimate);
+    const warning = (estimatedBytes: number, durationSeconds = 300, speed = 1) =>
+      largeExportWarning(mockMedia, { estimatedBytes, durationSeconds, speed } as ExportEstimate);
     expect(warning(1_250_000_000)).toBeNull();
     expect(warning(600_000_000, 20)).toBe("About 7× the source size.");
     expect(warning(3_360_000_000)).toBe("About 3× the source size.");
+    // Both exports use 20 seconds of the source.
+    expect(warning(600_000_000, 10, 2)).toBe("About 7× the source size.");
+    expect(warning(600_000_000, 80, 0.25)).toBe("About 7× the source size.");
     expect(largeExportWarning(
       { ...mockMedia, sizeBytes: 0, bitrate: null },
-      { estimatedBytes: 2_000_000_000, durationSeconds: 100 } as ExportEstimate
+      { estimatedBytes: 2_000_000_000, durationSeconds: 100, speed: 1 } as ExportEstimate
     )).toContain("Large export");
   });
 

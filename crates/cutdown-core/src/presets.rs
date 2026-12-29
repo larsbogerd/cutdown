@@ -131,6 +131,7 @@ mod tests {
         let s = &loaded[0].settings;
         assert_eq!(s.codec, VideoCodec::Av1);
         assert!(!s.match_format);
+        assert_eq!(s.speed, 1.0);
         assert_eq!(s.codec.container(s.container), ContainerFormat::Mp4);
         assert_eq!(fs::read_to_string(&file).unwrap(), data);
         let mut edited = loaded[0].clone();
@@ -162,6 +163,7 @@ mod tests {
                 && data.contains("maxQuality")
         );
         assert_eq!(load_presets(&file).unwrap(), [p.clone()]);
+        p.settings.speed = 1.75;
         p.settings.fps = Fps::Custom(Rational {
             num: 60000,
             den: 1001,

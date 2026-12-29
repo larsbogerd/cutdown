@@ -43,12 +43,36 @@ fn add(args: &mut Vec<OsString>, items: &[&str]) {
     args.extend(items.iter().map(OsString::from));
 }
 
+/// `atempo` can't go below 0.5 and skips samples above 2, so larger changes take
+/// several stages. Empty at normal speed.
+pub(super) fn atempo_chain(speed: f64) -> Vec<String> {
+    let mut stages = vec![];
+    let mut left = speed;
+    while left > 2.0 {
+        stages.push(2.0);
+        left /= 2.0;
+    }
+    while left < 0.5 {
+        stages.push(0.5);
+        left /= 0.5;
+    }
+    let left = (left * 1e6).round() / 1e6;
+    if left != 1.0 {
+        stages.push(left);
+    }
+    stages
+        .iter()
+        .map(|tempo| format!("atempo={tempo}"))
+        .collect()
+}
+
 impl ExportPlan {
     /// Window an already budgeted export. Replanning the shorter trim would
-    /// spend the entire size target on just two seconds of video.
+    /// spend the entire size target on just two seconds of video. Also returns how far
+    /// into the window `time` is, both counted in the source.
     pub fn quality_window(mut self, time: f64) -> Result<(Self, u64)> {
         let start = self.start_us;
-        let end = start + self.duration_us;
+        let end = start + self.source_us;
         let at = (time * 1e6).round() as u64;
         if !time.is_finite() || time < 0. || at < start || at > end {
             return Err(CutdownError::new(
@@ -63,11 +87,15 @@ impl ExportPlan {
         } else {
             1_000_000
         };
+        // The sample lasts the same at any speed, so it covers more or less of the source.
+        let of_source = |us: u64| (us as f64 * self.speed).round() as u64;
+        let length = of_source(2_000_000);
         self.start_us = at
-            .saturating_sub(lead)
-            .min(end.saturating_sub(2_000_000))
+            .saturating_sub(of_source(lead))
+            .min(end.saturating_sub(length))
             .max(start);
-        self.duration_us = (end - self.start_us).min(2_000_000);
+        self.source_us = (end - self.start_us).min(length);
+        self.duration_us = at_speed(self.source_us, self.speed);
         self.audio.clear();
         let offset_us = at - self.start_us;
         Ok((self, offset_us))
@@ -262,10 +290,41 @@ impl ExportPlan {
         self.video_filters(a, true);
     }
 
-    fn video_filters(&self, a: &mut Vec<OsString>, upload: bool) -> String {
+    /// Moves the frames to their new times and picks one for every output frame.
+    /// FFmpeg's own pacing after the filters would repeat the first few frames of a
+    /// faster clip, and lose the end of a slower one.
+    fn speed_filter(&self) -> Option<String> {
+        if self.speed == 1.0 {
+            return None;
+        }
+        let speed = self.speed;
+        // The time that one source frame stays on screen.
+        let frame_us = 1e6 / self.source_fps.as_f64() / speed;
+        // Some files count time in whole frames or milliseconds, which is too coarse here.
+        let mut filter = format!("settb=1/1000000,setpts=PTS/{speed}");
+        if speed > 1.0 {
+            // At 2x and 4x, frames land exactly halfway between two output frames, and
+            // rounded timestamps would tip them either way. That makes motion uneven.
+            filter.push_str(&format!("+{:.0}", frame_us * 0.1));
+        }
+        filter.push_str(&format!(",fps={}", self.estimate.fps));
+        if speed < 1.0 {
+            // Older FFmpeg versions don't extend the last frame along with the others.
+            filter.push_str(&format!(
+                ",tpad=stop_mode=clone:stop_duration={:.0}us",
+                frame_us
+            ));
+        }
+        Some(filter)
+    }
+
+    fn video_filters(&self, a: &mut Vec<OsString>, encode: bool) -> String {
         let prores = self.codec == VideoCodec::ProRes;
         let vt = self.estimate.encoder.ends_with("_videotoolbox");
         let mut filters = Vec::new();
+        if encode {
+            filters.extend(self.speed_filter());
+        }
         if let Some(r) = self.crop {
             filters.push(format!("crop={}:{}:{}:{}", r.width, r.height, r.x, r.y));
         }
@@ -316,7 +375,7 @@ impl ExportPlan {
             "yuv420p"
         };
         filters.push(format!("setparams=range=tv:colorspace={space}:color_primaries={primaries}:color_trc={trc},format={pix}"));
-        if upload && self.device.is_some() {
+        if encode && self.device.is_some() {
             filters.push(
                 if self.preserve_hdr {
                     "format=p010le,hwupload"
@@ -362,6 +421,14 @@ impl ExportPlan {
         };
         seconds(self.duration_us.saturating_sub(delay))
     }
+    /// Lines a track up with the start, then changes its speed but not its pitch, and
+    /// makes it exactly as long as the video.
+    fn audio_filter(&self, rate: u32) -> String {
+        let mut filters = vec!["aresample=async=1:first_pts=0".to_string()];
+        filters.extend(atempo_chain(self.speed));
+        filters.push(format!("apad,atrim=duration={}", self.audio_end(rate)));
+        filters.join(",")
+    }
     fn audio_args(&self, a: &mut Vec<OsString>) {
         if self.audio.is_empty() {
             add(a, &["-an"]);
@@ -386,10 +453,7 @@ impl ExportPlan {
                     output.indices.len()
                 );
                 // The latency-compensated limiter can flush a partial audio block past -t.
-                let graph = format!(
-                    "{graph};[a]aresample=async=1:first_pts=0,apad,atrim=duration={}[trimmed]",
-                    self.audio_end(output.rate)
-                );
+                let graph = format!("{graph};[a]{}[trimmed]", self.audio_filter(output.rate));
                 add(a, &["-filter_complex", &graph, "-map", "[trimmed]"]);
             }
         }
@@ -406,16 +470,7 @@ impl ExportPlan {
                 format!(":a:{i}")
             };
             if o.indices.len() == 1 {
-                add(
-                    a,
-                    &[
-                        &format!("-filter:a:{i}"),
-                        &format!(
-                            "aresample=async=1:first_pts=0,apad,atrim=duration={}",
-                            self.audio_end(o.rate)
-                        ),
-                    ],
-                );
+                add(a, &[&format!("-filter:a:{i}"), &self.audio_filter(o.rate)]);
             }
             let bitrate = if suffix.is_empty() {
                 "-b:a".into()

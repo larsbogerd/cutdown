@@ -412,11 +412,17 @@ fn tracks(mix_down: bool) -> AudioSelection {
     }
 }
 fn spectrum(path: &Path, index: usize) -> [f64; 3] {
+    spectrum_of(path, index, 1.0)
+}
+/// Levels of the three test tones over some seconds of a track.
+fn spectrum_of(path: &Path, index: usize, seconds: f64) -> [f64; 3] {
+    let start = if seconds < 1.0 { "0.1" } else { "0.25" };
+    let count = (seconds * 48000.0).round();
     let samples = checked(ffmpeg().arg("-i").arg(path).args([
         "-ss",
-        "0.25",
+        start,
         "-t",
-        "1",
+        &seconds.to_string(),
         "-map",
         &format!("0:a:{index}"),
         "-ar",
@@ -427,7 +433,7 @@ fn spectrum(path: &Path, index: usize) -> [f64; 3] {
         "f32le",
         "-",
     ]));
-    assert_eq!(samples.len(), 48000 * 4);
+    assert_eq!(samples.len(), count as usize * 4);
     [440.0, 880.0, 660.0].map(|freq| {
         let mut x = 0.0;
         let mut y = 0.0;
@@ -437,7 +443,7 @@ fn spectrum(path: &Path, index: usize) -> [f64; 3] {
             x += sample * sin;
             y += sample * cos;
         }
-        20.0 * (x.hypot(y) / 48000.0).log10()
+        20.0 * (x.hypot(y) / count).log10()
     })
 }
 #[tokio::test]
@@ -1777,5 +1783,247 @@ async fn match_source_keeps_the_format_of_real_files() {
     }
     while let Some(done) = jobs.join_next().await {
         done.unwrap();
+    }
+}
+
+fn seconds_of(stream: &Value) -> f64 {
+    let text = stream["duration"].as_str();
+    text.unwrap().parse().unwrap()
+}
+
+/// The middle of a clip at every kind of speed, with one track, two mixed tracks and
+/// two separate ones.
+#[tokio::test]
+async fn speed_changes_the_length_but_not_the_pitch() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("speed.mkv");
+    obs(&path, false);
+    let mut jobs = tokio::task::JoinSet::new();
+    for speed in [0.25, 0.4, 0.5, 1.75, 2.0, 4.0, 8.0] {
+        for (audio, count) in [
+            (AudioSelection::default(), 1),
+            (tracks(true), 1),
+            (tracks(false), 2),
+        ] {
+            let path = path.clone();
+            let mixed = count == 1 && audio != AudioSelection::default();
+            jobs.spawn(async move {
+                let result = export(
+                    &path,
+                    ExportSettings {
+                        trim_in: 1.0,
+                        trim_out: Some(3.0),
+                        speed,
+                        audio,
+                        hardware_acceleration: false,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let seconds = 2.0 / speed;
+                let what = format!("{speed}x, {count} tracks, mixed: {mixed}");
+                verify_sdr(&result.output_path, seconds, 60.0);
+                let doc = inspect(&result.output_path);
+                let streams = doc["streams"].as_array().unwrap();
+                assert_eq!(streams.len(), count + 1, "{what}");
+                for audio in &streams[1..] {
+                    let length = seconds_of(audio);
+                    assert!((length - seconds).abs() < 0.03, "{what}: {length}");
+                }
+                // The end isn't padding: the tones reach it.
+                let levels = levels(&result.output_path);
+                let last = levels.iter().rposition(|l| l[0] > -40.0).unwrap();
+                let end = (last + 1) as f64 / 100.0;
+                assert!((end - seconds).abs() < 0.08, "{what}: silent after {end}");
+
+                let part = if seconds > 1.3 { 1.0 } else { 0.1 };
+                let [game, mic, discord] = spectrum_of(&result.output_path, 0, part);
+                assert!(game > -40.0 && discord < game - 20.0, "{what}: {game}");
+                assert_eq!(mic > -40.0, mixed, "{what}: {mic}");
+                if count == 2 {
+                    let [game, mic, _] = spectrum_of(&result.output_path, 1, part);
+                    assert!(mic > -40.0 && game < mic - 20.0, "{what}: {mic}");
+                }
+            });
+        }
+    }
+    while let Some(done) = jobs.join_next().await {
+        done.unwrap();
+    }
+}
+
+/// Every source frame is one step brighter, which tells which ones were exported.
+#[tokio::test]
+async fn speed_picks_frames_at_an_even_pace_up_to_the_end() {
+    let dir = tempdir().unwrap();
+    // Matroska rounds timestamps to milliseconds and AVI to whole frames.
+    for (extension, rate, count) in [("mkv", 60, 120), ("avi", 60, 120), ("mkv", 10, 20)] {
+        let path = dir.path().join(format!("count{rate}.{extension}"));
+        checked(
+            ffmpeg()
+                .args(["-f", "lavfi", "-i"])
+                .arg(format!("color=black:s=64x64:r={rate}:d=2"))
+                .args(["-vf", "format=yuv420p,geq=lum=16+N:cb=128:cr=128"])
+                .args(["-c:v", "ffv1"])
+                .arg(&path),
+        );
+        for (speed, fps, start) in [
+            (2.0, 60, 0.0),
+            (2.0, 60, 0.5),
+            (4.0, 30, 0.0),
+            (1.5, 60, 0.0),
+            (0.5, 60, 0.0),
+            (0.5, 30, 1.0),
+            (0.25, 60, 1.5),
+        ] {
+            let settings = ExportSettings {
+                speed,
+                trim_in: start,
+                fps: Fps::Custom(Rational { num: fps, den: 1 }),
+                codec: VideoCodec::ProRes,
+                container: ContainerFormat::Mov,
+                pro_res_profile: ProResProfile::Hq,
+                hardware_acceleration: false,
+                ..Default::default()
+            };
+            let result = export(&path, settings).await;
+            let raw = checked(ffmpeg().arg("-i").arg(&result.output_path).args([
+                "-vf",
+                "scale=1:1:flags=area,format=gray16le",
+                "-f",
+                "rawvideo",
+                "-",
+            ]));
+            // Undo the expansion from limited to full range.
+            let frames: Vec<f64> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f64::from(u16::from_le_bytes(*v)) / 65535.0 * 219.0)
+                .collect();
+            let what = format!("{extension} {rate} fps from {start} at {speed}x, {fps} fps");
+            let expected = (2.0 - start) / speed * f64::from(fps);
+            assert_eq!(frames.len(), expected as usize, "{what}");
+            let step = speed * f64::from(rate) / f64::from(fps);
+            for (i, shown) in frames.iter().enumerate() {
+                let exact = (start * f64::from(rate) + i as f64 * step).min(f64::from(count - 1));
+                assert!(
+                    (shown - exact).abs() <= 1.0_f64.max(step * 0.5) + 0.3,
+                    "{what}: frame {i} shows {shown:.2} instead of {exact}"
+                );
+            }
+            if step >= 2.0 {
+                for pair in frames.windows(2) {
+                    let moved = pair[1] - pair[0];
+                    assert!((moved - step).abs() < 0.5, "{what}: moved {moved:.2}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn speed_keeps_late_sound_and_video_in_place() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("delayed.mkv");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i", "color=s=320x180:r=30:d=4"])
+            .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=4"])
+            .args(["-itsoffset", "2", "-f", "lavfi", "-i"])
+            .arg("sine=f=1000:r=48000:d=1")
+            .args(["-map", "0", "-map", "1", "-map", "2"])
+            .args(["-c:v", "libx264", "-c:a", "aac"])
+            .arg(&path),
+    );
+    let AudioSelection::Tracks {
+        sample_rate,
+        channels,
+        ..
+    } = tracks(false)
+    else {
+        unreachable!()
+    };
+    let alone = AudioSelection::Tracks {
+        audio_indices: vec![1],
+        track_mode: AudioTrackMode::Explicit,
+        mix_down: false,
+        sample_rate,
+        channels,
+        bitrate_kbps: None,
+    };
+    for audio in [tracks(true), alone] {
+        for speed in [0.25, 0.5, 2.0, 4.0] {
+            let settings = ExportSettings {
+                speed,
+                trim_in: 1.0,
+                audio: audio.clone(),
+                ..Default::default()
+            };
+            let result = export(&path, settings).await;
+            let levels = levels(&result.output_path);
+            let heard = |&[left, _]: &[f64; 2]| left > -40.0;
+            let first = levels.iter().position(heard).unwrap() as f64 / 100.0;
+            let last = levels.iter().rposition(heard).unwrap() as f64 / 100.0 + 0.01;
+            let (from, to) = (1.0 / speed, 2.0 / speed);
+            // The source is only this exact, and slowing down stretches that too.
+            let tolerance = 0.03 / speed + 0.03;
+            assert!(
+                (first - from).abs() < tolerance && (last - to).abs() < tolerance,
+                "{speed}x: {first} to {last} instead of {from} to {to}"
+            );
+        }
+    }
+
+    for extension in ["mp4", "ts"] {
+        let path = dir.path().join(format!("late.{extension}"));
+        late_video(&path, "1");
+        let end = probe_media(paths(), &path).unwrap().clip_end();
+        for speed in [0.5, 2.0] {
+            // One pass reads the video alone, the other one also reads the audio.
+            let settings = ExportSettings {
+                speed,
+                hardware_acceleration: false,
+                ..fit(10, true)
+            };
+            let result = export(&path, settings).await;
+            verify_sdr(&result.output_path, end / speed, 30.0);
+            let frames = blueness(&result.output_path);
+            let blue = frames.iter().rev().take_while(|&&u| u > 200).count() as f64;
+            let what = format!("{extension} at {speed}x: {blue} blue frames");
+            assert!((blue - 30.0 / speed).abs() <= 1.5, "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn speed_keeps_to_size_limits_and_the_source_size() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("busy.mp4");
+    let source = busy(&path, "640x360", 4.0, 3);
+    for speed in [0.25, 0.5, 2.0, 8.0] {
+        for max_quality in [false, true] {
+            let mut settings = fit(1, max_quality);
+            settings.speed = speed;
+            let result = export(&path, settings).await;
+            assert!(result.size_bytes < 1_000_000, "{speed}x");
+            verify_sdr(&result.output_path, 4.0 / speed, 60.0);
+        }
+        for settings in [ExportSettings::default(), match_source()] {
+            let settings = ExportSettings { speed, ..settings };
+            let estimate = estimate_export(&source, &settings, caps()).unwrap();
+            let size = export(&path, settings).await.size_bytes;
+            eprintln!(
+                "{speed}x: {} -> {size} bytes, expected {}, {:?} to {:?}",
+                source.size_bytes,
+                estimate.estimated_bytes,
+                estimate.estimated_bytes_min,
+                estimate.estimated_bytes_max
+            );
+            assert!(size <= source.size_bytes);
+            if let Some(max) = estimate.estimated_bytes_max {
+                assert!((estimate.estimated_bytes_min.unwrap()..=max).contains(&size));
+            }
+        }
     }
 }

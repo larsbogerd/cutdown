@@ -30,7 +30,13 @@ pub struct ExportPlan {
     sdr_filter: Option<String>,
     full_range: bool,
     start_us: u64,
+    /// How much of the source is used. The exported length is this divided by `speed`.
+    source_us: u64,
+    /// Length of the exported file.
     duration_us: u64,
+    speed: f64,
+    /// The source's own frame rate, for `speed_filter`.
+    source_fps: Rational,
     video_start_us: u64,
     /// FFmpeg counts time from the first stream it reads, not from the file's start.
     rebases_time: bool,
@@ -160,6 +166,10 @@ impl ExportPlan {
 
 fn micros(seconds: f64) -> u64 {
     (seconds * 1e6).round() as u64
+}
+/// How long part of the source lasts at another speed.
+fn at_speed(us: u64, speed: f64) -> u64 {
+    (us as f64 / speed).round() as u64
 }
 fn geometry(media: &MediaInfo, s: &ExportSettings) -> Result<(Option<CropRect>, Dimensions)> {
     let w = media.video.crop_width & !1;
@@ -495,7 +505,7 @@ pub(crate) fn can_encode(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapab
         AudioSelection::Tracks { .. } => !m.audio_tracks.is_empty(),
     };
     let source = SourceMatch {
-        known: SourceRate::new(m).is_some(),
+        known: SourceRate::new(m, 1.0).is_some(),
         roomy: true,
     };
     (!m.video.is_hdr || hdr || caps.tone_map != ToneMapStrategy::Unavailable)
@@ -547,8 +557,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             "Choose an in point before the out point within this clip.",
         ));
     }
+    let speed = s.effective_speed();
     let start_us = micros(s.trim_in);
-    let duration_us = micros(end) - start_us;
+    let source_us = micros(end) - start_us;
+    let duration_us = at_speed(source_us, speed);
     if duration_us == 0 {
         return Err(CutdownError::new("Select a longer clip."));
     }
@@ -601,9 +613,11 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         8192 + (u128::from(overhead) * u128::from(duration_us)).div_ceil(1_000_000) as u64;
     let fixed = audio_bytes(&audio, duration_us) + u128::from(overhead_bytes);
     let remaining = u128::from(target.unwrap_or(0)).saturating_sub(1 + fixed) as u64;
-    let pixels = dimensions.width as f64 * dimensions.height as f64 * fps.as_f64();
-    let moving = moving_pixels(m, dimensions, fps);
-    let source = SourceRate::new(m);
+    let area = f64::from(dimensions.width) * f64::from(dimensions.height);
+    let all_pixels = area * fps.as_f64();
+    let pixels = area * without_repeats(fps.as_f64(), m.video.nominal_fps().as_f64(), speed);
+    let moving = moving_pixels(m, dimensions, fps, speed);
+    let source = SourceRate::new(m, speed);
     let source_cap = source
         .as_ref()
         .map(|source| source.quality_cap(pixels, fixed as f64 * 8.0 / duration));
@@ -619,6 +633,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let estimate = ExportEstimate {
         dimensions,
         fps,
+        speed,
         duration_seconds: duration,
         encoder,
         cpu_reason: cpu_reason.map(str::to_owned),
@@ -684,7 +699,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         input: m.path.clone(),
         video_index: m.video.stream_index,
         start_us,
+        source_us,
         duration_us,
+        speed,
+        source_fps: m.video.nominal_fps(),
         video_start_us: micros(m.video.start_offset_seconds),
         // The demuxers with FFmpeg's AVFMT_TS_DISCONT flag.
         rebases_time: ["mpegts", "mpeg", "ogg"].contains(&m.format.as_str()),
@@ -853,13 +871,14 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
                     .find(|&other| total(range(other).2) as f64 <= source_bytes);
                 plan.estimate
                     .notes
-                    .push(bloat_note(source, source_bytes, smaller));
+                    .push(bloat_note(m, source_bytes, smaller));
             }
         }
     } else {
-        // Bitrate modes know their rate. ProRes scales with the pixel rate.
+        // Bitrate modes know their rate. ProRes scales with the pixel rate, and
+        // spends as much on a repeated frame as on a new one.
         plan.estimate.estimated_video_bps = plan.estimate.video_bps.map_or_else(
-            || (pixels * [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize]) as u64,
+            || (all_pixels * [0.72, 1.63, 2.4, 3.54][s.pro_res_profile as usize]) as u64,
             |rate| rate.max(custom_floor),
         );
     }
@@ -875,30 +894,38 @@ fn average_fps(m: &MediaInfo) -> f64 {
 }
 /// Output pixels per second that need bitrate. Going above the source's real
 /// frame rate only repeats frames, which cost almost nothing.
-fn moving_pixels(m: &MediaInfo, d: Dimensions, fps: Rational) -> f64 {
-    f64::from(d.width) * f64::from(d.height) * fps.as_f64().min(average_fps(m))
+fn moving_pixels(m: &MediaInfo, d: Dimensions, fps: Rational, speed: f64) -> f64 {
+    f64::from(d.width) * f64::from(d.height) * fps.as_f64().min(average_fps(m) * speed)
+}
+/// The output frame rate without the frames that slow motion repeats.
+fn without_repeats(output: f64, source: f64, speed: f64) -> f64 {
+    output.min(output.max(source) * speed)
 }
 
-/// What the probe says about the source's own bitrate.
+/// What the probe says about the source's own bitrate. At another speed, the same
+/// bytes and frames cover less or more time, so every rate here changes with it.
 struct SourceRate {
     total_bps: f64,
     video_bps: f64,
     /// Displayed pixels per second at the nominal frame rate.
     pixels: f64,
+    speed: f64,
 }
 impl SourceRate {
     /// None when the bitrate is missing, or no larger than the audio alone.
-    fn new(m: &MediaInfo) -> Option<Self> {
+    fn new(m: &MediaInfo, speed: f64) -> Option<Self> {
         let total = m.bitrate?;
         let audio: u64 = m.audio_tracks.iter().filter_map(|a| a.bitrate).sum();
         let video = total.checked_sub(audio).filter(|&bps| bps > 0)?;
         let v = &m.video;
         Some(Self {
-            total_bps: total as f64,
-            video_bps: video as f64,
+            total_bps: total as f64 * speed,
+            video_bps: video as f64 * speed,
             pixels: f64::from(v.display_width)
                 * f64::from(v.display_height)
-                * v.nominal_fps().as_f64(),
+                * v.nominal_fps().as_f64()
+                * speed,
+            speed,
         })
     }
 
@@ -935,12 +962,13 @@ impl SourceRate {
         } else {
             resize
         };
-        let average = average_fps(m);
         let cadence = if fps == v.nominal_fps() {
             1.0
         } else {
-            fps.as_f64() / average
+            fps.as_f64() / average_fps(m)
         };
+        // Both rates are relative to the source at its own speed.
+        let cadence = without_repeats(cadence, 1.0, self.speed) / self.speed;
         let (mut multiple, enough_bpp) = if matches!(codec, VideoCodec::Av1 | VideoCodec::Vp9) {
             (2.0, 0.2)
         } else {
@@ -950,8 +978,10 @@ impl SourceRate {
         if v.codec == "av1" {
             multiple *= 1.5;
         }
+        // Sped up, each frame differs more from the one before it.
+        multiple *= self.speed.max(1.0);
         let matched = self.video_bps * kept * resize * cadence;
-        let pixels = moving_pixels(m, output, fps);
+        let pixels = moving_pixels(m, output, fps, self.speed);
         (matched * multiple)
             .min(matched.max(pixels * enough_bpp))
             // Hardware rate control is unreliable below this rate.
@@ -1029,7 +1059,7 @@ fn quality_range(
 }
 
 /// Only names a stop when its whole estimate stays below the source.
-fn bloat_note(source: &SourceRate, source_bytes: f64, smaller: Option<QualityStop>) -> String {
+fn bloat_note(m: &MediaInfo, source_bytes: f64, smaller: Option<QualityStop>) -> String {
     let stop = match smaller {
         Some(QualityStop::MatchSource) => "Match source, or ",
         Some(QualityStop::Balanced) => "Balanced, or ",
@@ -1045,7 +1075,7 @@ fn bloat_note(source: &SourceRate, source_bytes: f64, smaller: Option<QualitySto
     };
     format!(
         "This quality level may produce a larger file than your {:.1} Mbps source. Try {stop}Fit to size below {limit} MB to shrink it.",
-        source.total_bps / 1e6
+        m.bitrate.unwrap_or_default() as f64 / 1e6
     )
 }
 

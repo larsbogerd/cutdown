@@ -11,6 +11,7 @@
     "crop": null,
     "resolution": "matchSource",
     "fps": "matchSource",
+    "speed": 1,
     "codec": "h264",
     "container": "mp4",
     "proResProfile": "standard",

@@ -14,6 +14,7 @@ import type { CutdownError, ExportResult, QueueItemView } from "../types/ipc";
 import {
   describeQueueAudio,
   describeQueueItem,
+  effectiveSpeed,
   fileNameFromPath,
   formatEstimatedSize,
   formatSizeUnderLimit,
@@ -246,7 +247,9 @@ function QueueRow({
   const isWholeClip = settings.trimIn === 0 && settings.trimOut === null;
   const end =
     settings.trimOut ??
-    (durationSeconds !== null ? settings.trimIn + durationSeconds : null);
+    (durationSeconds !== null
+      ? settings.trimIn + durationSeconds * effectiveSpeed(settings.speed)
+      : null);
   const timing = view.sourceTiming;
   const timecode = (seconds: number) =>
     timing && formatTimecode(seconds, timing.fps, timing.duration);
