@@ -139,6 +139,18 @@ const FALLBACK_BOOTSTRAP: AppBootstrap = {
       name: "Video editing",
       settings: { ...createDefaultSettings(), codec: "proRes", container: "mov" },
     },
+    {
+      name: "Reaction GIF",
+      settings: {
+        ...createDefaultSettings(),
+        codec: "gif",
+        container: "gif",
+        resolution: { maxWidth: 480 },
+        fps: { custom: { num: 15, den: 1 } },
+        rateControl: { fitToSize: { targetMb: 10, maxQuality: false } },
+        audio: "mute",
+      },
+    },
   ],
   customPresets: [],
 };
@@ -522,6 +534,7 @@ const VIDEO_EXTENSIONS = [
   "flv",
   "wmv",
   "mxf",
+  "gif",
 ];
 
 export async function pickVideoFile(): Promise<string | null> {

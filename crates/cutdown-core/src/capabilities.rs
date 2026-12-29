@@ -61,8 +61,9 @@ pub struct HardwareCapabilities {
     pub version: String,
 }
 impl HardwareCapabilities {
+    /// GIF needs no check, because every FFmpeg build has its encoder.
     pub fn supports(&self, encoder: &str) -> bool {
-        self.encoders.contains_key(encoder)
+        encoder == "gif" || self.encoders.contains_key(encoder)
     }
     pub fn invalidate_encoder(&mut self, encoder: &str, cache_file: Option<&Path>) -> Result<()> {
         self.encoders.remove(encoder);

@@ -15,6 +15,7 @@ Trim, crop, and compress video clips locally.
 - Trim to the frame or split a clip at the playhead.
 - Preview and mix multi-track audio.
 - Set a file size limit in MB or choose a quality level.
+- Make reaction GIFs that stay under a size limit.
 - Queue multiple exports and keep the original files intact.
 
 ## Install

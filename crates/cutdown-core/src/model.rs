@@ -23,7 +23,15 @@ pub struct Dimensions {
     pub width: u32,
     pub height: u32,
 }
-pub type Resolution = MatchOr<Dimensions>;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Resolution {
+    #[default]
+    MatchSource,
+    Custom(Dimensions),
+    /// The shape of the clip or its crop, at most this wide. Never enlarges.
+    MaxWidth(u32),
+}
 pub type Fps = MatchOr<Rational>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
@@ -56,6 +64,7 @@ pub enum VideoCodec {
     Av1,
     Vp9,
     ProRes,
+    Gif,
 }
 impl VideoCodec {
     pub fn name(self) -> &'static str {
@@ -65,6 +74,7 @@ impl VideoCodec {
             Self::Av1 => "av1",
             Self::Vp9 => "vp9",
             Self::ProRes => "prores",
+            Self::Gif => "gif",
         }
     }
     pub fn software_encoder(self) -> &'static str {
@@ -74,6 +84,7 @@ impl VideoCodec {
             Self::Av1 => "libsvtav1",
             Self::Vp9 => "libvpx-vp9",
             Self::ProRes => "prores_ks",
+            Self::Gif => "gif",
         }
     }
     /// The requested container, or this codec's default if they can't be combined.
@@ -85,6 +96,7 @@ impl VideoCodec {
         match self {
             Self::ProRes => ContainerFormat::Mov,
             Self::Vp9 => ContainerFormat::Webm,
+            Self::Gif => ContainerFormat::Gif,
             Self::H264 | Self::Hevc | Self::Av1 => ContainerFormat::Mp4,
         }
     }
@@ -97,17 +109,19 @@ pub enum ContainerFormat {
     Mkv,
     Mov,
     Webm,
+    Gif,
 }
 impl ContainerFormat {
     /// Supported video codecs in picker order, preferred fallback first.
     pub fn codecs(self) -> &'static [VideoCodec] {
-        use VideoCodec::*;
+        use VideoCodec::{Av1, H264, Hevc, ProRes, Vp9};
         match self {
             Self::Mp4 => &[H264, Hevc, Av1],
             Self::Webm => &[Vp9, Av1],
             // FFmpeg's MOV muxer rejects AV1.
             Self::Mov => &[H264, Hevc, ProRes],
             Self::Mkv => &[H264, Hevc, Vp9, Av1],
+            Self::Gif => &[VideoCodec::Gif],
         }
     }
 
@@ -117,6 +131,7 @@ impl ContainerFormat {
             Self::Mkv => "mkv",
             Self::Mov => "mov",
             Self::Webm => "webm",
+            Self::Gif => "gif",
         }
     }
 }
@@ -328,6 +343,7 @@ pub struct ExportEstimate {
     pub duration_seconds: f64,
     pub encoder: String,
     pub cpu_reason: Option<String>,
+    /// None for GIF as well, which has no bitrate to set.
     pub video_bps: Option<u64>,
     /// Expected video rate behind estimated_bytes. May exceed a very low request.
     pub estimated_video_bps: u64,
@@ -335,6 +351,7 @@ pub struct ExportEstimate {
     pub max_video_bps: Option<u64>,
     pub audio_bps: Vec<u64>,
     pub overhead_bytes: u64,
+    /// Zero for GIF. Its size depends too much on the footage to predict.
     pub estimated_bytes: u64,
     /// Likely size range. Only set when quality, not bitrate, drives the export.
     pub estimated_bytes_min: Option<u64>,
@@ -370,6 +387,9 @@ pub struct ExportResult {
     pub size_bytes: u64,
     pub encoder: String,
     pub attempts: u8,
+    /// What Fit to size changed to make a GIF fit.
+    #[serde(default)]
+    pub adjustment_note: Option<String>,
     pub elapsed_seconds: f64,
     pub ffmpeg_command: String,
     pub ffmpeg_stderr: String,

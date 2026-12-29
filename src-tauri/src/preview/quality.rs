@@ -38,6 +38,11 @@ impl PreviewManager {
         tone_map: ToneMapStrategy,
     ) -> Result<QualitySample> {
         let _task = self.live_sessions.token();
+        if plan.codec() == cutdown_core::VideoCodec::Gif {
+            return Err(CutdownError::new(
+                "Preview quality isn't available for GIF.",
+            ));
+        }
         let estimate = plan.follows_bitrate();
         let (plan, offset_us) = plan.quality_window(time)?;
         let display = if plan.preserve_hdr {

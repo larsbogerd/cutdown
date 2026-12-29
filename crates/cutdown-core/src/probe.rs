@@ -203,6 +203,8 @@ fn container(path: &Path, format: &Value) -> Option<ContainerFormat> {
             _ if brand.trim_end() == "qt" => ContainerFormat::Mov,
             _ => ContainerFormat::Mp4,
         })
+    } else if family("gif") {
+        Some(ContainerFormat::Gif)
     } else {
         None
     }
@@ -262,8 +264,13 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
     };
     let (crop_width, crop_height) = rotate(w);
     let (display_width, display_height) = rotate(square_width);
-    let r = rate(&v["r_frame_rate"]);
     let avg = rate(&v["avg_frame_rate"]);
+    let codec: String = field(v, "codec_name").unwrap_or_default();
+    let mut r = rate(&v["r_frame_rate"]);
+    // GIF counts time in 1/100 s. Without an even pace, FFmpeg reports that as the rate.
+    if codec == "gif" && avg.as_f64() > 0.0 && r.as_f64() >= 100.0 {
+        r = avg;
+    }
     let color_transfer: Option<String> = field(v, "color_transfer");
     let hdr_format = match color_transfer.as_deref() {
         Some("smpte2084") => Some(HdrFormat::Pq),
@@ -273,7 +280,7 @@ pub fn parse_probe_json(path: &Path, json: &[u8]) -> Result<MediaInfo> {
     let pixel_format: String = field(v, "pix_fmt").unwrap_or_default();
     let video = VideoStream {
         stream_index: field(v, "index").unwrap_or(index),
-        codec: field(v, "codec_name").unwrap_or_default(),
+        codec,
         profile: field(v, "profile")
             .filter(|name: &String| name != "unknown")
             .or_else(|| pro_res_profile(v)),
@@ -397,6 +404,7 @@ mod tests {
             ("a.mkv", mov, "qt  ", Some(Mov)),
             ("a.ts", "mpegts", "", None),
             ("a.flv", "flv", "", None),
+            ("a.gif", "gif", "", Some(Gif)),
             ("a.mp4", "avi", "", None),
         ] {
             let format = serde_json::json!({"format_name": name, "tags": {"major_brand": brand}});

@@ -74,6 +74,11 @@ export function QualityPreview({ media, settings, time, stage, cropping, busy }:
     setError("");
   }
   if (cropping) return null;
+  if (settings.codec === "gif") return (
+    <Button disabled title="Preview quality isn't available for GIF">
+      <Contrast className="w-4 h-4 text-marker" /> Preview quality
+    </Button>
+  );
   if (!request) return (
     <Button disabled={busy} onClick={start} title={busy ? "Pause playback and finish exports first" : "Compare a short encode with the source"}>
       <Contrast className="w-4 h-4 text-marker" /> Preview quality

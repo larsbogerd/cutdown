@@ -54,6 +54,21 @@ pub fn built_in_presets() -> Vec<Preset> {
                 ..Default::default()
             },
         ),
+        (
+            "Reaction GIF",
+            ExportSettings {
+                codec: Gif,
+                container: ContainerFormat::Gif,
+                resolution: Resolution::MaxWidth(480),
+                fps: Fps::Custom(Rational { num: 15, den: 1 }),
+                rate_control: RateControl::FitToSize {
+                    target_mb: 10.0,
+                    max_quality: false,
+                },
+                audio: AudioSelection::Mute,
+                ..Default::default()
+            },
+        ),
     ]
     .into_iter()
     .map(|(name, settings)| Preset {

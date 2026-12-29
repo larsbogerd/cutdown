@@ -334,6 +334,9 @@ function QueueRow({
               Saved {formatSizeUnderLimit(completed.sizeBytes)}
             </span>
           )}
+          {completed?.adjustmentNote && (
+            <span className="block text-note text-ink-2">{completed.adjustmentNote}</span>
+          )}
           {failed && (
             <span className="flex items-start gap-1.5" title={failed.summary}>
               <CircleAlert

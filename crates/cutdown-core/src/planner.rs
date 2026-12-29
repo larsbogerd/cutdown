@@ -2,6 +2,7 @@
 //! Rate decisions use integer ratios until the final division.
 mod command;
 mod fixes;
+mod gif;
 use crate::{probe::HdrFormat, *};
 pub(crate) use command::quality_args;
 use std::{collections::HashSet, path::PathBuf};
@@ -55,6 +56,10 @@ pub struct ExportPlan {
     quality_cap: Option<u64>,
     /// Match source: the size this part of the source has itself.
     source_bytes: Option<u64>,
+    /// Only used for GIF.
+    palette: gif::Palette,
+    /// The planned size, before a GIF had to shrink to fit.
+    full_size: Dimensions,
 }
 impl ExportPlan {
     fn matches_source(&self) -> bool {
@@ -122,7 +127,7 @@ impl ExportPlan {
         if self.estimate.target_bytes.is_some() {
             self.passes = match self.codec {
                 VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Vp9 => 2,
-                VideoCodec::Av1 | VideoCodec::ProRes => 1,
+                VideoCodec::Av1 | VideoCodec::ProRes | VideoCodec::Gif => 1,
             };
             let b = self.fit_bitrate();
             if b < self.floor {
@@ -199,6 +204,18 @@ fn geometry(media: &MediaInfo, s: &ExportSettings) -> Result<(Option<CropRect>, 
                 height: 65536,
             },
         ),
+        Resolution::MaxWidth(max) => {
+            if !(2..=65536).contains(&max) {
+                return Err(CutdownError::new("Choose a valid output resolution."));
+            }
+            (
+                (f64::from(max) / width).min(1.0),
+                Dimensions {
+                    width: max,
+                    height: 65536,
+                },
+            )
+        }
         Resolution::Custom(bounds) => {
             if !(2..=65536).contains(&bounds.width) || !(2..=65536).contains(&bounds.height) {
                 return Err(CutdownError::new("Choose a valid output resolution."));
@@ -436,6 +453,9 @@ fn choose_encoder(
     source: SourceMatch,
 ) -> Result<(String, Option<&'static str>)> {
     let cpu = s.codec.software_encoder();
+    if s.codec == VideoCodec::Gif {
+        return Ok((cpu.into(), None));
+    }
     let prores = s.codec == VideoCodec::ProRes;
     let (hardware, needs_quality) = match mode {
         RateControl::Quality(QualityStop::MatchSource) => {
@@ -474,16 +494,20 @@ fn choose_encoder(
         )))
     }
 }
-/// ProRes has no other rate control than its profile.
+/// ProRes has no other rate control than its profile, and GIF has no bitrate.
 fn rate_mode(s: &ExportSettings) -> RateControl {
-    if s.codec == VideoCodec::ProRes {
-        RateControl::default()
-    } else {
-        s.rate_control
+    match (s.codec, s.rate_control) {
+        (VideoCodec::ProRes, _) | (VideoCodec::Gif, RateControl::TargetBitrate { .. }) => {
+            RateControl::default()
+        }
+        (_, rate) => rate,
     }
 }
 fn preserves_hdr(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> bool {
-    if !m.video.is_hdr || s.hdr_handling == HdrHandling::ToneMapSdr || s.codec == VideoCodec::H264 {
+    if !m.video.is_hdr
+        || s.hdr_handling == HdrHandling::ToneMapSdr
+        || matches!(s.codec, VideoCodec::H264 | VideoCodec::Gif)
+    {
         return false;
     }
     // Some static FFmpeg builds compile libvpx-vp9 without 10-bit support; avoid tagging 8-bit frames as HDR.
@@ -539,7 +563,14 @@ pub fn plan_export(
 
 fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Result<ExportPlan> {
     let (crop, dimensions) = geometry(m, s)?;
-    let fps = s.fps.resolve(m.video.nominal_fps());
+    let gif = s.codec == VideoCodec::Gif;
+    let mut fps = s.fps.resolve(m.video.nominal_fps());
+    if gif && fps.as_f64() > gif::MAX_FPS {
+        fps = Rational {
+            num: gif::MAX_FPS as u32,
+            den: 1,
+        };
+    }
     if fps.as_f64() <= 0.0 || fps.as_f64() > 1000.0 {
         return Err(CutdownError::new("Choose a valid frame rate."));
     }
@@ -602,7 +633,8 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         _ => None,
     };
     let opus = container == ContainerFormat::Webm;
-    let audio = audio_outputs(m, &s.audio, duration_us, target, opus, match_source)?;
+    let selection = if gif { &AudioSelection::Mute } else { &s.audio };
+    let audio = audio_outputs(m, selection, duration_us, target, opus, match_source)?;
     if opus && !audio.is_empty() && !caps.supports("libopus") {
         return Err(CutdownError::new(
             "This FFmpeg build can't create Opus audio, which WebM needs. Remove the audio, or choose MP4 or MKV.",
@@ -628,7 +660,7 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
             && source_cap.is_some_and(|cap| !may_outgrow(QualityStop::Balanced, cap)),
     };
     let (encoder, cpu_reason) = choose_encoder(s, caps, preserve_hdr, mode, source_match)?;
-    let device = caps.encoders[&encoder].device.clone();
+    let device = caps.encoders.get(&encoder).and_then(|e| e.device.clone());
     let bpp = target.map(|_| remaining as f64 * 8.0 / duration / moving);
     let estimate = ExportEstimate {
         dimensions,
@@ -718,7 +750,13 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
         ceiling: None,
         quality_cap: None,
         source_bytes: None,
+        palette: gif::Palette::new(mode),
+        full_size: dimensions,
     };
+    if gif {
+        gif::finish(&mut plan);
+        return Ok(plan);
+    }
     let mut custom_floor = 0;
     if target.is_some() {
         let two_pass = matches!(

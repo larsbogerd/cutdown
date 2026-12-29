@@ -50,6 +50,17 @@ impl CutdownError {
         ).classified(ErrorKind::Infeasible)
     }
 
+    pub fn gif_too_large(smallest_bytes: u64, limit_bytes: u64) -> Self {
+        let mb = |bytes: u64| bytes as f64 / 1e6;
+        Self::new(format!(
+            "The smallest GIF was {:.1} MB, over the {} MB limit. Shorten the clip, raise the speed or allow a larger file.",
+            // Rounded up, or it could read as the limit itself.
+            (mb(smallest_bytes) * 10.0).ceil() / 10.0,
+            mb(limit_bytes)
+        ))
+        .classified(ErrorKind::Infeasible)
+    }
+
     pub fn with_log(mut self, command: String, stderr: String) -> Self {
         self.ffmpeg_command = Some(command);
         self.ffmpeg_stderr = Some(stderr);

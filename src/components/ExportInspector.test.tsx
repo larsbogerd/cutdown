@@ -643,3 +643,123 @@ it("keeps Cancel level with the buttons that replace it", () => {
     expect(el.nextElementSibling).toBeNull();
   }
 });
+
+describe("GIF", () => {
+  const select = (label: string) => labelled<HTMLSelectElement>(label);
+  const pick = (label: string, value: string) => setValue(select(label), value, "change");
+  const options = (label: string) => [...select(label).options].map((o) => o.textContent);
+  const footer = () => labelled("Export").textContent!;
+  const track = { audioIndex: 0, displayLabel: "Track 1", bitrate: null };
+  const clip = {
+    ...media,
+    video: { ...media.video, isHdr: true },
+    audioTracks: [track as MediaInfo["audioTracks"][number]],
+  };
+  const gifEstimate = {
+    ...autoEstimate, encoder: "gif", videoBps: null, estimatedVideoBps: 0, estimatedBytes: 0,
+    dimensions: { width: 480, height: 270 }, fps: { num: 15, den: 1 }, targetBytes: 10_000_000,
+  } as ExportEstimate;
+  const mountGif = (props: Partial<InspectorProps> = {}, rate: RateControl = { quality: "matchSource" }) => {
+    mount(rate, { media: clip, ...props });
+    pick("File type", "gif");
+  };
+
+  it("switches to settings that suit a GIF, and back", () => {
+    mountGif();
+    expect(seen.settings).toMatchObject({
+      container: "gif", codec: "gif", matchFormat: false, resolution: { maxWidth: 480 },
+      fps: { custom: { num: 15, den: 1 } },
+      rateControl: { fitToSize: { targetMb: 10, maxQuality: false } },
+    });
+    pick("File type", "mp4");
+    expect(seen.settings).toEqual({
+      ...createDefaultSettings(), rateControl: { quality: "matchSource" },
+    });
+    expect(select("Codec").value).toBe("h264");
+  });
+
+  it("only shows controls that do something", () => {
+    mountGif();
+    for (const label of ["Codec", "Video bitrate", "Color"]) {
+      expect(find(`[aria-label="${label}"]`)).toBeNull();
+    }
+    expect(host.textContent).not.toContain("Hardware acceleration");
+    expect(host.textContent).not.toContain("Best quality, slower export");
+    expect(host.textContent).toContain("GIF has no audio");
+    expect(host.textContent).not.toContain("Track 1");
+    expect(button("Remove audio")).toBeUndefined();
+    expect(options("Common sizes").slice(1)).toEqual(["5 MB", "8 MB", "10 MB", "15 MB", "20 MB"]);
+    click(button("Quality"));
+    expect(options("Quality")).toEqual(["Compact", "Balanced", "High"]);
+    // Match source means nothing for a GIF.
+    expect(seen.settings.rateControl).toEqual({ quality: "balanced" });
+    pick("Speed", "2");
+    expect(seen.settings.speed).toBe(2);
+  });
+
+  it("offers widths with the size they give this clip", () => {
+    mountGif();
+    expect(options("Resolution")).toEqual([
+      "Match source (1920×1080)", "320 px, 320×180", "480 px, 480×270",
+      "640 px, 640×360", "720 px, 720×406", "Custom",
+    ]);
+    expect(select("Resolution").value).toBe("480");
+    pick("Resolution", "320");
+    expect(seen.settings.resolution).toEqual({ maxWidth: 320 });
+    expect(find("[aria-label='Output width']")).toBeNull();
+    const commit = vi.fn();
+    mount({ quality: "balanced" }, { media: clip, onCustomResolutionCommit: commit });
+    pick("Resolution", "custom");
+    expect(commit).toHaveBeenCalledWith(320, 180, false);
+  });
+
+  it("stops at 30 fps", () => {
+    mountGif();
+    expect(options("Frame rate")).toEqual([
+      "10 fps", "12 fps", "15 fps", "20 fps", "25 fps", "30 fps", "Custom",
+    ]);
+    expect(select("Frame rate").value).toBe("15");
+    pick("Frame rate", "custom");
+    type(labelled<HTMLInputElement>("Custom frame rate"), "50");
+    expect(seen.settings.fps).toEqual({ custom: { num: 30, den: 1 } });
+  });
+
+  it("never invents a size", () => {
+    mountGif({ estimate: gifEstimate, autoEstimate: gifEstimate });
+    expect(footer()).toContain("Up to 10 MBAuto-resizes if needed");
+    expect(footer()).toContain("480×27015 fpsGIF");
+    click(button("Quality"));
+    expect(footer()).toContain("Size varies");
+    expect(host.textContent).not.toMatch(/\b0 B|~/);
+    // The last estimate is still for the GIF when the video's own one is being made.
+    pick("File type", "mp4");
+    expect(footer()).not.toMatch(/\b0 B|~/);
+  });
+
+  it("warns about a long GIF", () => {
+    const note = "Long GIF (22 s). Tenor and GIPHY cap at 14–15 s.";
+    const estimate = { ...gifEstimate, notes: [note] };
+    mountGif({ estimate, autoEstimate: estimate });
+    expect(host.textContent).toContain(note);
+    expect(footer()).not.toContain(note);
+  });
+
+  it("says what changed to make the file fit", () => {
+    const adjustmentNote = "Scaled to 384×216, 12 fps to fit 10 MB";
+    const lastExportResult = {
+      outputPath: "/clips/clip.gif", sizeBytes: 8_600_000, elapsedSeconds: 2, adjustmentNote,
+    } as InspectorProps["lastExportResult"];
+    mountGif({ lastExportResult });
+    expect(find("[role=status]")!.textContent).toBe(`Saved 8.60 MB in 2.0s${adjustmentNote}`);
+    mountGif({
+      lastExportResult: { ...lastExportResult!, adjustmentNote: null },
+    });
+    expect(footer()).not.toContain("Scaled");
+  });
+
+  it("counts four attempts", () => {
+    const exportProgress = { percent: 75, attempt: 2, pass: 1, passes: 2 } as InspectorProps["exportProgress"];
+    mountGif({ exporting: true, exportProgress });
+    expect(footer()).toContain("Attempt 2 of 4");
+  });
+});
