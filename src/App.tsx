@@ -2548,6 +2548,7 @@ export default function App() {
             playing={playing}
             canPlay={Boolean(preview?.ready)}
             canSplit={splitInfo.valid}
+            speed={settings.speed}
             shuttleRate={shuttleRate}
             loopTrimRange={loopTrimRange}
             onTogglePlay={handleTogglePlay}

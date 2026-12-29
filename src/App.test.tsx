@@ -1202,3 +1202,26 @@ describe("Reaction GIF", () => {
     expect(unsavedRows()).toHaveLength(0);
   });
 });
+
+describe("timeline exported duration with speed", () => {
+  it("shows the exported duration and speed on the kept range bar when speed changes", async () => {
+    await open(queued(1));
+    const bar = () => host.querySelector("[aria-label='Move the kept range']")!;
+    expect(bar().textContent).toBe("00:10:00");
+
+    const speedSelect = host.querySelector<HTMLSelectElement>("[aria-label='Speed']")!;
+    act(() => {
+      speedSelect.value = "2";
+      speedSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+    expect(bar().textContent).toBe("00:05:00 (2×)");
+
+    act(() => {
+      speedSelect.value = "0.5";
+      speedSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+    expect(bar().textContent).toBe("00:20:00 (0.5×)");
+  });
+});
