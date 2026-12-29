@@ -12,6 +12,8 @@ import {
   ZoomIn,
 } from "lucide-react";
 import {
+  describeSpeed,
+  effectiveSpeed,
   formatTimecode,
   parseTimecode,
   slideTrimRange,
@@ -37,6 +39,7 @@ interface TrimTimelineProps {
   playing: boolean;
   canPlay: boolean;
   canSplit: boolean;
+  speed?: number;
   shuttleRate: number;
   loopTrimRange: boolean;
   onTogglePlay: () => void;
@@ -84,6 +87,7 @@ export function TrimTimeline({
   onTogglePreviewMute,
   onPreviewVolumeChange,
   canSplit,
+  speed = 1,
   shuttleRate,
   loopTrimRange,
   onTogglePlay,
@@ -536,6 +540,12 @@ export function TrimTimeline({
   );
 
   const trimDuration = Math.max(0, trimOut - trimIn);
+  const speedFactor = effectiveSpeed(speed);
+  const speedLabel = describeSpeed(speedFactor);
+  const exportedDuration = trimDuration / speedFactor;
+  const rangeLabel = speedLabel
+    ? `${timelineTimecode(exportedDuration)} (${speedLabel})`
+    : timelineTimecode(trimDuration);
 
   // The timeline spans both the monitor and the queue.
   const isLongClip = duration >= 3600;
@@ -548,7 +558,10 @@ export function TrimTimeline({
 
   const keptWidthPx =
     ((pct(trimOut) - pct(trimIn)) / 100) * viewportWidth * zoom;
-  const labelFits = keptWidthPx >= (isLongClip ? 92 : MIN_LABEL_WIDTH_PX);
+  const minLabelWidth =
+    (isLongClip || exportedDuration >= 3600 ? 92 : MIN_LABEL_WIDTH_PX) +
+    (speedLabel ? 44 : 0);
+  const labelFits = keptWidthPx >= minLabelWidth;
   // Beside a narrow range, put the length on whichever side has more room.
   const labelOnLeft = pct(trimOut) > 80;
 
@@ -860,7 +873,7 @@ export function TrimTimeline({
                           }`
                     }
                   >
-                    {timelineTimecode(trimDuration)}
+                    {rangeLabel}
                   </span>
                 </div>
               )}
