@@ -992,6 +992,18 @@ mod tests {
         assert_eq!(row["durationSeconds"], 2.0);
         assert_eq!(row["resolutionLabel"], "320 × 180");
         assert_eq!(row["estimatedBytes"], estimate.estimated_bytes);
+        // The row shows the length of the export, and a changed speed needs a new estimate.
+        let fast = ExportSettings {
+            speed: 2.0,
+            ..settings.clone()
+        };
+        jobs.queue.update(id, fast.clone(), None).unwrap();
+        assert!(!apply(&mut jobs));
+        let faster = estimate_export(&media, &fast, &caps).unwrap();
+        assert!(apply_estimate(&mut jobs, id, &fast, &fast, faster));
+        let snapshot = serde_json::to_value(jobs.snapshot()).unwrap();
+        assert_eq!(snapshot["items"][0]["durationSeconds"], 1.0);
+        assert_eq!(snapshot["items"][0]["item"]["settings"]["speed"], 2.0);
         jobs.queue
             .update(
                 id,

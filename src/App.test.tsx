@@ -282,6 +282,73 @@ it("detaches the open item when its edits are added as a new item", async () => 
   expect(backend.queueUpdate).not.toHaveBeenCalled();
 });
 
+describe("export speed", () => {
+  const speed = () => host.querySelector<HTMLSelectElement>("[aria-label=Speed]")!;
+  const setSpeed = async (value: string) => {
+    act(() => {
+      speed().value = value;
+      speed().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+  };
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key, ...init })));
+    await settle();
+  };
+
+  it("marks a queue item as unsaved, and Undo restores it", async () => {
+    await open(queued(1));
+    expect(presetName()).toBe("Everyday sharing");
+    await setSpeed("2");
+    expect(unsavedRows()).toHaveLength(1);
+    expect(presetName()).toBe("Custom settings");
+    await press("z", { ctrlKey: true });
+    expect(speed().value).toBe("1");
+    expect(unsavedRows()).toHaveLength(0);
+    expect(presetName()).toBe("Everyday sharing");
+    await press("z", { ctrlKey: true, shiftKey: true });
+    expect(speed().value).toBe("2");
+    expect(unsavedRows()).toHaveLength(1);
+    await click("Update in queue");
+    expect(items[0].item.settings.speed).toBe(2);
+    expect(unsavedRows()).toHaveLength(0);
+  });
+
+  it("shows the source range, exported length and speed in the queue", async () => {
+    const view = queued(1);
+    const settings = { ...view.item.settings, trimOut: null, speed: 2 };
+    await open({ ...view, item: { ...view.item, settings }, durationSeconds: 20 });
+    const row = button("Edit part1.mp4").textContent;
+    // From 20 seconds to the end of a one-minute clip.
+    expect(row).toContain("00:20:00 to 01:00:00");
+    expect(row).toContain("00:20:00");
+    expect(row).toContain("2×");
+  });
+
+  it("plays at that speed with Space, and at its own speed with L", async () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    backend.preparePreview.mockResolvedValue({
+      sessionId: "a", strategy: "direct", ready: true, videoUrl: "http://preview/a",
+      frameBaseUrl: "", filmstripUrl: "", audioTracks: [], durationSeconds: 60,
+    });
+    await open(queued(1));
+    await setSpeed("0.5");
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    const video = host.querySelector("video")!;
+    await press(" ");
+    expect(play).toHaveBeenCalled();
+    expect(video.playbackRate).toBe(0.5);
+    await press("l");
+    expect(video.playbackRate).toBe(1);
+    await press("l");
+    expect(video.playbackRate).toBe(2);
+    await press("k");
+    await press(" ");
+    expect(video.playbackRate).toBe(0.5);
+    play.mockRestore();
+  });
+});
+
 describe("shortcuts", () => {
   const space = (target: HTMLElement) => {
     const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
@@ -500,7 +567,7 @@ describe("Export estimates", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
   });
   const result = {
-    dimensions: { width: 1920, height: 1080 }, fps: { num: 60, den: 1 },
+    dimensions: { width: 1920, height: 1080 }, fps: { num: 60, den: 1 }, speed: 1,
     encoder: "libx264", durationSeconds: 10, estimatedBytes: 44_300_000,
     estimatedBytesMin: 5_000_000, estimatedBytesMax: 45_000_000,
     estimatedVideoBps: 35_440_000, viability: "green", notes: [], fixes: [],

@@ -63,6 +63,8 @@ export interface ExportSettings {
   crop: CropRect | null;
   resolution: Resolution;
   fps: Fps;
+  /** Playback speed of the export, from 0.25 to 8. 1 is normal. */
+  speed: number;
   codec: VideoCodec;
   container: ContainerFormat;
   proResProfile: ProResProfile;
@@ -94,6 +96,9 @@ export interface ViabilityFix {
 export interface ExportEstimate {
   dimensions: Dimensions;
   fps: Rational;
+  /** The speed this estimate was made for. */
+  speed: number;
+  /** Length of the exported file, so after the speed change. */
   durationSeconds: number;
   encoder: string;
   cpuReason?: string | null;

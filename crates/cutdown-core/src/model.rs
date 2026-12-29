@@ -224,6 +224,9 @@ pub struct ExportSettings {
     pub crop: Option<CropRect>,
     pub resolution: Resolution,
     pub fps: Fps,
+    /// Playback speed of the export. Read it through `effective_speed`.
+    #[serde(default = "default_speed")]
+    pub speed: f64,
     pub codec: VideoCodec,
     pub container: ContainerFormat,
     pub pro_res_profile: ProResProfile,
@@ -243,6 +246,7 @@ impl Default for ExportSettings {
             crop: None,
             resolution: Resolution::MatchSource,
             fps: Fps::MatchSource,
+            speed: default_speed(),
             codec: VideoCodec::H264,
             container: ContainerFormat::Mp4,
             pro_res_profile: ProResProfile::Standard,
@@ -253,6 +257,20 @@ impl Default for ExportSettings {
             hardware_acceleration: true,
         }
     }
+}
+impl ExportSettings {
+    /// The speed to export at: exactly 1 for normal, invalid or unnoticeably
+    /// different speeds, and within the supported range otherwise.
+    pub fn effective_speed(&self) -> f64 {
+        let speed = self.speed;
+        if !speed.is_finite() || speed <= 0.0 || (speed - 1.0).abs() <= 1e-4 {
+            return 1.0;
+        }
+        speed.clamp(0.25, 8.0)
+    }
+}
+fn default_speed() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
@@ -304,6 +322,9 @@ pub struct ViabilityFix {
 pub struct ExportEstimate {
     pub dimensions: Dimensions,
     pub fps: Rational,
+    /// The speed this estimate was made for.
+    pub speed: f64,
+    /// Length of the exported file, so after the speed change.
     pub duration_seconds: f64,
     pub encoder: String,
     pub cpu_reason: Option<String>,
@@ -323,8 +344,8 @@ pub struct ExportEstimate {
     pub viability: ViabilityLevel,
     /// Best first. Empty for exports that look sharp.
     pub fixes: Vec<ViabilityFix>,
-    /// Only set when no fix makes the export fit: the longest length that would,
-    /// in whole seconds, and the smallest limit. Both count on a fix as well.
+    /// Only set when no fix makes the export fit: the longest trim that would,
+    /// in whole seconds of the source, and the smallest limit. Both count on a fix as well.
     pub longest_fitting_seconds: Option<f64>,
     pub smallest_limit_mb: Option<u64>,
     /// A verified higher limit that needs no other settings changes.

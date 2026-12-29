@@ -88,7 +88,8 @@ impl PreviewManager {
         }
         let frames = tokio::fs::read_to_string(dir.path().join("frames")).await?;
         // A CFR conversion may skip or repeat input frames. Use the last
-        // encoded source timestamp at the playhead, or the first at trim-in.
+        // encoded source timestamp at the playhead, or the first at trim-in. These
+        // timestamps are from before any speed change.
         let (index, pts) = frames
             .lines()
             .enumerate()
@@ -159,6 +160,67 @@ mod tests {
         assert!(!current.is_cancelled());
         manager.clear_cache();
         assert!(current.is_cancelled());
+    }
+
+    /// Frames are matched by their time in the source, not in the sample.
+    #[tokio::test]
+    async fn samples_at_another_speed_compare_the_same_frame() {
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
+        let root = TempDir::new().unwrap();
+        let manager = PreviewManager::new_in(root.path()).await.unwrap();
+        let input = root.path().join("input.mkv");
+        // Every frame is one step brighter than the one before it.
+        assert!(
+            new_tokio_command(&paths.ffmpeg)
+                .args(["-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg("color=black:s=64x64:r=30:d=6")
+                .args(["-vf", "format=yuv420p,geq=lum=16+N:cb=128:cr=128"])
+                .args(["-c:v", "ffv1"])
+                .arg(&input)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let media = probe_media(&paths, &input).unwrap();
+        let mut caps = HardwareCapabilities::default();
+        caps.encoders.insert("libx264".into(), Default::default());
+        for speed in [0.25, 0.5, 2., 8.] {
+            for time in [1., 3., 5.] {
+                let settings = ExportSettings {
+                    speed,
+                    trim_in: 1.,
+                    trim_out: Some(5.),
+                    rate_control: RateControl::Quality(cutdown_core::QualityStop::NearLossless),
+                    ..Default::default()
+                };
+                let plan = plan_export(&media, &settings, &caps).unwrap();
+                let images = manager
+                    .quality_sample(&paths.ffmpeg, plan, time, caps.tone_map)
+                    .await
+                    .unwrap();
+                let mut shown = vec![];
+                for (name, url) in [("source", images.source), ("sample", images.sample)] {
+                    let file = root.path().join(format!("{name}.png"));
+                    let png = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
+                    std::fs::write(&file, png).unwrap();
+                    let gray = new_tokio_command(&paths.ffmpeg)
+                        .args(["-loglevel", "error", "-i"])
+                        .arg(&file)
+                        .args(["-vf", "scale=1:1:flags=area,format=gray"])
+                        .args(["-f", "rawvideo", "-"])
+                        .output()
+                        .await
+                        .unwrap();
+                    // Back from full to limited range, where a step is one frame.
+                    shown.push(f64::from(gray.stdout[0]) / 255. * 219.);
+                }
+                let what = format!("{speed}x at {time}: {shown:?}");
+                assert!((shown[0] - shown[1]).abs() < 1.5, "{what}");
+                // One output frame covers up to eight source frames.
+                assert!((shown[0] - time * 30.).abs() < 2. + speed, "{what}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDefaultSettings } from "../lib/format";
+import type { PreviewSession } from "../types/ipc";
 import { previewQualitySample } from "../lib/ipc";
 import { VideoMonitor } from "./VideoMonitor";
 
@@ -43,6 +44,45 @@ function mount(cropMode: boolean) {
   act(() => root.render(<VideoMonitor {...props} />));
   return props;
 }
+
+it("previews at the export speed, apart from J and L", () => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue(undefined);
+  const base = mount(false);
+  const [onStop, onTimeUpdate] = [vi.fn(), vi.fn()];
+  const show = (speed: number, shuttleRate: number, playing = true, videoUrl = "http://preview/a") => {
+    act(() => root.render(
+      <VideoMonitor
+        {...base}
+        settings={{ ...base.settings, speed }}
+        preview={{ sessionId: "a", strategy: "direct", ready: true, videoUrl, frameBaseUrl: "" } as
+          unknown as PreviewSession}
+        previewAudio={{ level: 100, muted: false }}
+        playing={playing}
+        shuttleRate={shuttleRate}
+        onStop={onStop}
+        onTimeUpdate={onTimeUpdate}
+      />
+    ));
+    return host.querySelector("video")!;
+  };
+  expect(show(2, 0).playbackRate).toBe(2);
+  expect(show(2, 0).preservesPitch).toBe(true);
+  expect(show(0.5, 0).playbackRate).toBe(0.5);
+  expect(show(20, 0).playbackRate).toBe(8);
+  expect(show(NaN, 0).playbackRate).toBe(1);
+  // L starts at normal speed, whatever the export does.
+  expect(show(2, 1).playbackRate).toBe(1);
+  expect(show(2, 4).playbackRate).toBe(4);
+  expect(show(2, 0).playbackRate).toBe(2);
+  // Loading another source resets the rate to the default one.
+  expect(show(2, 0, true, "http://preview/a?a=1").defaultPlaybackRate).toBe(2);
+  // Changing the speed doesn't touch play or pause.
+  show(2, 0, false);
+  pause.mockClear();
+  show(4, 0, false);
+  expect(pause).not.toHaveBeenCalled();
+});
 
 it.each(["Enter", "Escape"])("handles %s after keyboard selection without stealing arrow keys", (key) => {
   const props = mount(true);

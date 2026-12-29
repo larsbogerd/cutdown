@@ -30,6 +30,8 @@ import {
   cropToDisplayDimensions,
   describeFix,
   describeSizeWarning,
+  describeSpeed,
+  effectiveSpeed,
   FILE_TYPES,
   fileNameFromPath,
   fileTypeLabel,
@@ -45,6 +47,8 @@ import {
   isOverSizeLimit,
   largeExportWarning,
   matchSourceFormat,
+  MAX_SPEED,
+  MIN_SPEED,
   rationalToNumber,
   resolveSelectedAudioIndices,
   shortEncoderLabel,
@@ -148,6 +152,8 @@ const FPS_PRESETS: Array<{ id: string; label: string; rational: Rational }> = [
   { id: "23.976", label: "23.976 fps", rational: { num: 24000, den: 1001 } },
 ];
 
+const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 4];
+
 const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
   { id: "matchSource", label: "Match source" },
   { id: "low", label: "Low" },
@@ -232,6 +238,8 @@ export function ExportInspector({
   const [presetError, setPresetError] = useState<string | null>(null);
   const [presetBusy, setPresetBusy] = useState(false);
   const [customFpsSelected, setCustomFpsSelected] = useState(false);
+  /** The speed that Custom was picked for. Undo or a preset moves away from it. */
+  const [customSpeedValue, setCustomSpeedValue] = useState<number | null>(null);
   const [customSizeSelected, setCustomSizeSelected] = useState(false);
 
   // Match source stands on its own above the groups.
@@ -466,12 +474,16 @@ export function ExportInspector({
       ? "custom"
       : matchedFpsPresetId;
 
+  const speed = effectiveSpeed(settings.speed);
+  const customSpeed = customSpeedValue === speed || !SPEED_PRESETS.includes(speed);
+
   const audioCount = media?.audioTracks.length ?? 0;
   const outputSize = displayed?.dimensions ?? activeSourceDisplay;
   const outputDetails = media
     ? [
         `${outputSize.width}×${outputSize.height}`,
         formatFps(displayed?.fps ?? media.video.rFrameRate),
+        describeSpeed(settings.speed),
         codecDisplayName(settings.codec),
         audioCount > 0 &&
           (audioMuted || selectedTrackIndices.length === 0
@@ -961,6 +973,46 @@ export function ExportInspector({
                   onSettingsChange({ ...settings, fps: { custom: rational } });
                 }}
                 aria-label="Custom frame rate"
+                className="w-24 shrink-0"
+              />
+            )}
+          </Row>
+
+          <Row label="Speed">
+            <Select
+              aria-label="Speed"
+              className="flex-1"
+              value={customSpeed ? "custom" : speed}
+              onChange={(e) => {
+                if (e.target.value === "custom") {
+                  setCustomSpeedValue(speed);
+                  return;
+                }
+                setCustomSpeedValue(null);
+                onSettingsChange({ ...settings, speed: Number(e.target.value) });
+              }}
+            >
+              {SPEED_PRESETS.map((preset) => (
+                <option key={preset} value={preset}>
+                  {preset === 1 ? "1× (normal)" : `${preset}×`}
+                </option>
+              ))}
+              <option value="custom">Custom</option>
+            </Select>
+            {customSpeed && (
+              <NumberField
+                min={MIN_SPEED}
+                max={MAX_SPEED}
+                step={0.05}
+                allowDecimal
+                unit="×"
+                value={speed}
+                formatValue={(v) => String(Number(v.toFixed(3)))}
+                onCommit={(next) => {
+                  setCustomSpeedValue(next);
+                  onSettingsChange({ ...settings, speed: next });
+                }}
+                aria-label="Custom speed"
                 className="w-24 shrink-0"
               />
             )}

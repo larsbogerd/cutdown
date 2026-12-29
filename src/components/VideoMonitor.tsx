@@ -23,6 +23,7 @@ import type {
 } from "../types/ipc";
 import {
   cropToDisplayDimensions,
+  effectiveSpeed,
   getClipDuration,
   getCropBounds,
   getDisplayToCropScale,
@@ -377,15 +378,25 @@ export function VideoMonitor({
     vid.volume = previewAudio.muted ? 0 : previewAudio.level / 100;
   }, [previewAudio, activeVideoUrl, preview?.ready, media?.path]);
 
-  // Sync play/pause & shuttle playbackRate
+  // Normal playback runs at the export speed. J and L set their own.
+  const forwardRate = shuttleRate > 0 ? shuttleRate : effectiveSpeed(settings.speed);
+
+  // Apart from play and pause, so that a new speed can't resume a loading clip
+  // or move the playhead. Loading another source resets the rate.
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !preview?.ready) return;
+    vid.preservesPitch = true;
+    vid.defaultPlaybackRate = forwardRate;
+    vid.playbackRate = forwardRate;
+  }, [forwardRate, activeVideoUrl, preview?.ready]);
+
+  // Sync play/pause
   useEffect(() => {
     const vid = videoRef.current;
 
-    // Reverse shuttle is handled by rAF stepping in App; forward uses native playbackRate
-    const forwardRate = shuttleRate > 0 ? shuttleRate : 1;
-
+    // Reverse shuttle is handled by rAF stepping in App.
     if (vid && preview?.ready) {
-      vid.playbackRate = Math.max(0.25, Math.min(8, forwardRate));
       if (playing && shuttleRate >= 0) {
         setSeekStalled(false);
         void vid.play().catch(onStop);

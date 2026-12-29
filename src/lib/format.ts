@@ -146,10 +146,11 @@ export function formatEstimatedSize(bytes: number, limited: boolean): string {
 
 /** Compare against the same length of source, including for trimmed exports. */
 export function largeExportWarning(media: MediaInfo, estimate: ExportEstimate): string | null {
-  const { estimatedBytes, durationSeconds } = estimate;
+  const { estimatedBytes } = estimate;
+  const sourceSeconds = estimate.durationSeconds * estimate.speed;
   const sourceBytes = media.sizeBytes > 0 && media.durationSeconds > 0
-    ? media.sizeBytes * durationSeconds / media.durationSeconds
-    : (media.bitrate ?? 0) * durationSeconds / 8;
+    ? media.sizeBytes * sourceSeconds / media.durationSeconds
+    : (media.bitrate ?? 0) * sourceSeconds / 8;
   const growth = sourceBytes > 0 ? estimatedBytes / sourceBytes : null;
   if (growth && (growth > 5 || (estimatedBytes >= 1e9 && growth >= 2))) {
     return `About ${Math.round(growth)}× the source size.`;
@@ -224,6 +225,21 @@ export function formatFps(rational: Rational): string {
     return `${rounded} fps`;
   }
   return `${val.toFixed(2).replace(/\.?0+$/, "")} fps`;
+}
+
+export const MIN_SPEED = 0.25;
+export const MAX_SPEED = 8;
+
+/** Same as effective_speed in model.rs. */
+export function effectiveSpeed(speed: number): number {
+  if (!Number.isFinite(speed) || speed <= 0 || Math.abs(speed - 1) <= 1e-4) return 1;
+  return Math.min(MAX_SPEED, Math.max(MIN_SPEED, speed));
+}
+
+/** "2×", or null at normal speed, which needs no mention. */
+export function describeSpeed(speed: number): string | null {
+  const effective = effectiveSpeed(speed);
+  return effective === 1 ? null : `${Number(effective.toFixed(3))}×`;
 }
 
 export function formatDurationShort(sec: number): string {
@@ -1170,9 +1186,12 @@ export function describeQueueItem(view: QueueItemView): string[] {
       matchSource: "Match source",
     }[settings.rateControl.quality];
   }
-  return [dimensions, codecDisplayName(settings.codec), rate].filter(
-    (part): part is string => part !== null
-  );
+  return [
+    dimensions,
+    describeSpeed(settings.speed),
+    codecDisplayName(settings.codec),
+    rate,
+  ].filter((part): part is string => part !== null);
 }
 
 /**
@@ -1208,6 +1227,7 @@ export function createDefaultSettings(): ExportSettings {
     crop: null,
     resolution: "matchSource",
     fps: "matchSource",
+    speed: 1,
     codec: "h264",
     container: "mp4",
     proResProfile: "standard",

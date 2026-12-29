@@ -52,7 +52,8 @@ impl Candidate {
     /// Share of the bitrate that would look sharp.
     fn sharpness(&self, m: &MediaInfo) -> f64 {
         let e = &self.plan.estimate;
-        let (_, sharp) = bitrate_bounds(self.plan.codec, moving_pixels(m, e.dimensions, e.fps));
+        let moving = moving_pixels(m, e.dimensions, e.fps, e.speed);
+        let (_, sharp) = bitrate_bounds(self.plan.codec, moving);
         self.plan.budget_bitrate() as f64 / sharp
     }
 }
@@ -70,6 +71,7 @@ pub(super) fn advise(
         return plan.estimate;
     }
     let red = level == ViabilityLevel::Red;
+    let source_seconds = plan.source_us as f64 / 1e6;
     let candidates = candidates(&plan, m, s, caps, red);
     let fixes: Vec<_> = choose(&candidates, m, red)
         .into_iter()
@@ -84,7 +86,7 @@ pub(super) fn advise(
         let mut settings: Vec<_> = candidates.into_iter().map(|c| c.settings).collect();
         settings.push(s.clone());
         estimate.longest_fitting_seconds =
-            longest_fitting_seconds(m, &settings, caps, estimate.duration_seconds);
+            longest_fitting_seconds(m, &settings, caps, source_seconds);
         estimate.smallest_limit_mb = smallest_limit_mb(m, &settings, caps);
         // The smallest possible limit can require several other changes.
         // A button that changes only the limit must work on its own.
@@ -235,7 +237,7 @@ fn best_looking<'a>(mut fixes: Vec<&'a Candidate>, m: &MediaInfo) -> Vec<&'a Can
     best
 }
 
-/// Longest length in whole seconds that fits with at least one of `settings`.
+/// Longest trim in whole seconds that fits with at least one of `settings`.
 fn longest_fitting_seconds(
     m: &MediaInfo,
     settings: &[ExportSettings],

@@ -118,6 +118,7 @@ describe("findMatchingPreset", () => {
     const { builtInPresets } = await getAppBootstrap();
     const find = (settings: ExportSettings) =>
       findMatchingPreset(settings, builtInPresets, [custom], media, null);
+    expect(find({ ...createDefaultSettings(), speed: 2 })).toBeNull();
     expect(find({ ...createDefaultSettings(), audio: "mute" })).toBeNull();
     expect(find({ ...createDefaultSettings(), hardwareAcceleration: false })).toBeNull();
   });
@@ -163,6 +164,14 @@ describe("newClipSettings", () => {
       name: MATCH_SOURCE_PRESET.name,
       settings: createMatchSourceSettings(),
     });
+  });
+
+  it("resets a loose speed but keeps the one of a preset", () => {
+    const fast = { ...edited, speed: 2 };
+    const speed = (preset: Parameters<typeof newClipSettings>[2]) =>
+      newClipSettings(fast, base, preset, null, clip("mp4", "h264"), null).settings.speed;
+    expect(speed(null)).toBe(1);
+    expect(speed({ name: "Timelapse", builtIn: false })).toBe(2);
   });
 
   it("drops loose edits and matches the new clip", () => {

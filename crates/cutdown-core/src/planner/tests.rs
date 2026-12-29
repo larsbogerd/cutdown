@@ -898,6 +898,225 @@ fn quality_window_on_out_samples_the_last_included_frame() {
     }
 }
 
+#[test]
+fn atempo_stages_stay_between_half_and_double() {
+    for (speed, expected) in [
+        (0.25, "atempo=0.5,atempo=0.5"),
+        (0.4, "atempo=0.5,atempo=0.8"),
+        (0.5, "atempo=0.5"),
+        (0.75, "atempo=0.75"),
+        (1.0, ""),
+        (1.75, "atempo=1.75"),
+        (2.0, "atempo=2"),
+        (3.0, "atempo=2,atempo=1.5"),
+        (4.0, "atempo=2,atempo=2"),
+        (8.0, "atempo=2,atempo=2,atempo=2"),
+    ] {
+        assert_eq!(command::atempo_chain(speed).join(","), expected);
+    }
+    for step in 25..=800 {
+        let speed = f64::from(step) / 100.0;
+        let stages: Vec<f64> = command::atempo_chain(speed)
+            .iter()
+            .map(|stage| stage.strip_prefix("atempo=").unwrap().parse().unwrap())
+            .collect();
+        assert!(stages.iter().all(|stage| (0.5..=2.0).contains(stage)));
+        assert!((stages.iter().product::<f64>() - speed).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn invalid_speeds_are_sanitized() {
+    for (speed, expected) in [
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 1.0),
+        (0.0, 1.0),
+        (-2.0, 1.0),
+        (1.00001, 1.0),
+        (0.1, 0.25),
+        (20.0, 8.0),
+        (1.75, 1.75),
+    ] {
+        let s = ExportSettings {
+            speed,
+            trim_out: Some(10.0),
+            ..Default::default()
+        };
+        let e = estimate_export(&media(), &s, &caps()).unwrap();
+        assert_eq!(e.speed, expected);
+        assert!((e.duration_seconds - 10.0 / expected).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn speed_changes_the_output_length_and_both_filter_graphs() {
+    let plan = |speed, mix_down| {
+        let s = ExportSettings {
+            trim_in: 1.0,
+            trim_out: Some(3.0),
+            speed,
+            audio: AudioSelection::Tracks {
+                audio_indices: vec![0, 1],
+                track_mode: AudioTrackMode::Explicit,
+                mix_down,
+                sample_rate: MatchOr::MatchSource,
+                channels: MatchOr::MatchSource,
+                bitrate_kbps: None,
+            },
+            ..Default::default()
+        };
+        args(&plan_export(&media(), &s, &caps()).unwrap(), 1)
+    };
+    let normal = plan(1.0, false);
+    assert!(normal.contains("-ss 1.000000 -i /clip #1.mkv -t 2.000000 "));
+    assert!(!normal.contains("setpts") && !normal.contains("atempo"));
+
+    for mix_down in [false, true] {
+        let fast = plan(2.0, mix_down);
+        assert!(fast.contains("-ss 1.000000 -i /clip #1.mkv -t 1.000000 "));
+        assert!(fast.contains("-vf settb=1/1000000,setpts=PTS/2+833,fps=60/1,setsar=1"));
+        let audio = "aresample=async=1:first_pts=0,atempo=2,apad,atrim=duration=1.000000";
+        assert_eq!(fast.matches(audio).count(), if mix_down { 1 } else { 2 });
+
+        let slow = plan(0.25, mix_down);
+        assert!(slow.contains("-ss 1.000000 -i /clip #1.mkv -t 8.000000 "));
+        assert!(
+            slow.contains("setpts=PTS/0.25,fps=60/1,tpad=stop_mode=clone:stop_duration=66667us,")
+        );
+        assert!(slow.contains("atempo=0.5,atempo=0.5,apad,atrim=duration=8.000000"));
+    }
+}
+
+#[test]
+fn size_limits_follow_the_exported_length() {
+    let budget = |speed, codec| {
+        let s = ExportSettings {
+            speed,
+            ..settings(45.0, 50, codec)
+        };
+        let e = estimate_export(&media(), &s, &caps()).unwrap();
+        (e.video_bps.unwrap() as f64, e)
+    };
+    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Vp9] {
+        let (normal, e) = budget(1.0, codec);
+        assert_eq!(e.duration_seconds, 45.0);
+        for speed in [0.5, 2.0, 4.0] {
+            let (bps, e) = budget(speed, codec);
+            assert_eq!(e.duration_seconds, 45.0 / speed);
+            let ratio = bps / normal / speed;
+            assert!((0.97..1.05).contains(&ratio), "{codec:?} {speed}: {ratio}");
+            assert!(e.estimated_bytes < 50_000_000);
+        }
+    }
+    // A clip that is too long at normal speed can fit when it is sped up.
+    let long = settings(360.0, 10, VideoCodec::H264);
+    let blocked = estimate_export(&media(), &long, &caps()).unwrap();
+    assert_eq!(blocked.viability, ViabilityLevel::Red);
+    let fast = ExportSettings { speed: 8.0, ..long };
+    let fast = estimate_export(&media(), &fast, &caps()).unwrap();
+    assert_ne!(fast.viability, ViabilityLevel::Red);
+}
+
+#[test]
+fn longest_fitting_trim_counts_source_seconds() {
+    let trim = |speed| {
+        let s = ExportSettings {
+            speed,
+            ..settings(1200.0, 10, VideoCodec::H264)
+        };
+        let e = estimate_export(&media(), &s, &caps()).unwrap();
+        assert_eq!(e.viability, ViabilityLevel::Red, "{speed}");
+        e.longest_fitting_seconds.unwrap()
+    };
+    assert!((trim(0.5) - trim(1.0) / 2.0).abs() <= 1.0);
+}
+
+#[test]
+fn estimates_scale_with_the_exported_length() {
+    let bytes = |rate_control, codec, speed| {
+        let s = ExportSettings {
+            speed,
+            codec,
+            rate_control,
+            trim_out: Some(60.0),
+            ..Default::default()
+        };
+        let e = estimate_export(&media(), &s, &caps()).unwrap();
+        e.estimated_bytes as f64
+    };
+    let custom = RateControl::TargetBitrate { video_kbps: 8000 };
+    let quality = RateControl::Quality(QualityStop::High);
+    for (rate_control, codec, speed, expected) in [
+        (custom, VideoCodec::H264, 2.0, 0.5),
+        (custom, VideoCodec::H264, 0.5, 2.0),
+        (quality, VideoCodec::H264, 2.0, 0.5),
+        // Repeated frames are nearly free, except in ProRes.
+        (quality, VideoCodec::H264, 0.5, 1.0),
+        (quality, VideoCodec::ProRes, 2.0, 0.5),
+        (quality, VideoCodec::ProRes, 0.5, 2.0),
+    ] {
+        let ratio = bytes(rate_control, codec, speed) / bytes(rate_control, codec, 1.0);
+        let what = format!("{codec:?} {speed}: {ratio}");
+        assert!((ratio / expected - 1.0).abs() < 0.03, "{what}");
+    }
+}
+
+#[test]
+fn capped_quality_keeps_to_the_bytes_of_its_part_of_the_source() {
+    let mut m = media();
+    m.audio_tracks.clear();
+    m.bitrate = Some(3_000_000);
+    let part = 3_000_000.0 * 60.0 / 8.0;
+    for stop in [
+        QualityStop::Low,
+        QualityStop::Balanced,
+        QualityStop::MatchSource,
+    ] {
+        for speed in [0.25, 0.5, 1.0, 2.0, 8.0] {
+            let s = ExportSettings {
+                speed,
+                trim_out: Some(60.0),
+                rate_control: RateControl::Quality(stop),
+                hardware_acceleration: false,
+                ..Default::default()
+            };
+            let e = estimate_export(&m, &s, &caps()).unwrap();
+            let max = e.estimated_bytes_max.unwrap() as f64;
+            assert!(max <= part, "{stop:?} at {speed}: {max} of {part}");
+        }
+    }
+}
+
+#[test]
+fn preview_window_covers_two_output_seconds_at_any_speed() {
+    for (speed, start, source, offset) in [
+        (2.0, 2_500_000, 4_000_000, 3_500_000),
+        (0.5, 5_125_000, 1_000_000, 875_000),
+    ] {
+        let s = ExportSettings {
+            speed,
+            trim_in: 2.0,
+            hardware_acceleration: false,
+            ..settings(12.0, 5, VideoCodec::H264)
+        };
+        let plan = plan_export(&media(), &s, &caps()).unwrap();
+        let (window, offset_us) = plan.clone().quality_window(6.0).unwrap();
+        assert_eq!(window.estimate.video_bps, plan.estimate.video_bps);
+        assert_eq!(
+            (
+                window.start_us,
+                window.source_us,
+                window.duration_us,
+                offset_us
+            ),
+            (start, source, 2_000_000, offset)
+        );
+        let (last, offset_us) = plan.quality_window(12.0).unwrap();
+        assert_eq!(last.start_us + last.source_us, 12_000_000);
+        assert_eq!(offset_us, last.source_us - 1);
+    }
+}
+
 fn webm(codec: VideoCodec, rate_control: RateControl) -> ExportSettings {
     ExportSettings {
         codec,
