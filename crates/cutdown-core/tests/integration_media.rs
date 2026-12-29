@@ -2027,3 +2027,296 @@ async fn speed_keeps_to_size_limits_and_the_source_size() {
         }
     }
 }
+
+fn reaction_gif() -> ExportSettings {
+    let presets = presets::built_in_presets();
+    let preset = presets.into_iter().find(|p| p.name == "Reaction GIF");
+    preset.unwrap().settings
+}
+fn gif_fit(target_mb: f64) -> ExportSettings {
+    ExportSettings {
+        rate_control: RateControl::FitToSize {
+            target_mb,
+            max_quality: false,
+        },
+        ..reaction_gif()
+    }
+}
+fn verify_gif(path: &Path, size: (u32, u32), seconds: f64, fps: f64) {
+    assert_eq!(path.extension().unwrap(), "gif");
+    checked(ffmpeg().arg("-i").arg(path).args(["-f", "null", "-"]));
+    let data = fs::read(path).unwrap();
+    assert!(data.starts_with(b"GIF89a"));
+    // The loop count follows the extension's name. Zero repeats forever.
+    let name = b"NETSCAPE2.0\x03\x01\x00\x00";
+    assert!(data.windows(name.len()).any(|w| w == name));
+
+    let doc = inspect(path);
+    let streams = doc["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 1, "a GIF has no audio");
+    let frames: f64 = streams[0]["nb_read_frames"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((frames - seconds * fps).abs() <= 1.0, "{frames} frames");
+
+    let media = probe_media(paths(), path).unwrap();
+    assert_eq!(media.container, Some(ContainerFormat::Gif));
+    assert_eq!(media.video.codec, "gif");
+    let v = &media.video;
+    assert_eq!((v.display_width, v.display_height), size);
+    assert!((media.duration_seconds - seconds).abs() <= 1.0 / fps + 0.01);
+    assert!((v.nominal_fps().as_f64() - fps).abs() < 0.01);
+}
+
+#[tokio::test]
+async fn gif_uses_two_passes_and_loops_forever() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    for (stop, dither) in [
+        (QualityStop::Low, "bayer:bayer_scale=4"),
+        (QualityStop::Balanced, "bayer:bayer_scale=3"),
+        (QualityStop::High, "sierra2_4a"),
+    ] {
+        let settings = ExportSettings {
+            trim_in: 0.52,
+            trim_out: Some(2.5),
+            rate_control: RateControl::Quality(stop),
+            // The sound of the clip is left out on its own.
+            audio: tracks(false),
+            ..reaction_gif()
+        };
+        let result = export(&path, settings).await;
+        verify_gif(&result.output_path, (480, 270), 1.98, 15.0);
+        assert_eq!(result.encoder, "gif");
+        assert_eq!((result.attempts, result.adjustment_note), (1, None));
+        assert!(result.ffmpeg_command.contains("palettegen"));
+        assert!(result.ffmpeg_command.contains(&format!("dither={dither}")));
+        assert!(result.ffmpeg_stderr.is_empty(), "{}", result.ffmpeg_stderr);
+    }
+    // One source frame, at the very end of the file.
+    let last = ExportSettings {
+        trim_in: 239.0 / 60.0,
+        ..reaction_gif()
+    };
+    let result = export(&path, last).await;
+    assert_eq!(
+        inspect(&result.output_path)["streams"][0]["nb_read_frames"],
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn gif_keeps_small_clips_and_odd_rates_as_they_are() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("small.mp4");
+    busy(&path, "320x240", 2.0, 2);
+    let result = export(&path, reaction_gif()).await;
+    verify_gif(&result.output_path, (320, 240), 2.0, 15.0);
+    for (num, den) in [(12, 1), (25, 1), (30, 1), (24000, 1001)] {
+        let settings = ExportSettings {
+            fps: Fps::Custom(Rational { num, den }),
+            ..reaction_gif()
+        };
+        let result = export(&path, settings).await;
+        let fps = f64::from(num) / f64::from(den);
+        verify_gif(&result.output_path, (320, 240), 2.0, fps);
+    }
+}
+
+#[tokio::test]
+async fn gif_keeps_its_colors_and_converts_hdr() {
+    let dir = tempdir().unwrap();
+    let sdr = dir.path().join("sdr.mp4");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i", "color=0x3080c0:s=320x180:r=30:d=1"])
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+            .args(["-color_trc", "bt709", "-color_range", "tv"])
+            .arg(&sdr),
+    );
+    let first_pixel = |path: &Path| {
+        let raw = checked(ffmpeg().arg("-i").arg(path).args([
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ]));
+        [raw[0], raw[1], raw[2]]
+    };
+    let result = export(&sdr, reaction_gif()).await;
+    let shown = first_pixel(&result.output_path);
+    for (shown, expected) in shown.into_iter().zip([0x30_u8, 0x80, 0xc0]) {
+        assert!(shown.abs_diff(expected) <= 4, "{shown} is not {expected}");
+    }
+
+    let hdr = dir.path().join("hdr.mkv");
+    checked(ffmpeg().args(["-f","lavfi","-i","nullsrc=s=640x360:r=24:d=1,format=yuv420p10le,geq=lum='64+659*X/639':cb=512:cr=512,setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084",
+        "-c:v","libx265","-preset","ultrafast","-x265-params","log-level=error","-pix_fmt","yuv420p10le","-colorspace","bt2020nc","-color_primaries","bt2020","-color_trc","smpte2084","-color_range","tv"]).arg(&hdr));
+    assert!(probe_media(paths(), &hdr).unwrap().video.is_hdr);
+    let result = export(&hdr, reaction_gif()).await;
+    verify_gif(&result.output_path, (480, 270), 1.0, 15.0);
+    assert!(
+        !probe_media(paths(), &result.output_path)
+            .unwrap()
+            .video
+            .is_hdr
+    );
+    // The same tone mapping as for any other SDR export of this clip.
+    let video = export(&hdr, ExportSettings::default()).await;
+    let (gif, video) = (luma(&result.output_path), luma(&video.output_path));
+    for (gif, video) in gif.into_iter().zip(video) {
+        assert!((gif - video).abs() < 5.0, "{gif} instead of {video}");
+    }
+}
+
+#[tokio::test]
+async fn gif_shrinks_until_it_fits_and_says_how() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("busy.mkv");
+    checked(
+        ffmpeg()
+            .args(["-f", "lavfi", "-i"])
+            .arg("testsrc2=s=640x360:r=30:d=3,noise=alls=12:allf=t+u:all_seed=3")
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "12"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&path),
+    );
+    let media = probe_media(paths(), &path).unwrap();
+    for target in [3.0, 1.0, 0.5] {
+        let plan = plan_export(&media, &gif_fit(target), caps()).unwrap();
+        let mut events: Vec<ExportProgress> = vec![];
+        let result = run_export(
+            paths(),
+            &plan,
+            &dir.path().join(format!("{target}")),
+            caps(),
+            &CancellationToken::new(),
+            |event| events.push(event),
+        )
+        .await
+        .unwrap();
+        let note = result.adjustment_note.as_deref().unwrap();
+        eprintln!(
+            "{target} MB: {} bytes in {} attempts. {note}",
+            result.size_bytes, result.attempts
+        );
+        assert!((2..=4).contains(&result.attempts));
+        assert!(result.size_bytes as f64 <= target * 1e6);
+        assert!(result.size_bytes as f64 > target * 0.3e6, "wasted space");
+        assert!(note.ends_with(&format!(" to fit {target} MB")));
+        let output = probe_media(paths(), &result.output_path).unwrap();
+        assert!(output.video.display_width >= 240);
+        let v = &output.video;
+        verify_gif(
+            &result.output_path,
+            (v.display_width, v.display_height),
+            3.0,
+            v.nominal_fps().as_f64(),
+        );
+        if v.display_width < 480 {
+            let size = format!("Scaled to {}×{}", v.display_width, v.display_height);
+            assert!(note.starts_with(&size), "{note}");
+        }
+        assert!(events.windows(2).all(|w| w[0].percent <= w[1].percent));
+        assert_eq!(events.last().unwrap().percent, 100.0);
+    }
+
+    let before = fs::read_dir(dir.path()).unwrap().count();
+    let plan = plan_export(&media, &gif_fit(0.1), caps()).unwrap();
+    let token = CancellationToken::new();
+    let run = |token| {
+        let destination = dir.path().join("never");
+        let plan = &plan;
+        async move {
+            run_export(paths(), plan, &destination, caps(), token, |event| {
+                // Between two attempts, when the first one turned out too large.
+                if event.attempt == 2 {
+                    token.cancel();
+                }
+            })
+            .await
+            .unwrap_err()
+        }
+    };
+    assert_eq!(run(&token).await.kind, ErrorKind::Cancelled);
+    let error = run_export(
+        paths(),
+        &plan,
+        &dir.path().join("never"),
+        caps(),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Infeasible);
+    assert!(error.summary.starts_with("The smallest GIF was "));
+    assert!(error.summary.contains("over the 0.1 MB limit"), "{error}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), before);
+}
+
+#[tokio::test]
+async fn gif_plays_at_another_speed() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    for (speed, crop, size) in [
+        (2.0, None, (480, 270)),
+        (
+            0.5,
+            Some(CropRect {
+                x: 10,
+                y: 10,
+                width: 200,
+                height: 300,
+            }),
+            (200, 300),
+        ),
+    ] {
+        let settings = ExportSettings {
+            trim_in: 1.0,
+            trim_out: Some(3.0),
+            speed,
+            crop,
+            ..reaction_gif()
+        };
+        let result = export(&path, settings).await;
+        verify_gif(&result.output_path, size, 2.0 / speed, 15.0);
+    }
+}
+
+#[tokio::test]
+async fn an_exported_gif_opens_and_exports_again() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input.mkv");
+    obs(&path, false);
+    let first = export(&path, reaction_gif()).await.output_path;
+    let media = probe_media(paths(), &first).unwrap();
+    assert!(media.audio_tracks.is_empty() && !media.video.is_hdr);
+    let settings = ExportSettings {
+        trim_in: 1.0,
+        trim_out: Some(3.0),
+        ..match_source()
+    };
+    let (matched, note) = match_source_format(&media, &settings, caps());
+    assert_eq!(
+        (matched.container, matched.codec, note),
+        (ContainerFormat::Gif, VideoCodec::Gif, None)
+    );
+    let again = export(&first, settings.clone()).await;
+    verify_gif(&again.output_path, (480, 270), 2.0, 15.0);
+    let video = ExportSettings {
+        match_format: false,
+        ..settings
+    };
+    let result = export(&first, video).await;
+    verify_sdr(&result.output_path, 2.0, 15.0);
+}

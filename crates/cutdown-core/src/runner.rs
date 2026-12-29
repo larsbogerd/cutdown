@@ -10,7 +10,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 pub use tokio_util::sync::CancellationToken;
@@ -49,7 +49,7 @@ impl StderrTail {
 
 fn output_extension(path: &Path, extension: &str) -> PathBuf {
     const VIDEO: &[&str] = &[
-        "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "m2ts", "flv", "wmv", "mxf",
+        "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "m2ts", "flv", "wmv", "mxf", "gif",
     ];
     if path
         .extension()
@@ -87,6 +87,8 @@ struct Run<'a, F> {
     start: Instant,
     log: Log,
     attempt: u8,
+    /// The smallest GIF so far that was still over its limit.
+    smallest: Option<u64>,
 }
 /// Supply an absolute or relative desired output filename. The plan selects its
 /// extension. A concurrent writer winning the same name triggers re-numbering.
@@ -119,7 +121,9 @@ pub async fn run_export_with_rejection(
         start: Instant::now(),
         log: Log::default(),
         attempt: 1,
+        smallest: None,
     };
+    let original = plan;
     let mut plan = plan.clone();
     let outcome = run.execute(&mut plan, destination, caps).await;
     let command = run.log.commands.join("\n");
@@ -129,6 +133,7 @@ pub async fn run_export_with_rejection(
         Ok((output_path, size_bytes)) => Ok(ExportResult {
             output_path,
             size_bytes,
+            adjustment_note: plan.gif_adjustment(original),
             encoder: plan.estimate.encoder,
             attempts: run.attempt,
             elapsed_seconds: run.start.elapsed().as_secs_f64(),
@@ -157,7 +162,7 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
             plan.container.extension(),
         );
         let reserved = HashSet::from([std::path::absolute(plan.input())?]);
-        for attempt in 1..=3 {
+        for attempt in 1..=plan.max_attempts() {
             self.attempt = attempt;
             self.check()?;
             // Fails before the encode if the folder can't take the result.
@@ -221,6 +226,9 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         }
         self.check()?;
         let size = fs::metadata(part)?.len();
+        if plan.codec() == VideoCodec::Gif {
+            return self.check_gif(plan, part, size).await;
+        }
         if let Some(t) = plan.estimate.target_bytes
             && size >= t
         {
@@ -247,6 +255,27 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
                 plan.use_software(caps)?;
             } else {
                 plan.backoff(size, self.video_bytes(part).await?)?;
+            }
+            return Ok(None);
+        }
+        self.validate(plan, part).await?;
+        Ok(Some(size))
+    }
+
+    async fn check_gif(
+        &mut self,
+        plan: &mut ExportPlan,
+        part: &Path,
+        size: u64,
+    ) -> Result<Option<u64>> {
+        if let Some(target) = plan.estimate.target_bytes
+            && size > target
+        {
+            let smallest = self.smallest.map_or(size, |other| other.min(size));
+            self.smallest = Some(smallest);
+            let left = plan.max_attempts() - self.attempt;
+            if left == 0 || !plan.shrink_gif(size, left == 1) {
+                return Err(CutdownError::gif_too_large(smallest, target));
             }
             return Ok(None);
         }
@@ -282,7 +311,7 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
         };
         let token = self.token;
         let watch = async {
-            let mut progress = ProgressParser::default();
+            let mut progress = ProgressParser::new();
             let mut eof = false;
             loop {
                 tokio::select! {
@@ -383,8 +412,14 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
             .unwrap_or_default();
         let e = &plan.estimate;
         let fps = e.fps.as_f64();
+        // GIF frames last a whole number of centiseconds.
+        let rounding = if plan.codec() == VideoCodec::Gif {
+            0.01
+        } else {
+            0.000001
+        };
         let valid_time =
-            |seconds: f64| (seconds - e.duration_seconds).abs() <= 1.0 / fps + 0.000001;
+            |seconds: f64| (seconds - e.duration_seconds).abs() <= 1.0 / fps + rounding;
         let v = &info.video;
         if v.codec != plan.codec().name()
             || v.display_width != e.dimensions.width
@@ -404,13 +439,25 @@ impl<F: FnMut(ExportProgress)> Run<'_, F> {
     }
 }
 
-#[derive(Default)]
 struct ProgressParser {
     time: f64,
     speed: Option<f64>,
+    began: Instant,
+    /// When the last frame time from a palette pass was reported.
+    reported: Instant,
 }
 
 impl ProgressParser {
+    fn new() -> Self {
+        let began = Instant::now();
+        Self {
+            time: 0.0,
+            speed: None,
+            began,
+            reported: began,
+        }
+    }
+
     fn parse(
         &mut self,
         line: &str,
@@ -419,6 +466,16 @@ impl ProgressParser {
         attempt: u8,
         start: Instant,
     ) -> Option<ExportProgress> {
+        if plan.codec() == VideoCodec::Gif && pass < plan.passes {
+            // Only the frame times count here. See `gif_args`.
+            self.time = line.split_once("pts_time:")?.1.trim().parse().ok()?;
+            if self.reported.elapsed() < Duration::from_millis(250) {
+                return None;
+            }
+            self.reported = Instant::now();
+            self.speed = Some(self.time / self.began.elapsed().as_secs_f64()).filter(|n| *n > 0.0);
+            return Some(self.event(plan, pass, attempt, start));
+        }
         let (key, value) = line.split_once('=')?;
         match key {
             "out_time_us" => self.time = value.parse::<u64>().unwrap_or_default() as f64 / 1e6,
@@ -430,25 +487,33 @@ impl ProgressParser {
                     .ok()
                     .filter(|n| n.is_finite() && *n > 0.0)
             }
-            "progress" => {
-                let duration = plan.estimate.duration_seconds;
-                let fraction = (self.time / duration).clamp(0.0, 1.0);
-                let percent = (fraction + f64::from(pass - 1)) * 100.0 / f64::from(plan.passes);
-                let left = duration * (1.0 - fraction + f64::from(plan.passes - pass));
-                // Reserve 100% for successful, validated publication.
-                return Some(ExportProgress {
-                    percent: percent.min(99.9),
-                    elapsed_seconds: start.elapsed().as_secs_f64(),
-                    eta_seconds: self.speed.map(|s| left / s),
-                    speed: self.speed,
-                    pass,
-                    passes: plan.passes,
-                    attempt,
-                });
-            }
+            "progress" => return Some(self.event(plan, pass, attempt, start)),
             _ => {}
         }
         None
+    }
+
+    fn event(&self, plan: &ExportPlan, pass: u8, attempt: u8, start: Instant) -> ExportProgress {
+        let duration = plan.estimate.duration_seconds;
+        let fraction = (self.time / duration).clamp(0.0, 1.0);
+        let mut percent = (fraction + f64::from(pass - 1)) * 100.0 / f64::from(plan.passes);
+        if plan.codec() == VideoCodec::Gif && plan.estimate.target_bytes.is_some() {
+            // Another attempt is normal here. Leave room for it, so that the bar never
+            // moves back: each one gets 70% of what the ones before it left.
+            let left = 0.3_f64.powi(i32::from(attempt) - 1);
+            percent = 100.0 * (1.0 - left) + percent * left * 0.7;
+        }
+        let left = duration * (1.0 - fraction + f64::from(plan.passes - pass));
+        // Reserve 100% for successful, validated publication.
+        ExportProgress {
+            percent: percent.min(99.9),
+            elapsed_seconds: start.elapsed().as_secs_f64(),
+            eta_seconds: self.speed.map(|s| left / s),
+            speed: self.speed,
+            pass,
+            passes: plan.passes,
+            attempt,
+        }
     }
 }
 
@@ -597,10 +662,10 @@ mod tests {
         // The user answers the prompt after cancelling.
         release.send(()).unwrap();
         assert!(created.await.unwrap());
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while fs::read_dir(dir.path()).unwrap().count() != 0 {
             assert!(Instant::now() < deadline, "staging directory left behind");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }

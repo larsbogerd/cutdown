@@ -1339,4 +1339,5 @@ fn opus_routing_mute_and_size_steps() {
 }
 
 mod fixes;
+mod gif;
 mod match_source;

@@ -11,6 +11,7 @@ import type {
   MediaInfo,
   PreviewSession,
   ProResProfile,
+  QualityStop,
   QueueItemView,
   Rational,
   Resolution,
@@ -475,9 +476,31 @@ export function cropToDisplayDimensions(
   };
 }
 
+/** The exact output size, or null when it follows from the clip. */
+export function customSize(resolution: Resolution): Dimensions | null {
+  return typeof resolution === "object" && "custom" in resolution
+    ? resolution.custom
+    : null;
+}
+
+export function maxWidthOf(resolution: Resolution): number | null {
+  return typeof resolution === "object" && "maxWidth" in resolution
+    ? resolution.maxWidth
+    : null;
+}
+
+/** Same as Resolution::MaxWidth in planner.rs. */
+export function sizeWithinWidth(source: Dimensions, maxWidth: number): Dimensions {
+  const scale = Math.min(1, maxWidth / source.width);
+  return {
+    width: Math.max(2, snapEvenRound(source.width * scale)),
+    height: Math.max(2, snapEvenRound(source.height * scale)),
+  };
+}
+
 /**
  * Compute the cropped output resolution by applying the scale of the user's chosen
- * `baseResolution` relative to the uncropped display frame. Keeps `"matchSource"` untouched.
+ * `baseResolution` relative to the uncropped display frame. Keeps sizes that follow the clip untouched.
  */
 export function computeCroppedOutputResolution(
   crop: CropRect,
@@ -485,7 +508,8 @@ export function computeCroppedOutputResolution(
   media: MediaInfo | null,
   preview?: PreviewSession | null
 ): Resolution {
-  if (baseResolution === "matchSource" || !media) {
+  const base = customSize(baseResolution);
+  if (!base || !media) {
     return baseResolution;
   }
   const fullDisplay = cropToDisplayDimensions(null, media, preview);
@@ -499,8 +523,8 @@ export function computeCroppedOutputResolution(
     };
   }
   const scale = Math.min(
-    baseResolution.custom.width / fullDisplay.width,
-    baseResolution.custom.height / fullDisplay.height
+    base.width / fullDisplay.width,
+    base.height / fullDisplay.height
   );
   const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
   return {
@@ -523,7 +547,8 @@ export function deriveBaseResolutionFromCropped(
   media: MediaInfo | null,
   preview?: PreviewSession | null
 ): Resolution {
-  if (resolution === "matchSource" || !crop || !media) {
+  const size = customSize(resolution);
+  if (!size || !crop || !media) {
     return resolution;
   }
   const fullDisplay = cropToDisplayDimensions(null, media, preview);
@@ -532,8 +557,8 @@ export function deriveBaseResolutionFromCropped(
     return resolution;
   }
   const scale = Math.min(
-    resolution.custom.width / croppedDisplay.width,
-    resolution.custom.height / croppedDisplay.height
+    size.width / croppedDisplay.width,
+    size.height / croppedDisplay.height
   );
   if (!Number.isFinite(scale) || scale <= 0) {
     return resolution;
@@ -647,7 +672,7 @@ export function computeSplitPoint(
   };
 }
 
-export const FILE_TYPES: readonly ContainerFormat[] = ["mp4", "webm", "mov", "mkv"];
+export const FILE_TYPES: readonly ContainerFormat[] = ["mp4", "webm", "mov", "mkv", "gif"];
 
 export function fileTypeLabel(container: ContainerFormat): string {
   return container === "webm" ? "WebM" : container.toUpperCase();
@@ -659,6 +684,7 @@ export const CONTAINER_CODECS: Record<ContainerFormat, readonly VideoCodec[]> = 
   webm: ["vp9", "av1"],
   mov: ["h264", "hevc", "proRes"],
   mkv: ["h264", "hevc", "vp9", "av1"],
+  gif: ["gif"],
 };
 
 const SOFTWARE_ENCODERS: Record<VideoCodec, string> = {
@@ -667,7 +693,13 @@ const SOFTWARE_ENCODERS: Record<VideoCodec, string> = {
   av1: "libsvtav1",
   vp9: "libvpx-vp9",
   proRes: "prores_ks",
+  gif: "gif",
 };
+
+export const GIF_MAX_FPS = 30;
+const GIF_WIDTH = 480;
+const GIF_FPS = 15;
+const GIF_RATE = { fitToSize: { targetMb: 10, maxQuality: false } };
 
 /** Mirror the planner's encoder checks. While probing, allow all valid pairs. */
 export function codecUnavailableReason(
@@ -687,11 +719,15 @@ export function codecUnavailableReason(
     return "Opus audio unavailable";
   }
   const hdr =
-    media?.video.isHdr && codec !== "h264" && settings.hdrHandling !== "toneMapSdr";
+    media?.video.isHdr &&
+    codec !== "h264" &&
+    codec !== "gif" &&
+    settings.hdrHandling !== "toneMapSdr";
   if (media?.video.isHdr && !hdr && toneMap === "unavailable") {
     return "SDR conversion unavailable";
   }
-  if (encoders[SOFTWARE_ENCODERS[codec]]) return null;
+  // Every FFmpeg build has the GIF encoder, so it isn't checked.
+  if (codec === "gif" || encoders[SOFTWARE_ENCODERS[codec]]) return null;
 
   const proRes = codec === "proRes";
   const cpuOnly =
@@ -737,19 +773,78 @@ export function applyCodecChange(
   return codecUnavailableReason(next, capabilities, media) ? settings : next;
 }
 
-/** Keep rate control intact while ProRes temporarily ignores it. */
+/** Settings that suit a reaction GIF, where the current ones don't. */
+function toGif(settings: ExportSettings): ExportSettings {
+  const { resolution, fps, rateControl } = settings;
+  const width = customSize(resolution)?.width ?? maxWidthOf(resolution) ?? Infinity;
+  const keepsRate =
+    "fitToSize" in rateControl ||
+    ("quality" in rateControl && isGifQuality(rateControl.quality));
+  return {
+    ...settings,
+    resolution: width > GIF_WIDTH ? { maxWidth: GIF_WIDTH } : resolution,
+    fps:
+      fps === "matchSource" || rationalToNumber(fps.custom) > GIF_MAX_FPS
+        ? { custom: { num: GIF_FPS, den: 1 } }
+        : fps,
+    rateControl: keepsRate ? rateControl : GIF_RATE,
+  };
+}
+
+/** Undo what only suits a GIF, back to what a video used before it. */
+function fromGif(settings: ExportSettings, before: ExportSettings | null): ExportSettings {
+  const { resolution, fps, rateControl } = settings;
+  const sameCrop = JSON.stringify(before?.crop) === JSON.stringify(settings.crop);
+  const isGifRate =
+    "fitToSize" in rateControl &&
+    rateControl.fitToSize.targetMb === GIF_RATE.fitToSize.targetMb;
+  return {
+    ...settings,
+    resolution:
+      maxWidthOf(resolution) !== null
+        ? (sameCrop && before?.resolution) || "matchSource"
+        : resolution,
+    fps:
+      fps !== "matchSource" && rationalToNumber(fps.custom) <= GIF_FPS
+        ? (before?.fps ?? "matchSource")
+        : fps,
+    rateControl: (isGifRate && before?.rateControl) || rateControl,
+  };
+}
+
+/** The levels that make a difference for a GIF. */
+export function isGifQuality(stop: QualityStop): boolean {
+  return stop === "low" || stop === "balanced" || stop === "high";
+}
+
+/** The level the planner really uses. */
+export function shownQuality(codec: VideoCodec, stop: QualityStop): QualityStop {
+  return codec === "gif" && !isGifQuality(stop) ? "high" : stop;
+}
+
+/**
+ * Keep rate control intact while ProRes temporarily ignores it. GIF gets its own
+ * defaults, and `beforeGif` holds the settings to go back to after it.
+ */
 export function applyContainerChange(
   settings: ExportSettings,
   container: ContainerFormat,
   capabilities: HardwareCapabilities | null = null,
-  media: MediaInfo | null = null
+  media: MediaInfo | null = null,
+  beforeGif: ExportSettings | null = null
 ): ExportSettings {
+  let next = settings;
+  if (container === "gif" && settings.container !== "gif") next = toGif(settings);
+  else if (container !== "gif" && settings.container === "gif") {
+    next = fromGif(settings, beforeGif);
+    if (beforeGif) next = { ...next, codec: beforeGif.codec };
+  }
   const available = (codec: VideoCodec) =>
-    !codecUnavailableReason({ ...settings, container, codec }, capabilities, media);
-  const codec = available(settings.codec)
-    ? settings.codec
+    !codecUnavailableReason({ ...next, container, codec }, capabilities, media);
+  const codec = available(next.codec)
+    ? next.codec
     : CONTAINER_CODECS[container].find(available);
-  return codec ? { ...settings, container, codec, matchFormat: false } : settings;
+  return codec ? { ...next, container, codec, matchFormat: false } : settings;
 }
 
 /** Match VideoCodec::container for legacy presets and queue entries (e.g. MOV + AV1). */
@@ -766,6 +861,7 @@ const SOURCE_CODECS: Record<string, VideoCodec> = {
   av1: "av1",
   vp9: "vp9",
   prores: "proRes",
+  gif: "gif",
 };
 const SOURCE_PROFILES: Record<string, ProResProfile> = {
   Proxy: "proxy",
@@ -900,6 +996,7 @@ export function isOverSizeLimit(
 ): boolean {
   return (
     settings.codec !== "proRes" &&
+    settings.codec !== "gif" &&
     "fitToSize" in settings.rateControl &&
     estimate?.viability === "red"
   );
@@ -1032,6 +1129,7 @@ const ENCODER_LABELS: Record<string, string> = {
   "libaom-av1": "CPU (libaom AV1)",
   "libvpx-vp9": "CPU (VP9)",
   prores_ks: "CPU (ProRes)",
+  gif: "CPU (GIF)",
 };
 
 export function friendlyEncoderLabel(encoder: string): string {
@@ -1110,6 +1208,7 @@ export const KNOWN_VIDEO_EXTENSIONS = [
   "flv",
   "wmv",
   "mxf",
+  "gif",
 ] as const;
 
 const KNOWN_VIDEO_EXT_RE = new RegExp(
@@ -1161,6 +1260,8 @@ export function codecDisplayName(codec: VideoCodec): string {
       return "VP9";
     case "proRes":
       return "ProRes";
+    case "gif":
+      return "GIF";
   }
 }
 
@@ -1179,12 +1280,12 @@ export function describeQueueItem(view: QueueItemView): string[] {
     rate = formatVideoBitrate(settings.rateControl.targetBitrate.videoKbps);
   } else {
     rate = {
-      low: "Low quality",
+      low: settings.codec === "gif" ? "Compact" : "Low quality",
       balanced: "Balanced quality",
       high: "High quality",
       nearLossless: "Near-lossless",
       matchSource: "Match source",
-    }[settings.rateControl.quality];
+    }[shownQuality(settings.codec, settings.rateControl.quality)];
   }
   return [
     dimensions,
@@ -1199,7 +1300,8 @@ export function describeQueueItem(view: QueueItemView): string[] {
  * example ["2 of 3 tracks", "Mixed"]. Empty when there is nothing to point out.
  */
 export function describeQueueAudio(view: QueueItemView): string[] {
-  const { audio } = view.item.settings;
+  const { audio, codec } = view.item.settings;
+  if (codec === "gif") return [];
   const count = view.audioTrackCount ?? null;
   if (count === 0) return [];
   if (audio === "mute") return ["No audio"];

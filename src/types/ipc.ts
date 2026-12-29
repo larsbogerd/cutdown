@@ -5,7 +5,8 @@ export interface Dimensions {
   height: number;
 }
 
-export type Resolution = MatchOr<Dimensions>;
+/** A maximum width keeps the shape of the clip or its crop, and never enlarges. */
+export type Resolution = MatchOr<Dimensions> | { maxWidth: number };
 
 export interface Rational {
   num: number;
@@ -14,8 +15,8 @@ export interface Rational {
 
 export type Fps = MatchOr<Rational>;
 
-export type VideoCodec = "h264" | "hevc" | "av1" | "vp9" | "proRes";
-export type ContainerFormat = "mp4" | "mkv" | "mov" | "webm";
+export type VideoCodec = "h264" | "hevc" | "av1" | "vp9" | "proRes" | "gif";
+export type ContainerFormat = "mp4" | "mkv" | "mov" | "webm" | "gif";
 export type ProResProfile = "proxy" | "lt" | "standard" | "hq";
 export type QualityStop = "low" | "balanced" | "high" | "nearLossless" | "matchSource";
 
@@ -109,6 +110,7 @@ export interface ExportEstimate {
   maxVideoBps?: number | null;
   audioBps: number[];
   overheadBytes: number;
+  /** Zero for GIF, whose size can't be predicted. */
   estimatedBytes: number;
   estimatedBytesMin?: number | null;
   estimatedBytesMax?: number | null;
@@ -140,6 +142,8 @@ export interface ExportResult {
   sizeBytes: number;
   encoder: string;
   attempts: number;
+  /** What Fit to size changed to make a GIF fit. */
+  adjustmentNote?: string | null;
   elapsedSeconds: number;
   ffmpegCommand: string;
   ffmpegStderr: string;

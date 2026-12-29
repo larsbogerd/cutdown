@@ -160,6 +160,10 @@ impl ExportPlan {
                 "-n",
             ],
         );
+        if self.codec == VideoCodec::Gif {
+            self.gif_args(&mut a, part, pass);
+            return Ok(a);
+        }
         if let Some(device) = &self.device {
             a.push("-vaapi_device".into());
             a.push(device.into());
@@ -294,28 +298,109 @@ impl ExportPlan {
     /// FFmpeg's own pacing after the filters would repeat the first few frames of a
     /// faster clip, and lose the end of a slower one.
     fn speed_filter(&self) -> Option<String> {
+        let mut filter = self.retime_filter()?;
+        filter.push_str(&format!(",fps={}", self.estimate.fps));
+        if self.speed < 1.0 {
+            // Older FFmpeg versions don't extend the last frame along with the others.
+            filter.push_str(&format!(
+                ",tpad=stop_mode=clone:stop_duration={:.0}us",
+                self.shown_frame_us()
+            ));
+        }
+        Some(filter)
+    }
+    /// The time that one source frame stays on screen.
+    fn shown_frame_us(&self) -> f64 {
+        1e6 / self.source_fps.as_f64() / self.speed
+    }
+    fn retime_filter(&self) -> Option<String> {
         if self.speed == 1.0 {
             return None;
         }
         let speed = self.speed;
-        // The time that one source frame stays on screen.
-        let frame_us = 1e6 / self.source_fps.as_f64() / speed;
         // Some files count time in whole frames or milliseconds, which is too coarse here.
         let mut filter = format!("settb=1/1000000,setpts=PTS/{speed}");
         if speed > 1.0 {
             // At 2x and 4x, frames land exactly halfway between two output frames, and
             // rounded timestamps would tip them either way. That makes motion uneven.
-            filter.push_str(&format!("+{:.0}", frame_us * 0.1));
-        }
-        filter.push_str(&format!(",fps={}", self.estimate.fps));
-        if speed < 1.0 {
-            // Older FFmpeg versions don't extend the last frame along with the others.
-            filter.push_str(&format!(
-                ",tpad=stop_mode=clone:stop_duration={:.0}us",
-                frame_us
-            ));
+            filter.push_str(&format!("+{:.0}", self.shown_frame_us() * 0.1));
         }
         Some(filter)
+    }
+
+    /// The first pass picks the colors, and the second one draws the frames with them.
+    /// A palette in a file keeps long clips out of memory.
+    fn gif_args(&self, a: &mut Vec<OsString>, part: &Path, pass: u8) {
+        const PALETTE: &str = "palette.png";
+        self.input_args(a, false);
+        let fps = self.estimate.fps;
+        let frames = (self.duration_us as f64 / 1e6 * fps.as_f64())
+            .round()
+            .max(1.0);
+        // A trim shorter than one GIF frame still needs something to show at its end.
+        let spare = (self.speed / fps.as_f64() * self.source_fps.as_f64()).ceil() + 1.0;
+        let mut filters = vec![format!("tpad=stop_mode=clone:stop={spare}")];
+        filters.extend(self.retime_filter());
+        filters.push(format!("fps={fps}:start_time=0,trim=end_frame={frames}"));
+        filters.extend(self.frame_filters());
+        filters.push(
+            "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709,\
+             scale=in_color_matrix=bt709:in_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,\
+             format=bgra,setparams=color_trc=iec61966-2-1"
+                .into(),
+        );
+        let filters = filters.join(",");
+        let video = self.video_index;
+        let gif::Palette { colors, dither } = self.palette;
+        if pass < self.passes {
+            // FFmpeg reports no progress before the palette is ready, so print the time
+            // of each frame instead.
+            let graph = format!(
+                "[0:{video}]{filters},metadata=add:key=cutdown:value=1,\
+                 metadata=print:key=cutdown:file=-:direct=1,\
+                 palettegen=max_colors={colors}:stats_mode=diff[palette]"
+            );
+            add(a, &["-filter_complex", &graph, "-map", "[palette]"]);
+            add(
+                a,
+                &["-frames:v", "1", "-update", "1", "-f", "image2", PALETTE],
+            );
+            return;
+        }
+        let graph = format!(
+            "[0:{video}]{filters}[v];[v][1:v]paletteuse=dither={dither}:diff_mode=rectangle[gif]"
+        );
+        add(a, &["-i", PALETTE, "-filter_complex", &graph]);
+        add(
+            a,
+            &[
+                "-map", "[gif]", "-an", "-c:v", "gif", "-loop", "0", "-f", "gif",
+            ],
+        );
+        a.push(part.as_os_str().into());
+    }
+
+    /// Everything that changes the picture itself: crop, size and color.
+    fn frame_filters(&self) -> Vec<String> {
+        let mut filters = Vec::new();
+        if let Some(r) = self.crop {
+            filters.push(format!("crop={}:{}:{}:{}", r.width, r.height, r.x, r.y));
+        }
+        let d = self.estimate.dimensions;
+        if self.needs_scale {
+            filters.push(format!("scale={}:{}:flags=lanczos", d.width, d.height));
+        }
+        filters.push("setsar=1".into());
+        if self.hdr.is_some() && !self.preserve_hdr {
+            filters.push(self.tone_map.filter().expect("verified by planner"));
+        } else if let Some(filter) = self.sdr_filter.as_ref().filter(|_| !self.preserve_hdr) {
+            filters.push(filter.clone());
+        } else if self.full_range {
+            // HDR as well: HDR10 and HLG video is normally limited, and ProRes has no
+            // way to signal anything else.
+            filters.push("scale=in_range=pc:out_range=tv".into());
+        }
+        filters
     }
 
     fn video_filters(&self, a: &mut Vec<OsString>, encode: bool) -> String {
@@ -325,20 +410,8 @@ impl ExportPlan {
         if encode {
             filters.extend(self.speed_filter());
         }
-        if let Some(r) = self.crop {
-            filters.push(format!("crop={}:{}:{}:{}", r.width, r.height, r.x, r.y));
-        }
-        let d = self.estimate.dimensions;
-        if self.needs_scale {
-            filters.push(format!("scale={}:{}:flags=lanczos", d.width, d.height));
-        }
-        filters.push("setsar=1".into());
+        filters.extend(self.frame_filters());
         let (space, primaries, trc) = if self.preserve_hdr {
-            if self.full_range {
-                // Convert instead of keeping full range: HDR10 and HLG video is normally
-                // limited, and ProRes has no way to signal anything else.
-                filters.push("scale=in_range=pc:out_range=tv".into());
-            }
             (
                 "bt2020nc",
                 "bt2020",
@@ -349,13 +422,6 @@ impl ExportPlan {
                 },
             )
         } else {
-            if self.hdr.is_some() {
-                filters.push(self.tone_map.filter().expect("verified by planner"));
-            } else if let Some(filter) = &self.sdr_filter {
-                filters.push(filter.clone());
-            } else if self.full_range {
-                filters.push("scale=in_range=pc:out_range=tv".into());
-            }
             ("bt709", "bt709", "bt709")
         };
         let pix = if prores {
@@ -417,7 +483,7 @@ impl ExportPlan {
         let delay = match self.container {
             ContainerFormat::Mkv => 1_024_000_000_u64.div_ceil(u64::from(rate)),
             ContainerFormat::Webm => 6_500,
-            ContainerFormat::Mp4 | ContainerFormat::Mov => 0,
+            ContainerFormat::Mp4 | ContainerFormat::Mov | ContainerFormat::Gif => 0,
         };
         seconds(self.duration_us.saturating_sub(delay))
     }

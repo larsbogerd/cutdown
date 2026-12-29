@@ -25,6 +25,7 @@ pub fn match_source_format<'a>(
         "av1" => Some(VideoCodec::Av1),
         "vp9" => Some(VideoCodec::Vp9),
         "prores" => Some(VideoCodec::ProRes),
+        "gif" => Some(VideoCodec::Gif),
         _ => None,
     };
     let mut matched = ExportSettings {

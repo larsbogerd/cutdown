@@ -53,6 +53,7 @@ import {
   createBatchTemplate,
   createMatchSourceSettings,
   cropToDisplayDimensions,
+  customSize,
   deriveBaseResolutionFromCropped,
   fileNameFromPath,
   folderFromPath,
@@ -1158,9 +1159,11 @@ export default function App() {
       edited, mediaRef.current, capabilitiesRef.current
     ).settings;
     if (next.resolution !== previous.resolution) {
-      baseResolutionRef.current = next.resolution;
+      baseResolutionRef.current = deriveBaseResolutionFromCropped(
+        next.resolution, next.crop, mediaRef.current
+      );
     }
-    if (next.resolution === "matchSource") {
+    if (!customSize(next.resolution)) {
       setCustomCropAspectRatio(null);
     }
     setSettings(next);
@@ -2282,11 +2285,11 @@ export default function App() {
       (prevW !== normalizedCrop.width || prevH !== normalizedCrop.height);
     const willChangeResolution =
       normalizedCrop === null
-        ? curSettings.resolution !== baseResolutionRef.current
+        ? !sameJson(curSettings.resolution, baseResolutionRef.current)
         : !isMatchedOutput &&
           (sizeChanged || Boolean(options?.clearMatchedAspect)) &&
-          (baseResolutionRef.current !== "matchSource" ||
-            curSettings.resolution !== "matchSource");
+          (customSize(baseResolutionRef.current) !== null ||
+            customSize(curSettings.resolution) !== null);
 
     if (willChangeResolution) {
       setActivePreset(null);
@@ -2311,8 +2314,8 @@ export default function App() {
         return { ...prev, crop: normalizedCrop };
       }
 
-      if (baseResolutionRef.current === "matchSource") {
-        return { ...prev, crop: normalizedCrop, resolution: "matchSource" };
+      if (!customSize(baseResolutionRef.current)) {
+        return { ...prev, crop: normalizedCrop, resolution: baseResolutionRef.current };
       }
 
       const nextResolution = computeCroppedOutputResolution(
@@ -2329,9 +2332,10 @@ export default function App() {
     });
   };
 
+  const matchedOutput = customSize(settings.resolution);
   const matchedOutputLabel =
-    customCropAspectRatio !== null && settings.resolution !== "matchSource"
-      ? `${settings.resolution.custom.width}×${settings.resolution.custom.height}`
+    customCropAspectRatio !== null && matchedOutput
+      ? `${matchedOutput.width}×${matchedOutput.height}`
       : null;
 
   const openExportLog = () => {

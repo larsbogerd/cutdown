@@ -698,7 +698,7 @@ export function VideoMonitor({
               </p>
             </div>
             <Button onClick={onOpenClip}>Open clip</Button>
-            <p className="text-ui text-ink-3">MP4, MOV, MKV, WebM and MXF</p>
+            <p className="text-ui text-ink-3">MP4, MOV, MKV, WebM, GIF and MXF</p>
           </div>
         ) : (
           <div

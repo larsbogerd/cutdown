@@ -52,6 +52,7 @@ export function LogDrawer({ open, log, onClose }: LogDrawerProps) {
                     Saved {formatSizeUnderLimit(result.sizeBytes)} in{" "}
                     {formatDurationShort(result.elapsedSeconds)}
                   </p>
+                  {result.adjustmentNote && <p>{result.adjustmentNote}</p>}
                   <p className="text-ink-2">
                     {friendlyEncoderLabel(result.encoder)}
                     {result.attempts > 1 && `, ${result.attempts} attempts`}

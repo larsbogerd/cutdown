@@ -18,6 +18,7 @@ import {
   createDefaultSettings,
   createMatchSourceSettings,
   cropToDisplayDimensions,
+  customSize,
   deriveBaseResolutionFromCropped,
   describeFix,
   describeQueueAudio,
@@ -52,9 +53,11 @@ import {
   snapToFrameStart,
   sourceFormat,
   sourceVideoBitrate,
+  sizeWithinWidth,
   stripKnownVideoExtension,
   videoEncoderEntries,
 } from "./format";
+import { findMatchingPreset } from "./clipActions";
 import { getAppBootstrap } from "./ipc";
 import type {
   ContainerFormat,
@@ -840,14 +843,9 @@ describe("Issues #1, #2, #4, #5, #9, #10 regressions", () => {
       crop9x16,
       clip4k
     );
-    expect(droppedBase).not.toBe("matchSource");
-    if (droppedBase !== "matchSource") {
-      expect(droppedBase.custom.width / droppedBase.custom.height).toBeCloseTo(
-        16 / 9,
-        2
-      );
-      expect(droppedBase.custom.height).toBeGreaterThanOrEqual(638);
-    }
+    const dropped = customSize(droppedBase)!;
+    expect(dropped.width / dropped.height).toBeCloseTo(16 / 9, 2);
+    expect(dropped.height).toBeGreaterThanOrEqual(638);
   });
 
   it("handles anamorphic SAR display space vs crop pixel space accurately (Review P2 #3)", () => {
@@ -1063,7 +1061,7 @@ describe("file type and codec", () => {
     for (const container of FILE_TYPES) {
       const allowed = CONTAINER_CODECS[container];
       const base = using(allowed[0], container);
-      for (const codec of ["h264", "hevc", "av1", "vp9", "proRes"] as const) {
+      for (const codec of ["h264", "hevc", "av1", "vp9", "proRes", "gif"] as const) {
         const next = applyCodecChange(base, codec);
         expect(next.container).toBe(container);
         expect(next.codec).toBe(allowed.includes(codec) ? codec : base.codec);
@@ -1287,5 +1285,97 @@ describe("videoEncoderEntries", () => {
     ]);
     // The availability checks still see it.
     expect(encoders.libopus).toBeDefined();
+  });
+});
+
+describe("GIF", () => {
+  const video = createDefaultSettings();
+  const custom = (width: number, height: number) => ({ custom: { width, height } });
+  const fps = (num: number, den = 1) => ({ custom: { num, den } });
+  const fit = (targetMb: number, maxQuality = false) => ({ fitToSize: { targetMb, maxQuality } });
+  const toGif = (changes: Partial<ExportSettings> = {}) =>
+    applyContainerChange({ ...video, ...changes }, "gif");
+
+  it("gets defaults for a reaction GIF where the settings don't suit one", () => {
+    expect(toGif({ matchFormat: true, rateControl: { quality: "matchSource" } })).toEqual({
+      ...video,
+      container: "gif", codec: "gif", matchFormat: false,
+      resolution: { maxWidth: 480 }, fps: fps(15), rateControl: fit(10),
+    });
+    for (const [before, after] of [
+      [{ resolution: custom(1280, 720) }, { resolution: { maxWidth: 480 } }],
+      [{ resolution: custom(320, 180) }, { resolution: custom(320, 180) }],
+      [{ fps: fps(60) }, { fps: fps(15) }],
+      [{ fps: fps(24000, 1001) }, { fps: fps(24000, 1001) }],
+      [{ rateControl: { targetBitrate: { videoKbps: 800 } } }, { rateControl: fit(10) }],
+      [{ rateControl: { quality: "nearLossless" } }, { rateControl: fit(10) }],
+      [{ rateControl: { quality: "high" } }, { rateControl: { quality: "high" } }],
+      [{ rateControl: fit(25, true) }, { rateControl: fit(25, true) }],
+    ] as Array<[Partial<ExportSettings>, Partial<ExportSettings>]>) {
+      expect(toGif(before)).toMatchObject(after);
+    }
+  });
+
+  it("goes back to a valid video, and to the settings from before when known", () => {
+    for (const [container, codec] of [
+      ["mp4", "h264"], ["mov", "h264"], ["mkv", "h264"], ["webm", "vp9"],
+    ] as const) {
+      expect(applyContainerChange(toGif(), container)).toMatchObject({
+        container, codec, resolution: "matchSource", fps: "matchSource",
+      });
+    }
+    const before: ExportSettings = {
+      ...video, codec: "hevc", resolution: custom(1280, 720), fps: fps(60),
+      rateControl: { targetBitrate: { videoKbps: 800 } },
+    };
+    const gif = applyContainerChange(before, "gif");
+    expect(applyContainerChange(gif, "mp4", null, null, before)).toEqual(before);
+    // Choices made for the GIF itself stay.
+    const edited = { ...gif, speed: 2, fps: fps(25), rateControl: { quality: "low" as const } };
+    expect(applyContainerChange(edited, "mkv", null, null, before)).toMatchObject({
+      codec: "hevc", speed: 2, fps: fps(25), rateControl: { quality: "low" },
+    });
+    // An exact size from before belongs to the crop from before.
+    const cropped = { ...gif, crop: { x: 0, y: 0, width: 500, height: 500 } };
+    expect(applyContainerChange(cropped, "mp4", null, null, before).resolution).toBe("matchSource");
+  });
+
+  it("is always available, unless HDR can't be converted", () => {
+    const caps: HardwareCapabilities = { encoders: {}, toneMap: "unavailable", version: "9" };
+    expect(containerUnavailableReason(video, "gif", caps, mockMedia)).toBeNull();
+    const hdr = { ...mockMedia, video: { ...mockMedia.video, isHdr: true } };
+    const keep = { ...video, hdrHandling: "preserveHdr" as const };
+    expect(containerUnavailableReason(keep, "gif", caps, hdr)).toBe("SDR conversion unavailable");
+  });
+
+  it("limits the width without enlarging, also for a crop", async () => {
+    expect(sizeWithinWidth({ width: 1920, height: 1080 }, 480)).toEqual({ width: 480, height: 270 });
+    expect(sizeWithinWidth({ width: 320, height: 240 }, 480)).toEqual({ width: 320, height: 240 });
+    const crop = { x: 0, y: 0, width: 600, height: 600 };
+    const resolution = { maxWidth: 480 };
+    expect(computeCroppedOutputResolution(crop, resolution, mockMedia)).toBe(resolution);
+    expect(deriveBaseResolutionFromCropped(resolution, crop, mockMedia)).toBe(resolution);
+    const preset = (await getAppBootstrap()).builtInPresets.at(-1)!;
+    expect(preset.name).toBe("Reaction GIF");
+    const settings = applyPreset({ ...video, crop }, preset.settings, true, mockMedia);
+    expect(settings).toMatchObject({ codec: "gif", crop, resolution });
+    expect(createBatchTemplate(settings, mockMedia, preset.settings.resolution)).toMatchObject({
+      codec: "gif", crop: null, resolution,
+    });
+    // Its own audio choice is kept for later, but doesn't make it another preset.
+    const { builtInPresets } = await getAppBootstrap();
+    expect(findMatchingPreset(settings, builtInPresets, [], mockMedia, null)?.preset).toEqual(preset);
+  });
+
+  it("describes a queued GIF without audio or a bitrate", () => {
+    const view = (rateControl: ExportSettings["rateControl"]) => ({
+      item: { settings: { ...toGif(), speed: 2, rateControl } },
+      resolutionLabel: "480 × 270", audioTrackCount: 3,
+    }) as unknown as QueueItemView;
+    expect(describeQueueItem(view(fit(10)))).toEqual(["480×270", "2×", "GIF", "Up to 10 MB"]);
+    expect(describeQueueItem(view({ quality: "low" })).at(-1)).toBe("Compact");
+    expect(describeQueueItem(view({ quality: "matchSource" })).at(-1)).toBe("High quality");
+    expect(describeQueueAudio(view(fit(10)))).toEqual([]);
+    expect(buildOutputFileName("cat.gif", "gif")).toBe("cat.gif");
   });
 });

@@ -125,3 +125,14 @@ it("shows sample errors as alerts and refreshes inside the picture", async () =>
   const picture = host.querySelector(".bg-black")!;
   expect(picture.querySelector('[alt="Encoded sample"]')).toBeTruthy();
 });
+
+it("can't sample the quality of a GIF", () => {
+  const props = mount(false);
+  const settings = { ...props.settings, codec: "gif" as const, container: "gif" as const };
+  act(() => root.render(<VideoMonitor {...props} settings={settings} />));
+  const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Preview quality"))!;
+  expect(button.disabled).toBe(true);
+  expect(button.title).toBe("Preview quality isn't available for GIF");
+  act(() => button.click());
+  expect(previewQualitySample).not.toHaveBeenCalled();
+});

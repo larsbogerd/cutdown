@@ -386,6 +386,7 @@ mod tests {
         let result = ExportResult {
             output_path: "done.mp4".into(),
             size_bytes: 1,
+            adjustment_note: None,
             encoder: "libx264".into(),
             attempts: 1,
             elapsed_seconds: 1.0,

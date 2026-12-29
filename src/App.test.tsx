@@ -1165,3 +1165,40 @@ describe("updater safety on Windows and Debian", () => {
     expect(fakeUpdate.install).not.toHaveBeenCalled();
   });
 });
+
+describe("Reaction GIF", () => {
+  const select = async (label: string, value: string) => {
+    const element = host.querySelector<HTMLSelectElement>(`[aria-label='${label}']`)!;
+    act(() => {
+      element.value = value;
+      element.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+  };
+  const gif = {
+    container: "gif", codec: "gif", resolution: { maxWidth: 480 },
+    fps: { custom: { num: 15, den: 1 } },
+    rateControl: { fitToSize: { targetMb: 10, maxQuality: false } },
+  };
+
+  it("applies to the open clip and to files added to the queue", async () => {
+    await open(queued(1));
+    await select("Preset", "builtIn:Reaction GIF");
+    expect(presetName()).toBe("Reaction GIF");
+    expect(host.textContent).toContain(".gif");
+    await click("Update in queue");
+    expect(items[0].item.settings).toMatchObject({ ...gif, trimIn: 20, trimOut: 30 });
+    await click("Add files");
+    expect(backend.queueBulkAdd).toHaveBeenCalledWith(
+      expect.anything(), expect.objectContaining({ ...gif, trimIn: 0, trimOut: null }), null
+    );
+  });
+
+  it("comes back with its preset from the queue", async () => {
+    const view = queued(1);
+    const settings = { ...view.item.settings, ...gif } as ExportSettings;
+    await open({ ...view, item: { ...view.item, settings } });
+    expect(presetName()).toBe("Reaction GIF");
+    expect(unsavedRows()).toHaveLength(0);
+  });
+});

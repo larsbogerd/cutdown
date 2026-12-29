@@ -28,6 +28,7 @@ import {
   containerUnavailableReason,
   createDefaultSettings,
   cropToDisplayDimensions,
+  customSize,
   describeFix,
   describeSizeWarning,
   describeSpeed,
@@ -43,15 +44,20 @@ import {
   formatFps,
   formatSizeUnderLimit,
   formatTimeLeft,
+  GIF_MAX_FPS,
+  isGifQuality,
   isHardwareEncoder,
   isOverSizeLimit,
   largeExportWarning,
   matchSourceFormat,
   MAX_SPEED,
+  maxWidthOf,
   MIN_SPEED,
   rationalToNumber,
   resolveSelectedAudioIndices,
   shortEncoderLabel,
+  shownQuality,
+  sizeWithinWidth,
   snapEvenFloor,
   snapEvenRound,
   sourceFormat,
@@ -152,6 +158,13 @@ const FPS_PRESETS: Array<{ id: string; label: string; rational: Rational }> = [
   { id: "23.976", label: "23.976 fps", rational: { num: 24000, den: 1001 } },
 ];
 
+const GIF_WIDTHS = [320, 480, 640, 720];
+const GIF_FPS_PRESETS: typeof FPS_PRESETS = [10, 12, 15, 20, 25, 30].map((fps) => ({
+  id: String(fps),
+  label: `${fps} fps`,
+  rational: { num: fps, den: 1 },
+}));
+
 const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 4];
 
 const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
@@ -160,6 +173,13 @@ const QUALITY_STOPS: Array<{ id: QualityStop; label: string }> = [
   { id: "balanced", label: "Balanced" },
   { id: "high", label: "High" },
   { id: "nearLossless", label: "Near-lossless" },
+];
+
+/** Quality sets the colors of a GIF, and there are only three useful steps. */
+const GIF_QUALITY_STOPS: typeof QUALITY_STOPS = [
+  { id: "low", label: "Compact" },
+  { id: "balanced", label: "Balanced" },
+  { id: "high", label: "High" },
 ];
 
 // A saved preset may have the same name as a later built-in.
@@ -176,6 +196,7 @@ const PRORES_PROFILES: Array<{ id: ProResProfile; label: string }> = [
 
 /** Limits people run into most often. Any other size can be typed. */
 const COMMON_SIZES_MB = [10, 25, 50, 100, 500];
+const GIF_SIZES_MB = [5, 8, 10, 15, 20];
 
 const HDR_OPTIONS: Array<{ id: HdrHandling; label: string }> = [
   { id: "matchSource", label: "Match source" },
@@ -373,11 +394,24 @@ export function ExportInspector({
     audioTracksConfig?.mixDown && selectedTrackIndices.length > 1
   );
 
+  const isGif = settings.codec === "gif";
+  /** What to go back to when the file type changes from GIF to a video again. */
+  const beforeGif = useRef<{ media: MediaInfo | null; settings: ExportSettings } | null>(null);
+  const changeFileType = (container: ContainerFormat) => {
+    if (container === "gif" && !isGif) beforeGif.current = { media, settings };
+    const before = beforeGif.current?.media === media ? beforeGif.current.settings : null;
+    onSettingsChange(
+      applyContainerChange(settings, container, capabilities, media, before)
+    );
+  };
+
   // WebM audio is Opus, which has no 44.1 kHz.
   const isWebm = settings.container === "webm";
 
   const isRedBlocked = isOverSizeLimit(settings, estimate ?? autoEstimate);
-  const growthWarning = media && displayed && displayed.viability !== "red"
+  // While a new estimate is made, the last one can still be for the other kind of file.
+  const sized = displayed && (displayed.encoder === "gif") === isGif ? displayed : null;
+  const growthWarning = media && !isGif && displayed && displayed.viability !== "red"
     ? largeExportWarning(media, displayed)
     : null;
   const formatUnavailable = !!unavailable(settings);
@@ -394,9 +428,9 @@ export function ExportInspector({
       ? settings.rateControl.fitToSize.targetMb
       : null;
 
-  // ProRes ignores every rate control.
+  // ProRes ignores every rate control, and GIF has no bitrate.
   const customKbps =
-    settings.codec !== "proRes" && "targetBitrate" in settings.rateControl
+    settings.codec !== "proRes" && !isGif && "targetBitrate" in settings.rateControl
       ? settings.rateControl.targetBitrate.videoKbps
       : null;
   // A custom bitrate leaves the mode it replaced in place, so that nothing above
@@ -408,9 +442,8 @@ export function ExportInspector({
   const fit = rateMemory.fit;
   const fitAdvice = fitOverridden ? autoEstimate : estimate ?? autoEstimate;
   // A stale warning can stay visible, but its fixes must never be actionable.
-  const blocked = isRedBlocked
-    ? fitAdvice
-    : estimating && displayed?.viability === "red" ? displayed : null;
+  const staleBlock = estimating && displayed?.viability === "red" ? displayed : null;
+  const blocked = isGif ? null : isRedBlocked ? fitAdvice : staleBlock;
   const higherLimit = blocked?.sameSettingsLimitMb;
   const bitrateWarning = customKbps !== null && media && estimate
     ? customBitrateWarning(customKbps, estimate)
@@ -446,8 +479,9 @@ export function ExportInspector({
 
   // Determine which Resolution preset matches current custom resolution
   const activeResolutionPresetId = useMemo(() => {
-    if (settings.resolution === "matchSource") return "custom";
-    const { width, height } = settings.resolution.custom;
+    const size = customSize(settings.resolution);
+    if (!size || isGif) return "custom";
+    const { width, height } = size;
     for (const p of RESOLUTION_PRESETS) {
       const expectedW = Math.max(16, snapEvenRound(p.height * activeAspectRatio));
       if (height === p.height && Math.abs(width - expectedW) <= 2) {
@@ -455,19 +489,28 @@ export function ExportInspector({
       }
     }
     return "custom";
-  }, [settings.resolution, activeAspectRatio]);
+  }, [settings.resolution, activeAspectRatio, isGif]);
+  const exactSize = customSize(settings.resolution);
+  const maxWidth = maxWidthOf(settings.resolution);
+  const widths = isGif ? GIF_WIDTHS : [];
+  // A saved preset can use another width.
+  const widthOptions = maxWidth === null || widths.includes(maxWidth)
+    ? widths
+    : [...widths, maxWidth].sort((a, b) => a - b);
 
   // Determine which FPS preset matches current custom fps
+  const fpsPresets = isGif ? GIF_FPS_PRESETS : FPS_PRESETS;
+  const maxFps = isGif ? GIF_MAX_FPS : 240;
   const matchedFpsPresetId = useMemo(() => {
     if (settings.fps === "matchSource") return null;
     const val = rationalToNumber(settings.fps.custom);
-    for (const f of FPS_PRESETS) {
+    for (const f of fpsPresets) {
       if (Math.abs(val - rationalToNumber(f.rational)) < 0.005) {
         return f.id;
       }
     }
     return null;
-  }, [settings.fps]);
+  }, [settings.fps, fpsPresets]);
 
   const activeFpsSelectValue =
     customFpsSelected || matchedFpsPresetId === null
@@ -478,14 +521,20 @@ export function ExportInspector({
   const customSpeed = customSpeedValue === speed || !SPEED_PRESETS.includes(speed);
 
   const audioCount = media?.audioTracks.length ?? 0;
-  const outputSize = displayed?.dimensions ?? activeSourceDisplay;
+  const outputSize =
+    sized?.dimensions ??
+    exactSize ??
+    (maxWidth === null ? activeSourceDisplay : sizeWithinWidth(activeSourceDisplay, maxWidth));
   const outputDetails = media
     ? [
         `${outputSize.width}×${outputSize.height}`,
-        formatFps(displayed?.fps ?? media.video.rFrameRate),
+        formatFps(
+          sized?.fps ??
+            (settings.fps === "matchSource" ? media.video.rFrameRate : settings.fps.custom)
+        ),
         describeSpeed(settings.speed),
         codecDisplayName(settings.codec),
-        audioCount > 0 &&
+        !isGif && audioCount > 0 &&
           (audioMuted || selectedTrackIndices.length === 0
             ? "No audio"
             : audioCount === 1
@@ -520,13 +569,18 @@ export function ExportInspector({
       onSettingsChange({ ...settings, resolution: "matchSource" });
       return;
     }
-    const preset = RESOLUTION_PRESETS.find((p) => p.id === id);
+    const width = widthOptions.find((w) => String(w) === id);
+    if (width) {
+      onSettingsChange({ ...settings, resolution: { maxWidth: width } });
+      return;
+    }
+    const preset = isGif ? undefined : RESOLUTION_PRESETS.find((p) => p.id === id);
     if (preset) {
       onCustomResolutionCommit(widthForHeight(preset.height), preset.height, false);
-    } else if (settings.resolution === "matchSource") {
+    } else if (!exactSize) {
       onCustomResolutionCommit(
-        Math.max(16, snapEvenFloor(activeSourceW)),
-        Math.max(16, snapEvenFloor(activeSourceH)),
+        Math.max(16, snapEvenFloor(outputSize.width)),
+        Math.max(16, snapEvenFloor(outputSize.height)),
         false
       );
     }
@@ -543,16 +597,26 @@ export function ExportInspector({
       if (settings.fps === "matchSource") {
         onSettingsChange({
           ...settings,
-          fps: { custom: media?.video.rFrameRate ?? { num: 60, den: 1 } },
+          fps: {
+            custom:
+              media && rationalToNumber(media.video.rFrameRate) <= maxFps
+                ? media.video.rFrameRate
+                : { num: Math.min(60, maxFps), den: 1 },
+          },
         });
       }
       return;
     }
-    const preset = FPS_PRESETS.find((f) => f.id === id);
+    const preset = fpsPresets.find((f) => f.id === id);
     if (!preset) return;
     setCustomFpsSelected(false);
     onSettingsChange({ ...settings, fps: { custom: preset.rational } });
   };
+
+  const sourceFps =
+    media && rationalToNumber(media.video.rFrameRate) > maxFps
+      ? { num: maxFps, den: 1 }
+      : (media?.video.rFrameRate ?? { num: 0, den: 1 });
 
   const hardwareUnused =
     settings.hardwareAcceleration &&
@@ -704,7 +768,9 @@ export function ExportInspector({
                 onChange={(mode) => {
                   // From Quality, a custom bitrate already shows as Quality.
                   if (fitOverridden || (mode === "fitToSize") !== fitShown) {
-                    setRate(rememberedRate(rateMemory, mode));
+                    const rate = rememberedRate(rateMemory, mode);
+                    const fits = !isGif || !("quality" in rate) || isGifQuality(rate.quality);
+                    setRate(fits ? rate : { quality: "balanced" });
                   }
                 }}
               />
@@ -715,13 +781,17 @@ export function ExportInspector({
                     <Select
                       aria-label="Quality"
                       className="flex-1"
-                      value={customKbps === null ? rateMemory.quality : "custom"}
+                      value={
+                        customKbps === null
+                          ? shownQuality(settings.codec, rateMemory.quality)
+                          : "custom"
+                      }
                       onChange={(e) =>
                         setRate({ quality: e.target.value as QualityStop })
                       }
                     >
                       {customKbps !== null && <option value="custom">Custom</option>}
-                      {QUALITY_STOPS.map((stop) => (
+                      {(isGif ? GIF_QUALITY_STOPS : QUALITY_STOPS).map((stop) => (
                         <option key={stop.id} value={stop.id}>
                           {stop.label}
                         </option>
@@ -754,7 +824,7 @@ export function ExportInspector({
                       <option value="" hidden>
                         Common sizes
                       </option>
-                      {COMMON_SIZES_MB.map((mb) => (
+                      {(isGif ? GIF_SIZES_MB : COMMON_SIZES_MB).map((mb) => (
                         <option key={mb} value={mb}>
                           {mb} MB
                         </option>
@@ -762,11 +832,13 @@ export function ExportInspector({
                     </Select>
                   </Row>
 
-                  <CheckField
-                    label="Best quality, slower export"
-                    checked={fit.maxQuality}
-                    onChange={(maxQuality) => updateFit({ maxQuality })}
-                  />
+                  {!isGif && (
+                    <CheckField
+                      label="Best quality, slower export"
+                      checked={fit.maxQuality}
+                      onChange={(maxQuality) => updateFit({ maxQuality })}
+                    />
+                  )}
 
                   {media && fitAdvice?.viability === "amber" && (
                     <SizeAdvice
@@ -788,7 +860,11 @@ export function ExportInspector({
                 fitOverridden ? "overridden" : customKbps === null ? "" : "invisible"
               }`}
             >
-              <Notes notes={sizeNotes} />
+              {isGif ? (
+                sizeNotes.map((note) => <Notice key={note} tone="warn">{note}</Notice>)
+              ) : (
+                <Notes notes={sizeNotes} />
+              )}
             </div>
           )}
         </section>
@@ -801,12 +877,7 @@ export function ExportInspector({
               aria-label="File type"
               className="flex-1"
               value={formatPending ? "matchSource" : settings.container}
-              onChange={(e) => {
-                const container = e.target.value as ContainerFormat;
-                onSettingsChange(
-                  applyContainerChange(settings, container, capabilities, media)
-                );
-              }}
+              onChange={(e) => changeFileType(e.target.value as ContainerFormat)}
             >
               {formatPending && <option value="matchSource">Match source</option>}
               {FILE_TYPES.map((container) => {
@@ -823,29 +894,31 @@ export function ExportInspector({
               })}
             </Select>
           </Row>
-          <Row label="Codec">
-            <Select
-              aria-label="Codec"
-              className="flex-1"
-              value={formatPending ? "matchSource" : settings.codec}
-              onChange={(e) => {
-                const codec = e.target.value as VideoCodec;
-                onSettingsChange(applyCodecChange(settings, codec, capabilities, media));
-              }}
-            >
-              {formatPending && <option value="matchSource">Match source</option>}
-              {CONTAINER_CODECS[settings.container].map((codec) => {
-                const reason = unavailable({ ...settings, codec });
-                return (
-                  <option key={codec} value={codec} disabled={!!reason}>
-                    {codecDisplayName(codec)}
-                    {codec === source.codec && " (source)"}
-                    {reason && ` (${reason})`}
-                  </option>
-                );
-              })}
-            </Select>
-          </Row>
+          {!isGif && (
+            <Row label="Codec">
+              <Select
+                aria-label="Codec"
+                className="flex-1"
+                value={formatPending ? "matchSource" : settings.codec}
+                onChange={(e) => {
+                  const codec = e.target.value as VideoCodec;
+                  onSettingsChange(applyCodecChange(settings, codec, capabilities, media));
+                }}
+              >
+                {formatPending && <option value="matchSource">Match source</option>}
+                {CONTAINER_CODECS[settings.container].map((codec) => {
+                  const reason = unavailable({ ...settings, codec });
+                  return (
+                    <option key={codec} value={codec} disabled={!!reason}>
+                      {codecDisplayName(codec)}
+                      {codec === source.codec && " (source)"}
+                      {reason && ` (${reason})`}
+                    </option>
+                  );
+                })}
+              </Select>
+            </Row>
+          )}
           {matched.note && (
             <p role="status" className="text-note text-ink-2">
               {matched.note}
@@ -857,8 +930,8 @@ export function ExportInspector({
               aria-label="Resolution"
               className="flex-1"
               value={
-                settings.resolution === "matchSource"
-                  ? "matchSource"
+                !exactSize
+                  ? String(maxWidth ?? "matchSource")
                   : customSizeSelected
                     ? "custom"
                     : activeResolutionPresetId
@@ -870,7 +943,15 @@ export function ExportInspector({
                   ? "Match source"
                   : `${settings.crop ? "Match crop" : "Match source"} (${activeSourceW}×${activeSourceH})`}
               </option>
-              {RESOLUTION_PRESETS.map((p) => (
+              {widthOptions.map((width) => {
+                const size = media && sizeWithinWidth(activeSourceDisplay, width);
+                return (
+                  <option key={width} value={width}>
+                    {width} px{size && `, ${size.width}×${size.height}`}
+                  </option>
+                );
+              })}
+              {!isGif && RESOLUTION_PRESETS.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.label}, {widthForHeight(p.height)}×{p.height}
                   {media && p.height > activeSourceH && " (enlarges)"}
@@ -880,21 +961,20 @@ export function ExportInspector({
             </Select>
           </Row>
 
-          {settings.resolution !== "matchSource" && (
+          {exactSize && (
             <Row label="">
               <NumberField
                 min={16}
                 step={2}
-                value={settings.resolution.custom.width}
+                value={exactSize.width}
                 onCommit={(raw) => {
-                  if (settings.resolution === "matchSource") return;
                   const width = Math.max(16, snapEvenRound(raw));
                   if (aspectRatioLocked) {
                     onCustomResolutionCommit(width, heightForWidth(width), false);
                   } else {
                     onCustomResolutionCommit(
                       width,
-                      settings.resolution.custom.height,
+                      exactSize.height,
                       true
                     );
                   }
@@ -916,15 +996,14 @@ export function ExportInspector({
               <NumberField
                 min={16}
                 step={2}
-                value={settings.resolution.custom.height}
+                value={exactSize.height}
                 onCommit={(raw) => {
-                  if (settings.resolution === "matchSource") return;
                   const height = Math.max(16, snapEvenRound(raw));
                   if (aspectRatioLocked) {
                     onCustomResolutionCommit(widthForHeight(height), height, false);
                   } else {
                     onCustomResolutionCommit(
-                      settings.resolution.custom.width,
+                      exactSize.width,
                       height,
                       true
                     );
@@ -945,11 +1024,13 @@ export function ExportInspector({
               }
               onChange={(e) => handleFpsSelect(e.target.value)}
             >
-              <option value="matchSource">
-                Match source
-                {media ? ` (${formatFps(media.video.rFrameRate)})` : ""}
-              </option>
-              {FPS_PRESETS.map((f) => (
+              {(!isGif || settings.fps === "matchSource") && (
+                <option value="matchSource">
+                  Match source
+                  {media ? ` (${formatFps(sourceFps)})` : ""}
+                </option>
+              )}
+              {fpsPresets.map((f) => (
                 <option key={f.id} value={f.id}>
                   {f.label}
                 </option>
@@ -959,13 +1040,13 @@ export function ExportInspector({
             {settings.fps !== "matchSource" && activeFpsSelectValue === "custom" && (
               <NumberField
                 min={1}
-                max={240}
+                max={maxFps}
                 allowDecimal
                 unit="fps"
                 value={rationalToNumber(settings.fps.custom) || 30}
                 formatValue={(v) => String(Number(v.toFixed(3)))}
                 onCommit={(fpsVal) => {
-                  const clamped = Math.max(1, Math.min(240, fpsVal));
+                  const clamped = Math.max(1, Math.min(maxFps, fpsVal));
                   const isInt = Math.abs(clamped - Math.round(clamped)) < 1e-4;
                   const rational: Rational = isInt
                     ? { num: Math.round(clamped), den: 1 }
@@ -1018,7 +1099,7 @@ export function ExportInspector({
             )}
           </Row>
 
-          {settings.codec !== "proRes" && (
+          {settings.codec !== "proRes" && !isGif && (
             <BitrateControl
               customMbps={customKbps === null ? null : customKbps / 1000}
               baselineMbps={baselineMbps}
@@ -1034,7 +1115,7 @@ export function ExportInspector({
           {bitrateWarning && <Notice tone="warn">{bitrateWarning}</Notice>}
           <Notes notes={customNotes} />
 
-          {media?.video.isHdr && (
+          {media?.video.isHdr && !isGif && (
             <Row label="Color">
               {settings.codec === "h264" ? (
                 <span className="text-ink-2">Convert HDR to SDR for H.264</span>
@@ -1060,36 +1141,38 @@ export function ExportInspector({
             </Row>
           )}
 
-          <div className="min-h-7 flex items-center justify-between gap-2">
-            <label
-              className={`flex items-center gap-2 whitespace-nowrap cursor-pointer ${
-                settings.codec === "vp9" || hardwareUnused ? "opacity-50" : ""
-              }`}
-            >
-              <Checkbox
-                checked={settings.hardwareAcceleration}
-                onChange={(e) =>
-                  onSettingsChange({
-                    ...settings,
-                    hardwareAcceleration: e.target.checked,
-                  })
-                }
-              />
-              Hardware acceleration
-            </label>
-            <span
-              className={`min-w-0 truncate text-ink-2 ${estimating ? "opacity-50" : ""}`}
-              title={displayed?.cpuReason ?? displayed?.encoder}
-            >
-              {displayed ? shortEncoderLabel(displayed.encoder) : capabilitiesProbing ? "Checking…" : null}
-            </span>
-          </div>
+          {!isGif && (
+            <div className="min-h-7 flex items-center justify-between gap-2">
+              <label
+                className={`flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                  settings.codec === "vp9" || hardwareUnused ? "opacity-50" : ""
+                }`}
+              >
+                <Checkbox
+                  checked={settings.hardwareAcceleration}
+                  onChange={(e) =>
+                    onSettingsChange({
+                      ...settings,
+                      hardwareAcceleration: e.target.checked,
+                    })
+                  }
+                />
+                Hardware acceleration
+              </label>
+              <span
+                className={`min-w-0 truncate text-ink-2 ${estimating ? "opacity-50" : ""}`}
+                title={displayed?.cpuReason ?? displayed?.encoder}
+              >
+                {displayed ? shortEncoderLabel(displayed.encoder) : capabilitiesProbing ? "Checking…" : null}
+              </span>
+            </div>
+          )}
         </section>
 
         <section className="flex-1 px-4 py-2.5 bg-panel space-y-2">
           <SectionTitle
             action={
-              audioCount > 0 && (
+              audioCount > 0 && !isGif && (
                 <Button
                   variant="quiet"
                   className="-mr-2.5"
@@ -1104,7 +1187,9 @@ export function ExportInspector({
             Audio
           </SectionTitle>
 
-          {!media || audioCount === 0 ? (
+          {isGif ? (
+            <p className="text-ink-2">GIF has no audio</p>
+          ) : !media || audioCount === 0 ? (
             <p className="text-ink-2">
               {media ? "No audio tracks" : "Open a clip"}
             </p>
@@ -1267,9 +1352,18 @@ export function ExportInspector({
             </div>
           ) : (
             <div className="flex items-baseline gap-2 min-h-6" title={estimateTitle}>
-              {displayed ? (
+              {isGif && media ? (
+                <>
+                  <span className="text-readout font-medium">
+                    {fitTargetMb === null ? "Size varies" : `Up to ${fitTargetMb} MB`}
+                  </span>
+                  {fitTargetMb !== null && (
+                    <span className="text-ink-2">Auto-resizes if needed</span>
+                  )}
+                </>
+              ) : sized ? (
                 <span className={`text-readout font-medium ${estimating ? "opacity-50" : ""}`}>
-                  {formatEstimatedSize(displayed.estimatedBytes, displayed.targetBytes != null)}
+                  {formatEstimatedSize(sized.estimatedBytes, sized.targetBytes != null)}
                 </span>
               ) : (
                 <span className="text-ink-2">
@@ -1344,6 +1438,11 @@ export function ExportInspector({
             <span className="flex-1 min-w-0" role="status">
               Saved {formatSizeUnderLimit(lastExportResult.sizeBytes)} in{" "}
               {formatDurationShort(lastExportResult.elapsedSeconds)}
+              {lastExportResult.adjustmentNote && (
+                <span className="block text-note text-ink-2">
+                  {lastExportResult.adjustmentNote}
+                </span>
+              )}
             </span>
             <Button variant="quiet" onClick={onOpenLog}>
               Log
@@ -1364,7 +1463,11 @@ export function ExportInspector({
         )}
 
         {exporting ? (
-          <ExportingBar progress={exportProgress} onCancel={onCancelExport} />
+          <ExportingBar
+            progress={exportProgress}
+            maxAttempts={isGif ? 4 : 3}
+            onCancel={onCancelExport}
+          />
         ) : (
           <div className="flex items-center gap-2">
             {editingQueueItemId !== null ? (
@@ -1405,9 +1508,11 @@ export function ExportInspector({
 /** The Export button turns into its own progress bar and fills up. */
 function ExportingBar({
   progress,
+  maxAttempts,
   onCancel,
 }: {
   progress: ExportProgress | null;
+  maxAttempts: number;
   onCancel: () => void;
 }) {
   const percent = Math.max(0, Math.min(100, progress?.percent ?? 0));
@@ -1416,7 +1521,7 @@ function ExportingBar({
     progress?.etaSeconds != null && formatTimeLeft(progress.etaSeconds, percent),
     progress?.speed != null && `${progress.speed.toFixed(1)}× speed`,
     progress && progress.passes > 1 && `Pass ${progress.pass} of ${progress.passes}`,
-    progress && progress.attempt > 1 && `Attempt ${progress.attempt} of 3`,
+    progress && progress.attempt > 1 && `Attempt ${progress.attempt} of ${maxAttempts}`,
   ].filter((detail): detail is string => Boolean(detail));
 
   // The details go above the bar, so that Cancel is level with the buttons that

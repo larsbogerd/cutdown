@@ -79,7 +79,8 @@ export function findMatchingPreset(
   capabilities: HardwareCapabilities | null
 ): { preset: Preset; builtIn: boolean } | null {
   const matches = (preset: Preset, builtIn: boolean) =>
-    sameJson(settings.audio, preset.settings.audio) &&
+    // A GIF has no audio, whatever the selection says.
+    (settings.codec === "gif" || sameJson(settings.audio, preset.settings.audio)) &&
     sameJson(
       settings,
       applyPreset(settings, preset.settings, builtIn, media, capabilities)

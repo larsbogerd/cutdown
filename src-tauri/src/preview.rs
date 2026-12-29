@@ -2426,6 +2426,63 @@ mod tests {
         assert_eq!(fit(4096, 2160, 1280, 720), (1280, 676));
     }
 
+    #[tokio::test]
+    async fn an_opened_gif_gets_a_proxy_and_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = FfmpegPaths::find_on_system((6, 1)).unwrap().paths;
+        let input = dir.path().join("reaction.gif");
+        let made = new_tokio_command(&paths.ffmpeg)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=15:duration=1")
+            .arg(&input)
+            .status()
+            .await
+            .unwrap();
+        assert!(made.success());
+        let media = probe_media(&paths, &input).unwrap();
+        let mut caps = HardwareCapabilities::default();
+        caps.encoders.insert("libx264".into(), Default::default());
+        let server = PreviewManager::new_in(dir.path()).await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let view = server
+            .prepare_preview(
+                server.begin(),
+                paths.ffmpeg.clone(),
+                media,
+                caps,
+                false,
+                move |event| {
+                    tx.send(event).ok();
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.strategy, PreviewStrategy::Proxy);
+        assert!(view.audio_tracks.is_empty());
+        let event = rx.await.unwrap();
+        assert!(event.ready, "{:?}", event.error);
+        let (_, video) = get_url(&view.video_url, Some("0-31"), 206).await;
+        assert_eq!(&video[4..8], b"ftyp");
+        let session = server
+            .server
+            .sessions
+            .lock()
+            .unwrap()
+            .recent
+            .back()
+            .unwrap()
+            .clone();
+        for time in [0.0, 0.5, 1.0] {
+            assert!(
+                session
+                    .frame(time)
+                    .await
+                    .unwrap()
+                    .starts_with(&[0xff, 0xd8])
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn releasing_a_preview_cancels_in_flight_proxy_and_frees_cache_when_empty() {
