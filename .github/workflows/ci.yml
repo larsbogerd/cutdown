@@ -126,7 +126,7 @@ jobs:
     needs: [frontend, ffmpeg-downloads]
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -198,11 +198,19 @@ jobs:
           cargo test --workspace -- --nocapture --test-threads=4
 
       - name: Build Tauri desktop bundle
+        id: build
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RAW_APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          RAW_APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          RAW_APPLE_API_KEY_ID: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
+          RAW_APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
         run: |
+          set -euo pipefail
           args=()
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             if ! bun -e 'process.exit(require("./src-tauri/tauri.conf.json").plugins.updater.pubkey.trim() ? 0 : 1)'; then
@@ -213,7 +221,101 @@ jobs:
           else
             echo "No updater signing key. Building without updater artifacts."
           fi
-          bun run tauri build "${args[@]}"
+
+          macos_signed=false
+          macos_notarized=false
+          api_key_path=""
+          cleanup() {
+            if [ -n "$api_key_path" ]; then
+              rm -f "$api_key_path"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cert_b64="$(printf '%s' "$RAW_APPLE_CERTIFICATE" | tr -d '[:space:]')"
+            api_key_id="$(printf '%s' "$RAW_APPLE_API_KEY_ID" | tr -d '[:space:]')"
+            api_issuer="$(printf '%s' "$RAW_APPLE_API_ISSUER" | tr -d '[:space:]')"
+
+            has_cert=false
+            has_api_any=false
+            has_api_all=false
+            [ -n "$cert_b64" ] && has_cert=true
+            if [ -n "$RAW_APPLE_API_KEY" ] || [ -n "$api_key_id" ] || [ -n "$api_issuer" ]; then
+              has_api_any=true
+            fi
+            if [ -n "$RAW_APPLE_API_KEY" ] && [ -n "$api_key_id" ] && [ -n "$api_issuer" ]; then
+              has_api_all=true
+            fi
+
+            if [ "$has_cert" = true ]; then
+              if [ -z "$RAW_APPLE_CERTIFICATE_PASSWORD" ]; then
+                echo "::error::APPLE_CERTIFICATE is set, but APPLE_CERTIFICATE_PASSWORD is empty."
+                exit 1
+              fi
+              export APPLE_CERTIFICATE="$cert_b64"
+              export APPLE_CERTIFICATE_PASSWORD="$RAW_APPLE_CERTIFICATE_PASSWORD"
+              if [ -n "$RAW_APPLE_SIGNING_IDENTITY" ]; then
+                export APPLE_SIGNING_IDENTITY="$RAW_APPLE_SIGNING_IDENTITY"
+              fi
+              macos_signed=true
+
+              if [ "$has_api_all" = true ]; then
+                api_key_path="$RUNNER_TEMP/AuthKey_${api_key_id}.p8"
+                (
+                  umask 077
+                  if [[ "$RAW_APPLE_API_KEY" == *"-----BEGIN"* ]]; then
+                    printf '%s\n' "$RAW_APPLE_API_KEY" | tr -d '\r' > "$api_key_path"
+                  else
+                    printf '%s' "$RAW_APPLE_API_KEY" | tr -d '[:space:]' | base64 --decode > "$api_key_path"
+                  fi
+                )
+                if ! grep -q "BEGIN PRIVATE KEY" "$api_key_path"; then
+                  echo "::error::APPLE_API_KEY did not decode to a valid .p8 PEM private key."
+                  exit 1
+                fi
+                export APPLE_API_KEY="$api_key_id"
+                export APPLE_API_ISSUER="$api_issuer"
+                export APPLE_API_KEY_PATH="$api_key_path"
+                macos_notarized=true
+              elif [ "$has_api_any" = true ]; then
+                echo "::error::Incomplete Apple notarization secrets. Set APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER together."
+                exit 1
+              else
+                echo "::warning::Apple notarization secrets are not set; signing macOS app without notarization."
+              fi
+            elif [ "$has_api_any" = true ]; then
+              echo "::error::Apple notarization secrets are set, but APPLE_CERTIFICATE is missing."
+              exit 1
+            else
+              echo "No Apple signing secrets. Building unsigned macOS bundle."
+            fi
+          fi
+
+          unset RAW_APPLE_CERTIFICATE RAW_APPLE_CERTIFICATE_PASSWORD RAW_APPLE_SIGNING_IDENTITY \
+            RAW_APPLE_API_KEY RAW_APPLE_API_KEY_ID RAW_APPLE_API_ISSUER
+
+          echo "macos_signed=$macos_signed" >> "$GITHUB_OUTPUT"
+          echo "macos_notarized=$macos_notarized" >> "$GITHUB_OUTPUT"
+
+          if [ "${#args[@]}" -gt 0 ]; then
+            bun run tauri build "${args[@]}"
+          else
+            bun run tauri build
+          fi
+
+      - name: Verify macOS code signature and notarization
+        if: runner.os == 'macOS' && steps.build.outputs.macos_signed == 'true'
+        run: |
+          set -euo pipefail
+          app="$(find target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | grep -E '^(Authority|TeamIdentifier|Timestamp|Signature|Runtime Version)=' || true
+          if [ "${{ steps.build.outputs.macos_notarized }}" = "true" ]; then
+            xcrun stapler validate "$app"
+            spctl --assess --type exec --verbose=4 "$app"
+          fi
 
       - name: Verify Linux AppImage bundles GStreamer plugins
         if: runner.os == 'Linux'
