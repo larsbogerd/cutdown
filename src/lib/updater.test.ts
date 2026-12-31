@@ -4,14 +4,12 @@ import type { DownloadEvent } from "@tauri-apps/plugin-updater";
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   check: vi.fn(),
-  relaunch: vi.fn(),
   getVersion: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: mocks.getVersion }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
-vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
 
 type Updater = typeof import("./updater");
 let updater: Updater;
@@ -59,7 +57,7 @@ describe("checkForUpdates", () => {
 
   it("falls back in the browser preview", async () => {
     vi.stubGlobal("window", {});
-    expect(await updater.getAppVersion()).toBe("0.3.3");
+    expect(await updater.getAppVersion()).toBe("0.3.4");
     expect(await updater.checkForUpdates()).toEqual({
       status: "error",
       phase: "check",
@@ -153,7 +151,7 @@ describe("downloadAndInstallUpdate", () => {
     // A later check must not discard the installed update.
     expect((await updater.checkForUpdates()).status).toBe("ready");
     await updater.restartToUpdate();
-    expect(mocks.relaunch).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledWith("relaunch_app");
   });
 
   it("explains a rejected signature and releases the update", async () => {
@@ -181,7 +179,7 @@ describe("downloadAndInstallUpdate", () => {
     });
     expect(update.download).toHaveBeenCalledTimes(1);
     expect(update.install).toHaveBeenCalledTimes(1);
-    expect(mocks.relaunch).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledWith("relaunch_app");
     expect(updater.getUpdaterState()).toEqual({
       status: "restarting",
       version: "0.2.0",
@@ -252,7 +250,7 @@ describe("downloadAndInstallUpdate", () => {
     resolveInstall();
     await secondAttempt;
     expect(update.close).toHaveBeenCalledTimes(1);
-    expect(mocks.relaunch).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledWith("relaunch_app");
     expect(updater.getUpdaterState()).toEqual({
       status: "restarting",
       version: "0.2.0",
@@ -272,7 +270,7 @@ describe("downloadAndInstallUpdate", () => {
       autoRelaunch: true,
       canRelaunch: () => !exportActive,
     });
-    expect(mocks.relaunch).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("relaunch_app");
     expect(updater.getUpdaterState()).toEqual({
       status: "ready",
       version: "0.2.0",
@@ -282,7 +280,10 @@ describe("downloadAndInstallUpdate", () => {
   it("maps relaunch failures to phase 'restart'", async () => {
     const update = fakeUpdate([{ event: "Finished" }]);
     mocks.check.mockResolvedValue(update);
-    mocks.relaunch.mockRejectedValueOnce(new Error("spawn failed"));
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "relaunch_app") throw new Error("spawn failed");
+      return true;
+    });
     await updater.checkForUpdates();
 
     await updater.downloadAndInstallUpdate({ autoRelaunch: true });

@@ -64,12 +64,7 @@ Cutdown requires Apple Silicon (M1 or later).
 2. Drag **Cutdown** to **Applications**.
 3. Open **Cutdown** from **Applications**.
 
-Cutdown lacks Apple notarization. If macOS blocks Cutdown, check that the file came from the Cutdown release page.
-Only if you trust the file, run this command in Terminal. Then open Cutdown again.
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Cutdown.app
-```
+Cutdown v0.3.4 and later use Apple Developer ID signing and notarization.
 
 </details>
 

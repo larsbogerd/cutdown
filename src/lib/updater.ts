@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { isTauriEnvironment } from "./ipc";
 
@@ -29,7 +28,7 @@ export type UpdaterState =
   | { status: "restarting"; version: string }
   | { status: "error"; phase: "check" | "install" | "restart"; message: string };
 
-const BROWSER_VERSION = "0.3.3";
+const BROWSER_VERSION = "0.3.4";
 const CHECK_TIMEOUT_MS = 20_000;
 /** Progress step when the server does not report the download size. */
 const UNSIZED_STEP_BYTES = 1_000_000;
@@ -309,7 +308,7 @@ export async function restartToUpdate(): Promise<void> {
     setState({ status: "restarting", version });
   }
   try {
-    await relaunch();
+    await invoke("relaunch_app");
   } catch (err) {
     console.warn("Restart failed.", err);
     setState({

@@ -17,7 +17,6 @@ import { createDefaultSettings, createMatchSourceSettings } from "./lib/format";
 
 const updaterMocks = vi.hoisted(() => ({
   check: vi.fn(),
-  relaunch: vi.fn(),
   invoke: vi.fn(),
 }));
 
@@ -26,7 +25,6 @@ vi.mock("@tauri-apps/api/core", async (load) => {
   return { ...actual, invoke: updaterMocks.invoke };
 });
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: updaterMocks.check }));
-vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: updaterMocks.relaunch }));
 
 const backend = vi.hoisted(() => ({
   queueList: vi.fn(),
@@ -153,7 +151,6 @@ beforeEach(() => {
   backend.ffmpegStatus.manualUpdate = null;
   updaterMocks.invoke.mockResolvedValue(true);
   updaterMocks.check.mockResolvedValue(null);
-  updaterMocks.relaunch.mockResolvedValue(undefined);
   backend.queueBulkAdd.mockImplementation(async () => state());
   backend.pickMultipleVideoFiles.mockResolvedValue(["/other/a.mp4", "/other/b.mp4"]);
   backend.suggestOutputPath.mockImplementation(

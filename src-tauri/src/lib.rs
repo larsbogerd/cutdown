@@ -114,6 +114,7 @@ pub fn run() {
             commands::delete_custom_preset,
             commands::update_app_settings,
             commands::updater_configured,
+            commands::relaunch_app,
             commands::reveal_in_folder,
             commands::open_download_page,
             ffmpeg_install::ffmpeg_install,

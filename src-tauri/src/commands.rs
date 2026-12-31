@@ -389,6 +389,38 @@ pub fn update_app_settings(
     state.configure(&app, settings)
 }
 
+/// Returns the enclosing `.app` bundle root when `exe` is `<name>.app/Contents/MacOS/<bin>`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_root(exe: &Path) -> Option<PathBuf> {
+    let macos = exe
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("MacOS")))?;
+    let contents = macos
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("Contents")))?;
+    let bundle = contents.parent()?;
+    (bundle.extension() == Some(std::ffi::OsStr::new("app"))).then(|| bundle.to_path_buf())
+}
+
+/// Relaunches Cutdown, bringing it to the foreground on macOS (unlike `tauri::AppHandle::restart`,
+/// which passes `-g` to `/usr/bin/open`).
+#[tauri::command]
+pub fn relaunch_app(app: AppHandle) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| macos_bundle_root(&exe))
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&bundle)
+            .spawn()?;
+        app.exit(0);
+        return Ok(());
+    }
+    app.restart();
+}
+
 #[tauri::command]
 pub async fn reveal_in_folder(path: String) -> Result<()> {
     let path = std::path::absolute(path)?;
@@ -1286,6 +1318,30 @@ mod tests {
             peak <= crate::state::THUMBNAIL_CONCURRENCY,
             "peak concurrency {peak} exceeded {}",
             crate::state::THUMBNAIL_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn macos_bundle_root_finds_enclosing_app_bundle() {
+        assert_eq!(
+            macos_bundle_root(Path::new(
+                "/Applications/Cutdown.app/Contents/MacOS/cutdown"
+            )),
+            Some(PathBuf::from("/Applications/Cutdown.app"))
+        );
+        assert_eq!(
+            macos_bundle_root(Path::new(
+                "/Users/lars/Desktop/Cutdown.app/Contents/MacOS/cutdown"
+            )),
+            Some(PathBuf::from("/Users/lars/Desktop/Cutdown.app"))
+        );
+        assert_eq!(
+            macos_bundle_root(Path::new("/Users/lars/git/cutdown/target/debug/cutdown")),
+            None
+        );
+        assert_eq!(
+            macos_bundle_root(Path::new("/Applications/Cutdown/Contents/MacOS/cutdown")),
+            None
         );
     }
 }
