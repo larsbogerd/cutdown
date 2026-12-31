@@ -280,7 +280,11 @@ jobs:
           echo "macos_notarized=$macos_notarized" >> "$GITHUB_OUTPUT"
 
           if [ "${#args[@]}" -gt 0 ]; then
-            bun run tauri build "${args[@]}"
+            if ! bun run tauri build "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+              grep -q "couldn't eject.*Resource busy" "$RUNNER_TEMP/build.log" || exit 1
+              sleep 15
+              bun run tauri build "${args[@]}"
+            fi
           else
             bun run tauri build
           fi
