@@ -1276,16 +1276,18 @@ export function describeQueueItem(view: QueueItemView): string[] {
     ];
   } else if ("fitToSize" in settings.rateControl) {
     rate = `Up to ${settings.rateControl.fitToSize.targetMb} MB`;
-  } else if ("targetBitrate" in settings.rateControl) {
+  } else if (settings.codec !== "gif" && "targetBitrate" in settings.rateControl) {
     rate = formatVideoBitrate(settings.rateControl.targetBitrate.videoKbps);
   } else {
+    const quality =
+      "quality" in settings.rateControl ? settings.rateControl.quality : "balanced";
     rate = {
       low: settings.codec === "gif" ? "Compact" : "Low quality",
       balanced: "Balanced quality",
       high: "High quality",
       nearLossless: "Near-lossless",
       matchSource: "Match source",
-    }[shownQuality(settings.codec, settings.rateControl.quality)];
+    }[shownQuality(settings.codec, quality)];
   }
   return [
     dimensions,

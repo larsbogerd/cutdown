@@ -1375,6 +1375,9 @@ describe("GIF", () => {
     expect(describeQueueItem(view(fit(10)))).toEqual(["480×270", "2×", "GIF", "Up to 10 MB"]);
     expect(describeQueueItem(view({ quality: "low" })).at(-1)).toBe("Compact");
     expect(describeQueueItem(view({ quality: "matchSource" })).at(-1)).toBe("High quality");
+    expect(describeQueueItem(view({ targetBitrate: { videoKbps: 5000 } })).at(-1)).toBe(
+      "Balanced quality"
+    );
     expect(describeQueueAudio(view(fit(10)))).toEqual([]);
     expect(buildOutputFileName("cat.gif", "gif")).toBe("cat.gif");
   });
