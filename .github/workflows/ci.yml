@@ -310,7 +310,7 @@ jobs:
           set -euo pipefail
           app="$(find target/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
           test -n "$app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/cutdown"
+          lipo "$app/Contents/MacOS/cutdown" -verify_arch arm64
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv --verbose=4 "$app" 2>&1 | grep -E '^(Authority|TeamIdentifier|Timestamp|Signature|Runtime Version)=' || true
           if [ "${{ steps.build.outputs.macos_notarized }}" = "true" ]; then
