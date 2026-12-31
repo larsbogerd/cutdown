@@ -653,7 +653,10 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     let source_cap = source
         .as_ref()
         .map(|source| source.quality_cap(pixels, fixed as f64 * 8.0 / duration));
-    let may_outgrow = |stop, cap| quality_bpp(s.codec, stop) * pixels * BUSY > cap;
+    // Repeated frames are cheap on average, but some encoders spend enough
+    // on them to exceed the source budget during slow motion.
+    let budget_pixels = if speed < 1.0 { all_pixels } else { pixels };
+    let may_outgrow = |stop, cap| quality_bpp(s.codec, stop) * budget_pixels * BUSY > cap;
     let source_match = SourceMatch {
         known: source.is_some(),
         roomy: duration >= MATCH_HARDWARE_SECONDS
@@ -855,7 +858,8 @@ fn resolve(m: &MediaInfo, s: &ExportSettings, caps: &HardwareCapabilities) -> Re
     }
     if let (RateControl::Quality(stop), false, None) = (mode, prores, plan.estimate.video_bps) {
         let cap = source_cap;
-        let range = |stop| quality_range(s.codec, stop, pixels, source.as_ref(), cap);
+        let range =
+            |stop| quality_range(s.codec, stop, pixels, budget_pixels, source.as_ref(), cap);
         if let Some(cap) = cap.filter(|_| matches!(stop, QualityStop::Low | QualityStop::Balanced))
         {
             let may_outgrow = may_outgrow(stop, cap);
@@ -1066,6 +1070,7 @@ fn quality_range(
     codec: VideoCodec,
     stop: QualityStop,
     pixels: f64,
+    budget_pixels: f64,
     source: Option<&SourceRate>,
     cap: Option<f64>,
 ) -> (f64, f64, f64) {
@@ -1082,7 +1087,7 @@ fn quality_range(
         // before applying the codec's usual saving. Keep the actual cap.
         let reference = quality_bpp(VideoCodec::H264, stop);
         let typical = rate.min(cap * (bpp / reference));
-        (typical, (rate * BUSY).min(cap))
+        (typical, (budget_pixels * bpp * BUSY).min(cap))
     } else {
         // Even near-lossless exports stay within a few times the source.
         let multiple = if stop == QualityStop::High { 2.5 } else { 4.5 };

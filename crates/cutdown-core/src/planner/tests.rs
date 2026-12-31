@@ -431,6 +431,17 @@ fn low_and_balanced_never_outgrow_the_source() {
     assert!(cap(&s).abs_diff(matched * 4) < 8);
 }
 #[test]
+fn slow_motion_counts_repeated_frames_when_deciding_to_cap_bitrate() {
+    let mut m = media();
+    m.bitrate = Some(30_000_000);
+    let mut s = quality(VideoCodec::H264, QualityStop::Balanced);
+    s.hardware_acceleration = false;
+    assert!(plan_export(&m, &s, &caps()).unwrap().quality_cap.is_none());
+    s.speed = 0.25;
+    assert!(plan_export(&m, &s, &caps()).unwrap().quality_cap.is_some());
+}
+
+#[test]
 fn quality_ranges_contain_the_measured_exports() {
     // Whole exports of real recordings used to calibrate quality ranges.
     for (width, height, fps, bitrate, seconds, stop, megabytes) in [
